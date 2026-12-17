@@ -419,6 +419,7 @@ export interface TransactionalEmailQueueJob {
   template_code: SystemEmailTemplateCode;
   locale: SystemEmailLocale;
   variables?: Record<string, unknown>;
+  vars?: Record<string, unknown>;
   idempotency_key: string;
   outbox_id?: string;
   reply_to?: string;
@@ -442,6 +443,7 @@ export interface EnqueueTransactionalEmailInput {
   templateCode: SystemEmailTemplateCode;
   locale?: SystemEmailLocale;
   variables?: Record<string, unknown>;
+  vars?: Record<string, unknown>;
   idempotencyKey: string;
   replyTo?: string;
   orgName?: string;
@@ -451,6 +453,16 @@ export interface EnqueueTransactionalEmailInput {
 export type EnqueueTransactionalEmailResult =
   | { ok: true; enqueued: boolean; deduplicated: boolean; outboxId: string }
   | { ok: false; code: string; status: number; message: string };
+
+function mergeEmailVars(
+  vars: Record<string, unknown> | undefined,
+  variables: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  return {
+    ...(vars && typeof vars === "object" && !Array.isArray(vars) ? vars : {}),
+    ...(variables && typeof variables === "object" && !Array.isArray(variables) ? variables : {}),
+  };
+}
 
 /**
  * Records a `'pending'` outbox entry scoped by `(org_id, idempotency_key)` and enqueues
@@ -504,11 +516,12 @@ export async function enqueueTransactionalEmail(
     orgName = orgRow?.name || "Kumiro Workspace";
   }
 
+  const mergedVars = mergeEmailVars(payload.vars, payload.variables);
   const deployed = isDeployedEnv(env.ENV);
   const rendered = renderSystemEmailTemplate(
     payload.templateCode,
     locale,
-    { ...(payload.variables ?? {}), org_name: orgName },
+    { ...mergedVars, org_name: orgName },
     { deployed },
   );
   const recipientHash = await sha256Hex(toEmail.toLowerCase());
@@ -556,13 +569,14 @@ export async function enqueueTransactionalEmail(
     return { ok: true, enqueued: false, deduplicated: true, outboxId: raced?.id ?? emailId };
   }
 
+  const hasMergedVars = Object.keys(mergedVars).length > 0;
   const job: TransactionalEmailQueueJob = {
     kind: "v12_system_email",
     org_id: orgId,
     to_email: toEmail,
     template_code: payload.templateCode,
     locale,
-    ...(payload.variables ? { variables: payload.variables } : {}),
+    ...(hasMergedVars ? { variables: mergedVars } : {}),
     idempotency_key: idempotencyKey,
     outbox_id: emailId,
     ...(payload.replyTo ? { reply_to: payload.replyTo } : {}),
@@ -692,14 +706,26 @@ export async function processTransactionalEmailJob(
   let html: string;
 
   if (!existing) {
+    const mergedVars = mergeEmailVars(payload.vars, payload.variables);
     const orgRow = await env.DB.prepare(`SELECT name FROM organizations WHERE id = ? LIMIT 1`)
       .bind(orgId)
       .first<{ name: string }>();
-    const orgName = orgRow?.name || "Kumiro Workspace";
+    const payloadOrgName =
+      typeof mergedVars.org_name === "string" && mergedVars.org_name.trim().length > 0
+        ? mergedVars.org_name.trim()
+        : "";
+    const dbOrgName =
+      orgRow?.name && orgRow.name !== "[deleted]" && orgRow.name.trim().length > 0
+        ? orgRow.name
+        : "";
+    const orgName =
+      payload.template_code === "org_deleted"
+        ? payloadOrgName || dbOrgName || "Kumiro Workspace"
+        : dbOrgName || payloadOrgName || "Kumiro Workspace";
     const rendered = renderSystemEmailTemplate(
       payload.template_code,
       locale,
-      { ...(payload.variables ?? {}), org_name: orgName },
+      { ...mergedVars, org_name: orgName },
       { deployed: isDeployedEnv(env.ENV) },
     );
     const candidateId = `eml_${randomHex(16)}`;

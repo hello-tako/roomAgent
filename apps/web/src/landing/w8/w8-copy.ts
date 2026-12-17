@@ -464,7 +464,7 @@ const EN_COPY: W8CopyBundle = {
             title: "What plans and pricing are available?",
             badge: "USD",
             summary:
-              "Free ($0) includes up to 2 active rooms and 3 concurrent MCP agents. Pro is $8/mo or $80/yr for unlimited rooms and 12 agents. Team is $20/seat/mo or $200/seat/yr with multi-seat RBAC and 365-day audit retention.",
+              "Free ($0) includes up to 3 active rooms and 3 agents. Pro is $8/mo or $80/yr for up to 10 active rooms and 10 agents. Team is $20/seat/mo or $200/seat/yr (50 rooms/seat, 25 agents/seat) with multi-seat RBAC and 365-day audit retention.",
           },
           {
             id: "faq-trial",
@@ -986,7 +986,7 @@ const VI_COPY: W8CopyBundle = {
             title: "Các gói giá hiện có là gì?",
             badge: "USD",
             summary:
-              "Gói Free ($0) gồm tối đa 2 phòng hoạt động và 3 tác nhân MCP đồng thời. Pro giá $8/tháng hoặc $80/năm (không giới hạn phòng, 12 tác nhân). Team giá $20/ghế/tháng hoặc $200/ghế/năm với RBAC nhiều thành viên và lưu nhật ký 365 ngày.",
+              "Gói Free ($0) gồm tối đa 3 phòng hoạt động và 3 tác nhân. Pro giá $8/tháng hoặc $80/năm cho tối đa 10 phòng hoạt động và 10 tác nhân. Team giá $20/ghế/tháng hoặc $200/ghế/năm (50 phòng/ghế, 25 tác nhân/ghế) với RBAC nhiều thành viên và lưu nhật ký 365 ngày.",
           },
           {
             id: "faq-trial",
@@ -1499,7 +1499,7 @@ const JA_COPY: W8CopyBundle = {
             title: "料金プランはどのようになっていますか？",
             badge: "USD",
             summary:
-              "Free ($0) は稼働ルーム最大2件・同時 MCP エージェント3体まで。Pro は $8/月 または $80/年（ルーム無制限・12体）。Team は $20/席/月 または $200/席/年（複数席 RBAC・監査保持365日）です。",
+              "Free ($0) は稼働ルーム最大3件・エージェント3体まで。Pro は $8/月 または $80/年（稼働ルーム最大10件・10体）。Team は $20/席/月 または $200/席/年（50ルーム/席・25体/席、複数席 RBAC・監査保持365日）です。",
           },
           {
             id: "faq-trial",

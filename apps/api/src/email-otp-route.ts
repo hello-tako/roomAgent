@@ -6,11 +6,19 @@
 //   - Atomic single-use consume (WHERE consumed_at IS NULL AND expires_at > ? AND attempts < max_attempts).
 //   - Anti-account-takeover: never auto-merges into an existing Access/OAuth email without explicit link.
 import type { Context, Hono } from "hono";
-import { createId, isId } from "@ai-company/domain";
+import { createId, isId, sha256Hex } from "@ai-company/domain";
 import { flagOn } from "./billing-plans";
 import { SYSTEM_EMAIL_LOCALES, renderOtpEmail, type SystemEmailLocale } from "./email-templates";
 import { resolveEmailTransport, type EmailBindings, type EmailTransport } from "./email-transport";
-import { isDeployedEnv } from "./http-principal";
+import { randomHex } from "./gateway-auth";
+import {
+  COOKIE_SESSION_MAX_AGE_MS,
+  COOKIE_SESSION_NAME,
+  COOKIE_SESSION_PENDING_PREFIX,
+  CSRF_COOKIE_NAME,
+  buildSignedInHintCookie,
+  isDeployedEnv,
+} from "./http-principal";
 import { bumped, digest, limitedBody } from "./platform-control";
 
 type OtpBindings = Env &
@@ -29,7 +37,6 @@ const OTP_MAX_ATTEMPTS = 5;
 const OTP_SESSION_TTL_SECONDS = 8 * 3600;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const OTP_CODE_RE = /^[0-9]{6}$/;
-const HUMAN_SESSION_COOKIE = "kumiro_human_session";
 const MAX_OTP_BODY_BYTES = 16_384;
 
 function isNoSuchTableError(err: unknown, tableName: string): boolean {
@@ -661,11 +668,42 @@ export function registerEmailOtpRoutes(app: App): void {
         expires_at: issued.expiresAt ?? null,
         token_type: "Bearer",
       };
+      const familyId = crypto.randomUUID();
+      const sessionPrefix = totpRequired ? COOKIE_SESSION_PENDING_PREFIX : "cses_";
+      const cookieSessionToken = `${sessionPrefix}${randomHex(24)}`;
+      const cookieSessionHash = await sha256Hex(cookieSessionToken);
+      const csrfToken = `csrf_${randomHex(24)}`;
+      const csrfTokenHash = await sha256Hex(csrfToken);
+      const cookieMaxAgeSec = Math.floor(COOKIE_SESSION_MAX_AGE_MS / 1000);
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `UPDATE human_sessions SET family_id = ? WHERE id = ? AND org_id = ?`,
+        ).bind(familyId, issued.sessionId, targetOrgId),
+        c.env.DB.prepare(
+          `INSERT INTO human_cookie_sessions (
+             session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at, family_id
+           ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)`,
+        ).bind(cookieSessionHash, targetOrgId, userId, csrfTokenHash, nowIso, familyId),
+      ]);
       c.header(
         "set-cookie",
-        `${HUMAN_SESSION_COOKIE}=${encodeURIComponent(`${targetOrgId}.${issued.token}`)}; Path=/; Max-Age=${OTP_SESSION_TTL_SECONDS}; HttpOnly; Secure; SameSite=Lax`,
+        `${COOKIE_SESSION_NAME}=${cookieSessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${cookieMaxAgeSec}`,
         { append: true },
       );
+      c.header(
+        "set-cookie",
+        `${CSRF_COOKIE_NAME}=${csrfToken}; Secure; SameSite=Lax; Path=/; Max-Age=${cookieMaxAgeSec}`,
+        { append: true },
+      );
+      const hintCookie = buildSignedInHintCookie(
+        c.env,
+        cookieMaxAgeSec,
+        c.req.url,
+        c.req.header("x-forwarded-host"),
+      );
+      if (hintCookie) {
+        c.header("set-cookie", hintCookie, { append: true });
+      }
     }
 
     c.header("cache-control", "no-store");

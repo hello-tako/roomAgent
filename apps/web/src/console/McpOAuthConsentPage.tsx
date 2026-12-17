@@ -57,7 +57,7 @@ function readCsrfCookie(): string {
   if (typeof document === "undefined" || !document.cookie) return "";
   for (const rawPart of document.cookie.split(";")) {
     const part = rawPart.trim();
-    if (part.startsWith("__Host-kumiro_csrf=") || part.startsWith("kumiro_csrf=")) {
+    if (part.startsWith("__Host-kumiro_csrf=")) {
       const eq = part.indexOf("=");
       if (eq > 0) {
         try {

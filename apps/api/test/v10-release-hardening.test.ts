@@ -688,7 +688,7 @@ describe("v10 release hardening regressions", () => {
     );
     expect(hookOtpRes.status).toBe(503);
     expect(((await hookOtpRes.json()) as { error: { code: string } }).error.code).toBe(
-      "OTP_DELIVERY_NOT_CONFIGURED",
+      "EMAIL_PROVIDER_UNCONFIGURED",
     );
 
     // OAuth ignores spoofed x-forwarded-for on staging-kumiro when rate-limiting

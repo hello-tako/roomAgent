@@ -810,7 +810,7 @@ describe("Wave 1 security & protocol hardening", () => {
       (await postMcp("room_wait", { room_id: room.id, after_seq: 99, timeout_ms: 500 })).status,
     ).toBe(200);
 
-    const period = usagePeriod("day").key;
+    const period = usagePeriod("month").key;
     const afterIdle = await env.DB.prepare(
       `SELECT used FROM billing_usage WHERE org_id = ? AND metric = 'tool_calls' AND period_key = ?`,
     )

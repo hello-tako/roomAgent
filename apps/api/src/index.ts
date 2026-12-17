@@ -62,7 +62,12 @@ import {
   recordObservabilityBucket,
   routeGroup,
 } from "./telemetry";
-import { checkResourceLimit, denialBody } from "./entitlements";
+import {
+  assertAgentSeatAvailable,
+  checkResourceLimit,
+  denialBody,
+  planLimitResponse,
+} from "./entitlements";
 import { evaluateAndDispatchW1Alerts, registerW1ObservabilityRoutes } from "./w1-observability";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { flushActiveSiemSinks, runPeriodicWatchdogScans } from "./v10-compliance-siem-watchdog";
@@ -779,6 +784,10 @@ app.post("/orgs/:orgId/join", async (c) => {
           403,
         );
       }
+      const agentLimit = await assertAgentSeatAvailable(c.env, orgId, {
+        excludeEmployeeId: employeeId,
+      });
+      if (agentLimit) return planLimitResponse(c, agentLimit);
     } else {
       const agentLimit = await checkResourceLimit(c.env, orgId, "agents", {
         excludeEmployeeId: employeeId,
@@ -873,6 +882,10 @@ app.post("/j/:token", async (c) => {
         403,
       );
     }
+    const agentLimit = await assertAgentSeatAvailable(c.env, join.org_id, {
+      excludeEmployeeId: join.employee_id,
+    });
+    if (agentLimit) return planLimitResponse(c, agentLimit);
   } else {
     const agentLimit = await checkResourceLimit(c.env, join.org_id, "agents", {
       excludeEmployeeId: join.employee_id,
@@ -1279,6 +1292,10 @@ async function redeemJoin(
         403,
       );
     }
+    const agentLimit = await assertAgentSeatAvailable(c.env, join.org_id, {
+      excludeEmployeeId: join.employee_id,
+    });
+    if (agentLimit) return planLimitResponse(c, agentLimit);
   } else {
     const agentLimit = await checkResourceLimit(c.env, join.org_id, "agents", {
       excludeEmployeeId: join.employee_id,

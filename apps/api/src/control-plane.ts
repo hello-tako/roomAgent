@@ -1,9 +1,11 @@
 import {
+  assertAgentSeatAvailable,
   checkFeature,
   checkResourceLimit,
   denialBody,
   effectiveLimit,
   enforcementEnabled,
+  planLimitResponse,
   resolveEntitlement,
 } from "./entitlements";
 import { isUltraFlagEnabled } from "./ultra-flags";
@@ -35,7 +37,11 @@ import {
   isGitHubConfigured,
   type GitHubAppEnvironment,
 } from "./github-client";
-import { resolveHttpPrincipal } from "./http-principal";
+import {
+  COOKIE_SESSION_MAX_AGE_MS,
+  resolveHttpPrincipal,
+  resolveHttpPrincipalDetails,
+} from "./http-principal";
 import {
   chargeFixture,
   fixtureRequestAllowed,
@@ -179,6 +185,7 @@ const EVENT_KEYS = new Set([
 interface HumanActor {
   userId: string;
   sessionId: string;
+  authMode?: "bearer" | "cookie";
 }
 
 export function registerControlPlaneRoutes(
@@ -285,19 +292,40 @@ async function me(c: Ctx): Promise<Response> {
   const org = await c.env.DB.prepare(`SELECT name, status FROM organizations WHERE id = ?`)
     .bind(actor.orgId)
     .first<{ name: string; status: string }>();
-  const session = await c.env.DB.prepare(
-    `SELECT expires_at, revoked_at FROM human_sessions WHERE org_id = ? AND id = ?`,
-  )
-    .bind(actor.orgId, actor.human.sessionId)
-    .first<{ expires_at: string; revoked_at: string | null }>();
-  if (!user || !org || !session || session.revoked_at) {
-    return jsonError(c, 401, "SESSION_INVALID", "Session is not valid.");
+  let expiresAt: string;
+  if (actor.human.authMode === "cookie") {
+    const cookieSession = await c.env.DB.prepare(
+      `SELECT created_at, revoked_at FROM human_cookie_sessions WHERE org_id = ? AND session_id = ?`,
+    )
+      .bind(actor.orgId, actor.human.sessionId)
+      .first<{ created_at: string; revoked_at: string | null }>();
+    const createdMs = cookieSession ? Date.parse(cookieSession.created_at) : Number.NaN;
+    if (
+      !user ||
+      !org ||
+      !cookieSession ||
+      cookieSession.revoked_at ||
+      !Number.isFinite(createdMs)
+    ) {
+      return jsonError(c, 401, "SESSION_INVALID", "Session is not valid.");
+    }
+    expiresAt = new Date(createdMs + COOKIE_SESSION_MAX_AGE_MS).toISOString();
+  } else {
+    const session = await c.env.DB.prepare(
+      `SELECT expires_at, revoked_at FROM human_sessions WHERE org_id = ? AND id = ?`,
+    )
+      .bind(actor.orgId, actor.human.sessionId)
+      .first<{ expires_at: string; revoked_at: string | null }>();
+    if (!user || !org || !session || session.revoked_at) {
+      return jsonError(c, 401, "SESSION_INVALID", "Session is not valid.");
+    }
+    expiresAt = session.expires_at;
   }
   return c.json({
     user_id: actor.human.userId,
     display_name: user.display_name,
     session_id: actor.human.sessionId,
-    expires_at: session.expires_at,
+    expires_at: expiresAt,
     organization: { id: actor.orgId, name: org.name, status: org.status },
     owner: described.owner,
     permissions: described.permissions,
@@ -551,6 +579,13 @@ async function createEmployee(c: Ctx): Promise<Response> {
       }
     } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
       return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+    } else if ((c.env as unknown as { BILLING_ENABLED?: unknown }).BILLING_ENABLED === "1") {
+      const agentLimit = await assertAgentSeatAvailable(c.env, actor.orgId);
+      if (agentLimit) {
+        c.header("cache-control", "no-store");
+        const res = planLimitResponse(c, agentLimit);
+        return { status: res.status, body: await res.json() };
+      }
     }
     try {
       const store = new FoundationStore(c.env.DB);
@@ -2632,21 +2667,70 @@ export async function requireHuman(
     return { ok: false, response: jsonError(c, 404, "NOT_FOUND", "Organization was not found.") };
   }
   const header = c.req.header("authorization") ?? "";
-  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
-  if (!/^hum_[0-9a-f]{64}$/.test(token)) {
-    return { ok: false, response: jsonError(c, 401, "SESSION_INVALID", "Session is not valid.") };
+  let userId: string;
+  let sessionId: string;
+  let authMode: "bearer" | "cookie" = "bearer";
+  if (!header.trim() && c.req.header("cookie")) {
+    const cookiePrincipal = await resolveHttpPrincipalDetails(
+      c.env,
+      orgId,
+      undefined,
+      undefined,
+      "",
+      {
+        cookieHeader: c.req.header("cookie"),
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf"),
+        origin: c.req.header("origin"),
+        referer: c.req.header("referer"),
+        request: c.req.raw,
+      },
+    );
+    if (
+      cookiePrincipal.decision !== "ALLOW" ||
+      cookiePrincipal.actorType !== "human" ||
+      !cookiePrincipal.actorId ||
+      !cookiePrincipal.tokenRecordId
+    ) {
+      return {
+        ok: false,
+        response:
+          cookiePrincipal.reason === "CSRF_INVALID"
+            ? jsonError(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.")
+            : cookiePrincipal.reason === "TOTP_REQUIRED"
+              ? jsonError(
+                  c,
+                  401,
+                  "TOTP_REQUIRED",
+                  "Two-factor TOTP verification is required for this session.",
+                )
+              : jsonError(c, 401, "SESSION_INVALID", "Session is not valid."),
+      };
+    }
+    userId = cookiePrincipal.actorId;
+    sessionId = cookiePrincipal.tokenRecordId;
+    authMode = "cookie";
+  } else {
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (!/^hum_[0-9a-f]{64}$/.test(token)) {
+      return { ok: false, response: jsonError(c, 401, "SESSION_INVALID", "Session is not valid.") };
+    }
+    const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
+      orgId,
+      token,
+    });
+    if (verified.decision !== "ALLOW" || !verified.userId || !verified.sessionId) {
+      return { ok: false, response: jsonError(c, 401, "SESSION_INVALID", "Session is not valid.") };
+    }
+    userId = verified.userId;
+    sessionId = verified.sessionId;
   }
-  const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
-    orgId,
-    token,
-  });
-  if (verified.decision !== "ALLOW" || !verified.userId || !verified.sessionId) {
-    return { ok: false, response: jsonError(c, 401, "SESSION_INVALID", "Session is not valid.") };
-  }
+  const human: HumanActor =
+    authMode === "cookie" ? { userId, sessionId, authMode } : { userId, sessionId };
   let resolvedW7Role: W7HumanRole | null = null;
   let resolvedW7RoomScope: string[] | undefined;
   if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
-    const w7Role = await resolveW7HumanRole(c.env, orgId, verified.userId);
+    const w7Role = await resolveW7HumanRole(c.env, orgId, userId);
     if (!w7Role.active || !w7Role.role) {
       return {
         ok: false,
@@ -2675,7 +2759,7 @@ export async function requireHuman(
         const w7Rbac = await enforceW7RoomRbacIfEnabled(
           c.env,
           orgId,
-          verified.userId,
+          userId,
           roomId,
           permission ?? "room.read",
         );
@@ -2693,7 +2777,7 @@ export async function requireHuman(
         return {
           ok: true,
           orgId,
-          human: { userId: verified.userId, sessionId: verified.sessionId },
+          human,
           w7Role: "guest",
           w7RoomScope: w7Role.roomScope,
         };
@@ -2718,7 +2802,7 @@ export async function requireHuman(
       return {
         ok: true,
         orgId,
-        human: { userId: verified.userId, sessionId: verified.sessionId },
+        human,
         w7Role: "guest",
         w7RoomScope: w7Role.roomScope,
       };
@@ -2728,7 +2812,7 @@ export async function requireHuman(
     const decision = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
       orgId,
       actorType: "human",
-      actorId: verified.userId,
+      actorId: userId,
       action: permission,
       resourceType: "organization",
       resourceId: orgId,
@@ -2744,7 +2828,7 @@ export async function requireHuman(
   return {
     ok: true,
     orgId,
-    human: { userId: verified.userId, sessionId: verified.sessionId },
+    human,
     ...(resolvedW7Role ? { w7Role: resolvedW7Role, w7RoomScope: resolvedW7RoomScope } : {}),
   };
 }

@@ -170,9 +170,15 @@ const EXTRA_DLP_SECRET_RE =
 const PASSING_TEST_OUTPUT_RE = /\b(?:pass(?:ed|ing)?|\d+\s+passed|ok\b|0\s+failed)\b/i;
 const FAILING_TEST_OUTPUT_RE =
   /\b(?:[1-9]\d*\s+failed|exit[_\s-]*code\s*[:=]?\s*[1-9]\d*|AssertionError)\b/;
-const DEFAULT_PRICING_BY_MODEL: ReadonlyMap<string, V9ModelPricingCatalogRow> = new Map(
-  DEFAULT_V9_MODEL_PRICING_CATALOG.map((entry) => [entry.model_id, entry]),
-);
+let defaultPricingByModelCache: ReadonlyMap<string, V9ModelPricingCatalogRow> | null = null;
+function getDefaultPricingByModel(): ReadonlyMap<string, V9ModelPricingCatalogRow> {
+  if (!defaultPricingByModelCache) {
+    defaultPricingByModelCache = new Map(
+      DEFAULT_V9_MODEL_PRICING_CATALOG.map((entry) => [entry.model_id, entry]),
+    );
+  }
+  return defaultPricingByModelCache;
+}
 
 // ============================================================================
 // Part 1: Universal DPoP Edge Auth (`kmr_ett_*`)
@@ -2289,7 +2295,7 @@ export async function v10TraceEmitSpans(
         ? item.cost_microcents
         : 0;
     if (costMicrocents === 0 && (inputTokens > 0 || outputTokens > 0)) {
-      const pricing = DEFAULT_PRICING_BY_MODEL.get(model);
+      const pricing = getDefaultPricingByModel().get(model);
       if (pricing) {
         costMicrocents = calculateModelCostMicrocents(pricing, inputTokens, outputTokens);
       }

@@ -68,7 +68,6 @@ import {
   type RoomPlaybookItem,
   type TaskListItem,
 } from "../api/kumiro";
-import { CONSOLE_API_URL } from "../api/origin";
 import {
   AGENT_BRAND_LIST,
   AGENT_BRANDS,
@@ -78,7 +77,7 @@ import {
   resolveAgentBrandId,
   type AgentBrandId,
 } from "../shared/agent-logos";
-import { CONSOLE_URL } from "../shared/constants";
+import { BRAND_URLS, CONSOLE_URL } from "../shared/constants";
 import {
   ConvergenceRoomIcon,
   DeterministicLeaseIcon,
@@ -1224,7 +1223,7 @@ export function RoomPage() {
       return "Select an AI employee and click Issue Credential to generate a ready-to-use config.";
     }
     if (inviteAuthMode === "pat") {
-      return buildPatSnippet(inviteAgent, CONSOLE_API_URL, issuedSecret);
+      return buildPatSnippet(inviteAgent, BRAND_URLS.API_URL, issuedSecret);
     }
     const brand = AGENT_BRANDS[inviteAgent];
     if (brand.configFormat === "json") {

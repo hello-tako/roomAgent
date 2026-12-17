@@ -47,9 +47,15 @@ const PASSING_TEST_OUTPUT_RE = /\b(?:pass(?:ed|ing)?|\d+\s+passed|ok\b|0\s+faile
 const FAILING_TEST_OUTPUT_RE =
   /\b(?:[1-9]\d*\s+failed|exit[_\s-]*code\s*[:=]?\s*[1-9]\d*|AssertionError)\b/;
 
-const DEFAULT_PRICING_BY_MODEL: ReadonlyMap<string, V9ModelPricingCatalogRow> = new Map(
-  DEFAULT_V9_MODEL_PRICING_CATALOG.map((entry) => [entry.model_id, entry]),
-);
+let defaultPricingByModelCache: ReadonlyMap<string, V9ModelPricingCatalogRow> | null = null;
+function getDefaultPricingByModel(): ReadonlyMap<string, V9ModelPricingCatalogRow> {
+  if (!defaultPricingByModelCache) {
+    defaultPricingByModelCache = new Map(
+      DEFAULT_V9_MODEL_PRICING_CATALOG.map((entry) => [entry.model_id, entry]),
+    );
+  }
+  return defaultPricingByModelCache;
+}
 
 export type OTelSpanStatus = "ok" | "error" | "hitl_paused";
 export type OTelAttributeValue = string | number | boolean;
@@ -759,8 +765,8 @@ function validateSpanObject(
     }
     costMicrocents = obj.cost_microcents;
   } else if (rawInputTokens > 0 || rawOutputTokens > 0) {
-    const pricing =
-      DEFAULT_PRICING_BY_MODEL.get(trimmedModel) ?? DEFAULT_PRICING_BY_MODEL.get(scrubbedModel);
+    const pricingMap = getDefaultPricingByModel();
+    const pricing = pricingMap.get(trimmedModel) ?? pricingMap.get(scrubbedModel);
     if (pricing) {
       try {
         costMicrocents = calculateModelCostMicrocents(pricing, rawInputTokens, rawOutputTokens);

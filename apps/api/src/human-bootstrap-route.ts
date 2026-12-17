@@ -3,6 +3,11 @@ import { limitedBody } from "./platform-control";
 import { isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { accessConfig, verifyAccessJwt } from "./access-jwt";
+import {
+  buildClearAllAuthCookies,
+  resolveHttpPrincipalDetails,
+  revokeSessionFamily,
+} from "./http-principal";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -163,6 +168,59 @@ async function revoke(c: BootstrapContext): Promise<Response> {
     return c.json(errorBody(requestId, "NOT_FOUND", "Organization was not found."), 404);
   }
   const authorization = c.req.header("authorization") ?? "";
+  const cookieHeader = c.req.header("cookie");
+  if (!authorization.trim() && cookieHeader) {
+    const cookiePrincipal = await resolveHttpPrincipalDetails(
+      c.env,
+      orgId,
+      undefined,
+      undefined,
+      "",
+      {
+        cookieHeader,
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf"),
+        origin: c.req.header("origin"),
+        referer: c.req.header("referer"),
+        allowTotpPending: true,
+        request: c.req.raw,
+      },
+    );
+    if (
+      cookiePrincipal.decision !== "ALLOW" ||
+      cookiePrincipal.actorType !== "human" ||
+      !cookiePrincipal.actorId ||
+      !cookiePrincipal.tokenRecordId
+    ) {
+      if (cookiePrincipal.reason === "CSRF_INVALID") {
+        return c.json(
+          errorBody(requestId, "CSRF_INVALID", "Valid CSRF double-submit token is required."),
+          403,
+        );
+      }
+      return c.json(errorBody(requestId, "SESSION_INVALID", "Session is not valid."), 401);
+    }
+    const cookieRow = await c.env.DB.prepare(
+      `SELECT family_id FROM human_cookie_sessions WHERE org_id = ? AND session_id = ? LIMIT 1`,
+    )
+      .bind(orgId, cookiePrincipal.tokenRecordId)
+      .first<{ family_id: string | null }>();
+    await revokeSessionFamily(c.env, {
+      familyId: cookieRow?.family_id ?? null,
+      cookieSessionHash: cookiePrincipal.tokenRecordId,
+      userId: cookiePrincipal.actorId,
+    });
+    for (const header of buildClearAllAuthCookies(
+      c.env,
+      c.req.url,
+      c.req.header("x-forwarded-host"),
+    )) {
+      c.header("set-cookie", header, { append: true });
+    }
+    c.header("cache-control", "no-store");
+    audit(requestId, "revoked", "ALLOWED");
+    return c.json({ session_id: cookiePrincipal.tokenRecordId, revoked: true });
+  }
   const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
   if (!/^hum_[0-9a-f]{64}$/.test(token)) {
     return c.json(errorBody(requestId, "SESSION_INVALID", "Session is not valid."), 401);

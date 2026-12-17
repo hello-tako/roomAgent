@@ -793,7 +793,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
     expect(capturedUrl).toBe("https://api.kumiro.dev/auth/switch-workspace?foo=1");
     expect(capturedMethod).toBe("POST");
     expect(capturedBff).toBe("1");
-    expect(capturedCsrf).toBe("csrf-val");
+    expect(capturedCsrf).toBe("placeholder-csrf-val");
     expect(capturedHost).toBeNull();
     expect(capturedBody).toBe(JSON.stringify({ workspace_id: "org_123" }));
     expect(proxied.headers.get("cache-control")).toBe("private, no-store");

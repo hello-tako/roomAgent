@@ -1431,7 +1431,7 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     );
     expect(billingControlPlaneRoom.status).toBe(403);
 
-    // 3. Real Entitlements V2 enforcement: Free org already has 2 rooms (r1, r2) -> 3rd room rejected 402 UPGRADE_REQUIRED
+    // 3. Real Entitlements V2 enforcement: Free org already has 2 rooms (r1, r2) -> 3rd succeeds, 4th rejected 402 UPGRADE_REQUIRED
     const thirdRoomRes = await app.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
         method: "POST",
@@ -1440,13 +1440,28 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
           "content-type": "application/json",
           "x-idempotency-key": "w7_quota_room_3",
         },
+        body: JSON.stringify({ name: "Third Quota Room", department_id: null }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(thirdRoomRes.status).toBe(201);
+
+    const fourthRoomRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          "content-type": "application/json",
+          "x-idempotency-key": "w7_quota_room_4",
+        },
         body: JSON.stringify({ name: "Over Quota Room", department_id: null }),
       }),
       activeEnv,
       ctx,
     );
-    expect(thirdRoomRes.status).toBe(402);
-    expect(((await thirdRoomRes.json()) as { code: string }).code).toBe("UPGRADE_REQUIRED");
+    expect(fourthRoomRes.status).toBe(402);
+    expect(((await fourthRoomRes.json()) as { code: string }).code).toBe("UPGRADE_REQUIRED");
 
     // 4. Ownership transfer updates OrganizationDO authority cleanly
     const xferInit = await app.fetch(

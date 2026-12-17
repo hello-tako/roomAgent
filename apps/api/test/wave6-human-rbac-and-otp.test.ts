@@ -227,11 +227,11 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
       {
         method: "POST",
         headers: {
-          authorization: `Bearer ${bobPersonalSess.token}`,
+          authorization: `Bearer ${switched.token}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({
-          from_org_id: memberPersonalOrg.id,
+          from_org_id: studio.org.id,
           workspace_id: otherStudio.org.id,
         }),
       },

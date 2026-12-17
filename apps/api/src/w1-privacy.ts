@@ -4,9 +4,11 @@ import {
   cancelDodoSubscriptionImmediate,
   enqueueDomainQueueMessage,
   isRealUpstreamDodoSubId,
+  resolveOrgOwnerContact,
   type BillingEnv,
 } from "./billing-service";
 import { isGatewayBearerToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
+import { configuredOrigin } from "./http-guard";
 import { resolveHttpPrincipal } from "./http-principal";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
@@ -227,6 +229,10 @@ export async function executeOrgDeletion(
         .run();
     }
   }
+
+  const ownerContact = env?.DOMAIN_EVENTS?.send
+    ? await resolveOrgOwnerContact(db, orgId).catch(() => null)
+    : null;
 
   const kmsShredReceiptSha256 = await sha256Hex(
     JSON.stringify({ event: "org_deletion_kms_shred", org_id: orgId, shredded_at: nowIso }),
@@ -661,6 +667,25 @@ export async function executeOrgDeletion(
         // Best-effort cleanup of W3 R2 media/collab blobs during org deletion.
       }
     }
+  }
+
+  if (env?.DOMAIN_EVENTS?.send && ownerContact?.email) {
+    const displayName = ownerContact.name || ownerContact.email.split("@")[0] || "there";
+    await Promise.resolve(
+      env.DOMAIN_EVENTS.send({
+        kind: "v12_system_email",
+        org_id: orgId,
+        template_code: "org_deleted",
+        to_email: ownerContact.email,
+        locale: "en",
+        idempotency_key: `org_deleted:${orgId}`,
+        variables: {
+          org_name: org.name,
+          display_name: displayName,
+          deleted_at: nowIso,
+        },
+      }),
+    ).catch(() => undefined);
   }
 
   return {
@@ -1484,6 +1509,36 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
       targetId: auth.orgId,
       metadata: { deletion_scheduled_for: scheduledFor },
     });
+
+    if (c.env.DOMAIN_EVENTS?.send) {
+      const [orgRow, ownerContact] = await Promise.all([
+        c.env.DB.prepare(`SELECT name FROM organizations WHERE id = ? LIMIT 1`)
+          .bind(auth.orgId)
+          .first<{ name: string }>()
+          .catch(() => null),
+        resolveOrgOwnerContact(c.env.DB, auth.orgId).catch(() => null),
+      ]);
+      if (ownerContact?.email) {
+        const displayName = ownerContact.name || ownerContact.email.split("@")[0] || "there";
+        const webOrigin = configuredOrigin(c.env) ?? "https://kumiro.dev";
+        await Promise.resolve(
+          c.env.DOMAIN_EVENTS.send({
+            kind: "v12_system_email",
+            org_id: auth.orgId,
+            template_code: "org_deletion_scheduled",
+            to_email: ownerContact.email,
+            locale: "en",
+            idempotency_key: `org_deletion_scheduled:${auth.orgId}:${scheduledFor}`,
+            variables: {
+              org_name: orgRow?.name || "Kumiro Workspace",
+              display_name: displayName,
+              scheduled_for: scheduledFor,
+              settings_url: `${webOrigin}/app/settings`,
+            },
+          }),
+        ).catch(() => undefined);
+      }
+    }
 
     const updated = await c.env.DB.prepare(
       `SELECT org_id, message_retention_days, audit_retention_days,

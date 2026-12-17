@@ -1,5 +1,6 @@
 import { createId, isId, redactSecrets } from "@ai-company/domain";
 import type { Context } from "hono";
+import { assertEntitlement, planLimitResponse } from "./entitlements";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
@@ -1164,6 +1165,14 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
           return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 5 MB limit.");
         }
         mimeType = rawContentType;
+      }
+
+      const storageCheck = await assertEntitlement(c.env, actor.orgId, {
+        kind: "storage_bytes",
+        bytes: bytes.byteLength,
+      });
+      if (!storageCheck.ok) {
+        return planLimitResponse(c, storageCheck.denial);
       }
 
       const sha256 = await sha256HexBytes(bytes);

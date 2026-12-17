@@ -17,6 +17,11 @@ import {
   notifyProductionTaskEvidence,
 } from "../production-task-workflow";
 import {
+  cancelDodoSubscriptionForRetry,
+  isRealUpstreamDodoSubId,
+  type BillingEnv,
+} from "../billing-service";
+import {
   executeChatBridgeJob,
   isChatBridgeJob,
   sanitizeChatBridgeDeadLetterPayload,
@@ -46,13 +51,8 @@ import {
 } from "../w8-status-emails";
 
 const DELIVERY_TIMEOUT_MS = 5_000;
-const DODO_CANCEL_TIMEOUT_MS = 10_000;
-const DODO_API_BASES = new Set(["https://test.dodopayments.com", "https://live.dodopayments.com"]);
 
-type EventBindings = Env & {
-  DODO_API_BASE?: string;
-  DODO_PAYMENTS_API_KEY?: string;
-};
+type EventBindings = BillingEnv;
 
 interface DodoCancelRetryJob {
   kind: "v12_dodo_cancel_retry";
@@ -70,50 +70,6 @@ function isDodoCancelRetryJob(value: unknown): value is DodoCancelRetryJob {
   );
 }
 
-function resolveDodoCancelBase(env: EventBindings): string | null {
-  const fallback =
-    env.ENV === "prod-kumiro" ? "https://live.dodopayments.com" : "https://test.dodopayments.com";
-  const candidate = (env.DODO_API_BASE?.trim() || fallback).replace(/\/+$/, "");
-  if (!DODO_API_BASES.has(candidate)) return null;
-  try {
-    const parsed = new URL(candidate);
-    if (
-      parsed.protocol !== "https:" ||
-      (parsed.hostname !== "dodopayments.com" && !parsed.hostname.endsWith(".dodopayments.com"))
-    ) {
-      return null;
-    }
-    return candidate;
-  } catch {
-    return null;
-  }
-}
-
-async function clearDodoCancelPending(
-  env: EventBindings,
-  orgId: string,
-  subId: string,
-): Promise<void> {
-  const nowIso = new Date().toISOString();
-  await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE billing_subscriptions
-       SET dodo_cancel_pending = 0, updated_at = ?
-       WHERE org_id = ? AND dodo_subscription_id = ?`,
-    ).bind(nowIso, orgId, subId),
-    env.DB.prepare(
-      `UPDATE organizations
-       SET deletion_status = 'ready', updated_at = ?
-       WHERE id = ?
-         AND deletion_status = 'deletion_retry_pending'
-         AND NOT EXISTS (
-           SELECT 1 FROM billing_subscriptions
-           WHERE org_id = ? AND dodo_cancel_pending = 1 AND dodo_subscription_id != ?
-         )`,
-    ).bind(nowIso, orgId, orgId, subId),
-  ]);
-}
-
 async function processDodoCancelRetryJob(
   env: EventBindings,
   job: DodoCancelRetryJob,
@@ -123,47 +79,26 @@ async function processDodoCancelRetryJob(
   if (!orgId || !subId || /[\r\n\0/]/.test(subId) || subId.length > 160) {
     return;
   }
-  // Local/legacy rows without a real upstream Dodo subscription ID need no remote cancel call.
-  if (subId.startsWith("sub_local_") || subId.startsWith("legacy_v2:")) {
-    await clearDodoCancelPending(env, orgId, subId);
-    return;
-  }
-  if (!/^sub_[A-Za-z0-9_-]+$/.test(subId)) {
+  const isLocalOrLegacy = subId.startsWith("sub_local_") || subId.startsWith("legacy_v2:");
+  if (!isLocalOrLegacy && !isRealUpstreamDodoSubId(subId)) {
     return;
   }
 
-  const base = resolveDodoCancelBase(env);
-  const apiKey = env.DODO_PAYMENTS_API_KEY?.trim() || "";
-  if (!base || !apiKey) {
-    throw new EventDeliveryError("DODO_CANCEL_NOT_CONFIGURED");
-  }
-  if (apiKey.startsWith("dodo_test_") && base !== "https://test.dodopayments.com") {
-    throw new EventDeliveryError("DODO_CANCEL_KEY_MODE_MISMATCH");
-  }
-  if (apiKey.startsWith("dodo_live_") && base !== "https://live.dodopayments.com") {
-    throw new EventDeliveryError("DODO_CANCEL_KEY_MODE_MISMATCH");
-  }
-
-  let res: Response;
-  try {
-    res = await fetch(`${base}/subscriptions/${encodeURIComponent(subId)}`, {
-      method: "PATCH",
-      redirect: "manual",
-      signal: AbortSignal.timeout(DODO_CANCEL_TIMEOUT_MS),
-      headers: {
-        authorization: `Bearer ${apiKey}`,
-        "content-type": "application/json",
-        "idempotency-key": `retry-cancel:${orgId}:${subId}`,
-      },
-      body: JSON.stringify({ status: "cancelled" }),
-    });
-  } catch {
-    throw new EventDeliveryError("DODO_CANCEL_NETWORK_ERROR");
-  }
-
-  await res.body?.cancel().catch(() => {});
-  if (res.ok || res.status === 404) {
-    await clearDodoCancelPending(env, orgId, subId);
+  const res = await cancelDodoSubscriptionForRetry(env, orgId, subId);
+  if (res.ok) {
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `UPDATE organizations
+       SET deletion_status = 'ready', updated_at = ?
+       WHERE id = ?
+         AND deletion_status = 'deletion_retry_pending'
+         AND NOT EXISTS (
+           SELECT 1 FROM billing_subscriptions
+           WHERE org_id = ? AND dodo_cancel_pending = 1 AND dodo_subscription_id != ?
+         )`,
+    )
+      .bind(nowIso, orgId, orgId, subId)
+      .run();
     return;
   }
   if (res.status >= 500 || res.status === 429 || res.status === 408) {
