@@ -304,7 +304,14 @@ export async function executeOrgDeletion(
       .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE employees SET display_name = '[deleted]', status = 'suspended', updated_at = ?
+        `UPDATE employees
+         SET display_name = '[deleted]',
+             status = 'suspended',
+             verified_email = NULL,
+             description = NULL,
+             system_prompt = NULL,
+             avatar_key = NULL,
+             updated_at = ?
          WHERE org_id = ? ${guardSql}`,
       )
       .bind(nowIso, orgId, orgId, nowIso),
@@ -655,9 +662,21 @@ export async function executeOrgDeletion(
       "v10_localization_runs",
       "v10_siem_stream_sinks",
       "v10_watchdog_incidents",
+      "v11_pair_claims",
+      "v11_pending_agent_messages",
+      "v11_room_invites",
+      "room_message_reactions",
+      "room_message_search_index",
+      "task_comments",
     ].map((table) =>
       db.prepare(`DELETE FROM ${table} WHERE org_id = ? ${guardSql}`).bind(orgId, orgId, nowIso),
     ),
+    db
+      .prepare(
+        `DELETE FROM room_human_read_receipts
+         WHERE room_id IN (SELECT id FROM rooms WHERE org_id = ?) ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
     // Crypto-shred KMS DEKs in place so fail-closed status='shredded' tombstones remain intact.
     db
       .prepare(

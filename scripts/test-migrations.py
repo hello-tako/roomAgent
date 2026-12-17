@@ -1905,5 +1905,179 @@ class M1Migration0131Tests(unittest.TestCase):
             db.close()
 
 
+class M2Migration0132And0133Tests(unittest.TestCase):
+    """Exercise 0132 and 0133 on fresh and populated DBs."""
+
+    @staticmethod
+    def _cols(db, table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    def test_0132_and_0133_fresh_schema_and_headers(self):
+        m0132 = [m for m in MIGRATIONS if m.name == "0132_agent_metadata_and_knock_pair.sql"]
+        m0133 = [m for m in MIGRATIONS if m.name == "0133_chat_experience_and_runner_v2.sql"]
+        self.assertEqual(len(m0132), 1)
+        self.assertEqual(len(m0133), 1)
+
+        text_0132 = m0132[0].read_text()
+        text_0133 = m0133[0].read_text()
+        for text in (text_0132, text_0133):
+            lines = text.splitlines()
+            self.assertTrue(lines[0].startswith("-- Rollback:"))
+            self.assertTrue(any(line.startswith("-- Rollback notes:") for line in lines[:5]))
+        self.assertIn(
+            "INSERT INTO room_message_search_index(room_message_search_index) VALUES('rebuild');",
+            text_0133,
+        )
+
+        with database() as db:
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 133])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertTrue(
+                {
+                    "agent_kind", "client_kind", "template_id", "avatar_key", "owner_user_id",
+                    "is_guest", "moderation_mode", "verified_email", "description", "system_prompt",
+                }.issubset(self._cols(db, "employees"))
+            )
+            self.assertIn("room_id", self._cols(db, "gateway_tokens"))
+            self.assertTrue(
+                {
+                    "provider_preset", "custom_headers_enc", "tools_enabled",
+                    "allowed_tools_json", "monthly_budget_cents",
+                    "use_max_completion_tokens", "send_stream_options",
+                }.issubset(self._cols(db, "hosted_agent_runners"))
+            )
+            for table in (
+                "v11_room_invites",
+                "v11_pair_claims",
+                "v11_pending_agent_messages",
+                "room_message_reactions",
+                "room_human_read_receipts",
+                "room_message_search_index",
+                "task_comments",
+            ):
+                self.assertIsNotNone(
+                    db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        (table,),
+                    ).fetchone(),
+                    f"missing table {table}",
+                )
+            for index in (
+                "idx_gateway_tokens_org_room",
+                "idx_v11_room_invites_lookup",
+                "idx_v11_pair_claims_lookup",
+                "idx_v11_pending_msgs_lookup",
+                "idx_room_msg_reactions_lookup",
+                "idx_room_human_read_receipts_user",
+                "idx_task_comments_lookup",
+            ):
+                self.assertIsNotNone(
+                    db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                        (index,),
+                    ).fetchone(),
+                    f"missing index {index}",
+                )
+
+    def test_0132_and_0133_populated_upgrade_and_fts5_trigram(self):
+        pre_0132 = [m for m in MIGRATIONS if int(m.name[:4]) <= 131]
+        m0132 = next(m for m in MIGRATIONS if m.name == "0132_agent_metadata_and_knock_pair.sql")
+        m0133 = next(m for m in MIGRATIONS if m.name == "0133_chat_experience_and_runner_v2.sql")
+
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in pre_0132 if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in pre_0132 if int(m.name[:4]) > 10])
+
+            db.execute(
+                "INSERT INTO gateway_tokens "
+                "(id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash, created_at) "
+                "VALUES ('tok_0132_legacy', 'org_existing', 'employee', 'emp_existing', 'bot_pat', "
+                "'pref_0132', ?, '2026-12-17T00:00:00Z')",
+                ("a" * 64,),
+            )
+            db.execute(
+                "INSERT INTO hosted_agent_runners "
+                "(id, org_id, employee_id, provider, model, api_key_enc, api_key_hint, "
+                " system_prompt, max_tokens, monthly_budget_cents, status, created_by_user_id, "
+                " created_at, updated_at) "
+                "VALUES ('run_0133_legacy', 'org_existing', 'emp_existing', 'openai', 'gpt-4o-mini', "
+                " 'enc:v2:placeholder', '****', 'Be helpful', 512, 750, 'active', 'usr_existing', "
+                " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+
+            db.executescript(f"BEGIN;\n{m0132.read_text()}\n;")
+            db.execute("COMMIT")
+            db.executescript(f"BEGIN;\n{m0133.read_text()}\n;")
+            db.execute("COMMIT")
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT agent_kind, is_guest, moderation_mode, verified_email, description, system_prompt "
+                    "FROM employees WHERE id = 'emp_existing'"
+                ).fetchone(),
+                ("custom", 0, "auto", None, None, None),
+            )
+            self.assertEqual(
+                db.execute("SELECT room_id FROM gateway_tokens WHERE id = 'tok_0132_legacy'").fetchone(),
+                (None,),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT provider_preset, custom_headers_enc, tools_enabled, allowed_tools_json, "
+                    "monthly_budget_cents, use_max_completion_tokens, send_stream_options "
+                    "FROM hosted_agent_runners WHERE id = 'run_0133_legacy'"
+                ).fetchone(),
+                (None, None, 0, "[]", 750, 0, 1),
+            )
+
+            # CHECK constraint enforcement.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE employees SET moderation_mode = 'invalid' WHERE id = 'emp_existing'"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE hosted_agent_runners SET tools_enabled = 2 WHERE id = 'run_0133_legacy'"
+                )
+
+            # FTS5 trigram search and guarded delete.
+            db.executemany(
+                "INSERT INTO room_message_search_index(room_id, org_id, seq, body) VALUES (?, ?, ?, ?)",
+                [
+                    ("room_existing", "org_existing", 1, "Xin chào cả phòng"),
+                    ("room_existing", "org_existing", 2, "Ready to deploy tonight"),
+                    ("room_existing", "org_existing", 3, "日本語テスト開始"),
+                ],
+            )
+            for term, expected_seq in (("Xin chào", 1), ("deploy", 2), ("日本語テスト", 3)):
+                hits = db.execute(
+                    "SELECT seq FROM room_message_search_index "
+                    "WHERE room_message_search_index MATCH ? AND org_id = 'org_existing'",
+                    (f'"{term}"',),
+                ).fetchall()
+                self.assertEqual(hits, [(expected_seq,)], f"trigram mismatch for {term}")
+
+            db.execute(
+                "DELETE FROM room_message_search_index WHERE org_id = 'org_existing' "
+                "AND EXISTS (SELECT 1 FROM organizations WHERE id = 'org_existing')"
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM room_message_search_index").fetchone(),
+                (0,),
+            )
+            db.execute(
+                "INSERT INTO room_message_search_index(room_message_search_index) VALUES('integrity-check')"
+            )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[133])
+        finally:
+            db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

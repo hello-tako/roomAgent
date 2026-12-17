@@ -524,6 +524,14 @@
     {
       "name": "0131_unified_billing_consents_and_email_fix.sql",
       "sha256": "6d2db1997d6a34a5fd0c46f7ebd4f71c6913c0b32292f4872d8099d0428d7e4e"
+    },
+    {
+      "name": "0132_agent_metadata_and_knock_pair.sql",
+      "sha256": "83291761d09d64abd637cf8c55e30355926fdb62e95373ad089f3dd9af866008"
+    },
+    {
+      "name": "0133_chat_experience_and_runner_v2.sql",
+      "sha256": "2496f443e8d327d58cf3a59122d0172638a16e61eee55e750355fe29f55d1b7b"
     }
   ]
 }

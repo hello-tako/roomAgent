@@ -370,6 +370,14 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
         "w4_education_submissions",
         "w4_education_rubrics",
       ] as const;
+      const m2ChildTables = [
+        "v11_pair_claims",
+        "v11_pending_agent_messages",
+        "v11_room_invites",
+        "room_message_reactions",
+        "room_message_search_index",
+        "task_comments",
+      ] as const;
       const batchResults = await env.DB.batch([
         // Pending pre-consent OAuth grants may have org_id IS NULL while referencing target_room_id.
         // Deny active/pending grants when clearing target_room_id so they cannot widen to org-wide.
@@ -496,13 +504,22 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
           roomId,
           ...guardArgs,
         ),
-        ...[...v9V10ChildTables, ...w2ChildTables, ...w3ChildTables, ...w4ChildTables].map(
-          (table) =>
-            env.DB.prepare(`DELETE FROM ${table} WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
-              orgId,
-              roomId,
-              ...guardArgs,
-            ),
+        ...[
+          ...v9V10ChildTables,
+          ...w2ChildTables,
+          ...w3ChildTables,
+          ...w4ChildTables,
+          ...m2ChildTables,
+        ].map((table) =>
+          env.DB.prepare(`DELETE FROM ${table} WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
+            orgId,
+            roomId,
+            ...guardArgs,
+          ),
+        ),
+        env.DB.prepare(`DELETE FROM room_human_read_receipts WHERE room_id=? ${purgeGuard}`).bind(
+          roomId,
+          ...guardArgs,
         ),
         env.DB.prepare(
           `UPDATE w4_agency_clients SET hub_room_id=NULL WHERE org_id=? AND hub_room_id=? ${purgeGuard}`,
