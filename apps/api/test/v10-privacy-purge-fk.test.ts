@@ -1145,4 +1145,150 @@ describe("v10 privacy org deletion & room purge FK integrity", () => {
         .first(),
     ).toEqual({ status: "expired" });
   });
+
+  it("cleans up or anonymizes 0131 email idempotency, consents, leads, subscriptions, and invoices on org deletion", async () => {
+    const { org } = await createStudio("m1-0131-del-target");
+    const { org: otherOrg } = await createStudio("m1-0131-del-other");
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const scheduledMs = nowMs + 7 * 86_400_000;
+    const outboxId = uid("eml");
+    const consentId = uid("ulc");
+    const userLevelConsentId = uid("ulc_user");
+    const otherConsentId = uid("ulc_other");
+    const leadId = uid("lead");
+    const subId = uid("sub");
+    const invId = uid("inv");
+    const otherInvId = uid("inv_other");
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO w8_system_email_outbox (
+           id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+           from_domain, subject, body_text, body_html, idempotency_key, created_at
+         ) VALUES (?, ?, 'welcome', 'en', ?, 'pending', 'cloudflare', 'mail.kumiro.example', 'Hi', 'Hi', '<p>Hi</p>', 'idem_shared_0131', ?)`,
+      ).bind(outboxId, org.id, HASH_A, nowIso),
+      env.DB.prepare(
+        `INSERT INTO w8_email_idempotency (org_id, idempotency_key, outbox_id, created_at)
+         VALUES (?, 'idem_shared_0131', ?, ?)`,
+      ).bind(org.id, outboxId, nowIso),
+      env.DB.prepare(
+        `INSERT INTO w8_email_idempotency (org_id, idempotency_key, outbox_id, created_at)
+         VALUES (?, 'idem_shared_0131', ?, ?)`,
+      ).bind(otherOrg.id, uid("eml_other"), nowIso),
+      env.DB.prepare(
+        `INSERT INTO user_legal_consents (id, user_id, org_id, terms_version, privacy_version, source, ip_hash, accepted_at)
+         VALUES (?, ?, ?, '2026-12-01', '2026-12-01', 'signup', ?, ?)`,
+      ).bind(consentId, org.createdByUserId, org.id, HASH_A, nowIso),
+      env.DB.prepare(
+        `INSERT INTO user_legal_consents (id, user_id, org_id, terms_version, privacy_version, source, ip_hash, accepted_at)
+         VALUES (?, ?, NULL, '2026-12-01', '2026-12-01', 'account', ?, ?)`,
+      ).bind(userLevelConsentId, org.createdByUserId, HASH_B, nowIso),
+      env.DB.prepare(
+        `INSERT INTO user_legal_consents (id, user_id, org_id, terms_version, privacy_version, source, ip_hash, accepted_at)
+         VALUES (?, ?, ?, '2026-12-01', '2026-12-01', 'signup', ?, ?)`,
+      ).bind(otherConsentId, otherOrg.createdByUserId, otherOrg.id, HASH_A, nowIso),
+      env.DB.prepare(
+        `INSERT INTO w7_enterprise_leads (
+           id, org_id, contact_email_hash, contact_email_enc, contact_name, company_name, requested_seats, status, created_at
+         ) VALUES (?, ?, ?, 'enc:v2:placeholder', 'Placeholder Buyer', 'Example Corp', 25, 'new', ?)`,
+      ).bind(leadId, org.id, HASH_A, nowIso),
+      env.DB.prepare(
+        `INSERT INTO billing_subscriptions (
+           dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status,
+           created_at, updated_at, seats, status, plan_tier, seat_quantity,
+           cancel_at_period_end, grace_until, pending_plan_change_json, referred_by_code, trial_used_at
+         ) VALUES (?, ?, ?, 'team_monthly', 'active', 'active', ?, ?, 3, 'active', 'team', 3, 1, ?, '{"target":"pro"}', 'REF1', ?)`,
+      ).bind(subId, org.createdByUserId, org.id, nowIso, nowIso, nowIso, nowIso),
+      env.DB.prepare(
+        `INSERT INTO w7_billing_invoices (
+           id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, amount_cents,
+           currency, status, reason, refunded_cents, created_at, updated_at,
+           dodo_payment_id, subtotal_cents, tax_cents, total_cents, receipt_url, invoice_pdf_url, line_items_json
+         ) VALUES (?, ?, ?, 'team', 'monthly', 3, 6000, 'USD', 'paid', 'subscription', 0, ?, ?, ?, 5500, 500, 6000, 'https://receipt.example.invalid/1', 'https://pdf.example.invalid/1', '[{"desc":"Team"}]')`,
+      ).bind(invId, org.id, uid("dinv"), nowIso, nowIso, uid("pay")),
+      env.DB.prepare(
+        `INSERT INTO w7_billing_invoices (
+           id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, amount_cents,
+           currency, status, reason, refunded_cents, created_at, updated_at, receipt_url
+         ) VALUES (?, ?, ?, 'pro', 'monthly', 1, 800, 'USD', 'paid', 'subscription', 0, ?, ?, 'https://receipt.example.invalid/other')`,
+      ).bind(otherInvId, otherOrg.id, uid("dinv"), nowIso, nowIso),
+    ]);
+
+    await scheduleOrgDeletion(org.id, org.createdByUserId, new Date(scheduledMs).toISOString());
+    const result = await executeOrgDeletion(env.DB, org.id, scheduledMs, env);
+    expect(result.ok).toBe(true);
+    await assertForeignKeysClean();
+
+    expect(
+      await env.DB.prepare(`SELECT status, name, deletion_status FROM organizations WHERE id = ?`)
+        .bind(org.id)
+        .first(),
+    ).toEqual({ status: "suspended", name: "[deleted]", deletion_status: "deleted" });
+    expect(await countRows("w8_system_email_outbox", org.id)).toBe(0);
+    expect(await countRows("w8_email_idempotency", org.id)).toBe(0);
+    expect(await countRows("w8_email_idempotency", otherOrg.id)).toBe(1);
+    expect(await countRows("w7_enterprise_leads", org.id)).toBe(0);
+    expect(await countRows("user_legal_consents", org.id)).toBe(0);
+    expect(
+      await env.DB.prepare(
+        `SELECT user_id, org_id, ip_hash, terms_version FROM user_legal_consents WHERE id = ?`,
+      )
+        .bind(consentId)
+        .first(),
+    ).toEqual({
+      user_id: org.createdByUserId,
+      org_id: null,
+      ip_hash: null,
+      terms_version: "2026-12-01",
+    });
+    expect(
+      await env.DB.prepare(`SELECT ip_hash FROM user_legal_consents WHERE id = ?`)
+        .bind(userLevelConsentId)
+        .first(),
+    ).toEqual({ ip_hash: HASH_B });
+    expect(
+      await env.DB.prepare(`SELECT org_id, ip_hash FROM user_legal_consents WHERE id = ?`)
+        .bind(otherConsentId)
+        .first(),
+    ).toEqual({ org_id: otherOrg.id, ip_hash: HASH_A });
+
+    expect(
+      await env.DB.prepare(
+        `SELECT entitlement_status, status, cancel_at_period_end, grace_until,
+                pending_plan_change_json, referred_by_code, trial_used_at
+         FROM billing_subscriptions WHERE dodo_subscription_id = ?`,
+      )
+        .bind(subId)
+        .first(),
+    ).toEqual({
+      entitlement_status: "revoked",
+      status: "canceled",
+      cancel_at_period_end: 0,
+      grace_until: null,
+      pending_plan_change_json: null,
+      referred_by_code: null,
+      trial_used_at: nowIso,
+    });
+
+    expect(
+      await env.DB.prepare(
+        `SELECT total_cents, tax_cents, receipt_url, invoice_pdf_url, line_items_json
+         FROM w7_billing_invoices WHERE id = ?`,
+      )
+        .bind(invId)
+        .first(),
+    ).toEqual({
+      total_cents: 6000,
+      tax_cents: 500,
+      receipt_url: null,
+      invoice_pdf_url: null,
+      line_items_json: null,
+    });
+    expect(
+      await env.DB.prepare(`SELECT receipt_url FROM w7_billing_invoices WHERE id = ?`)
+        .bind(otherInvId)
+        .first(),
+    ).toEqual({ receipt_url: "https://receipt.example.invalid/other" });
+  });
 });

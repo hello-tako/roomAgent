@@ -1507,5 +1507,403 @@ class Populated0029UpgradeTests(unittest.TestCase):
             db.close()
 
 
+class M1Migration0131Tests(unittest.TestCase):
+    """Exercise 0131_unified_billing_consents_and_email_fix.sql on fresh and populated DBs."""
+
+    @staticmethod
+    def _cols(db, table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    def test_0131_fresh_schema_and_header(self):
+        m0131 = [m for m in MIGRATIONS if m.name.startswith("0131_")]
+        self.assertEqual(len(m0131), 1)
+        lines = m0131[0].read_text().splitlines()
+        self.assertTrue(lines[0].startswith("-- Rollback:"))
+        self.assertTrue(any(line.startswith("-- Rollback notes:") for line in lines[:5]))
+
+        with database() as db:
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 131])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertTrue(
+                {
+                    "status", "plan_tier", "billing_interval", "seat_quantity",
+                    "current_period_start", "trial_ends_at", "trial_used_at", "first_paid_at",
+                    "dunning_attempt", "next_retry_at", "pending_plan_change_json",
+                    "referred_by_code", "dodo_cancel_pending", "refund_status", "dispute_status",
+                }.issubset(self._cols(db, "billing_subscriptions"))
+            )
+            self.assertTrue(
+                {"trial_used_at", "referred_by_code", "deletion_status"}.issubset(
+                    self._cols(db, "organizations")
+                )
+            )
+            self.assertTrue(
+                {"trial_used_at", "terms_version", "privacy_version", "consented_at"}.issubset(
+                    self._cols(db, "human_users")
+                )
+            )
+            self.assertEqual(
+                self._cols(db, "user_legal_consents"),
+                {"id", "user_id", "org_id", "terms_version", "privacy_version", "source", "ip_hash", "accepted_at"},
+            )
+            self.assertTrue(
+                {
+                    "dodo_payment_id", "subtotal_cents", "tax_cents", "total_cents",
+                    "currency", "receipt_url", "invoice_pdf_url", "line_items_json",
+                    "refunded_cents", "refund_status", "dispute_status",
+                }.issubset(self._cols(db, "w7_billing_invoices"))
+            )
+            self.assertEqual(
+                self._cols(db, "w8_email_idempotency"),
+                {"org_id", "idempotency_key", "outbox_id", "created_at"},
+            )
+            self.assertIn("claimed_at", self._cols(db, "w8_system_email_outbox"))
+            self.assertTrue(
+                {"contact_email_enc", "contact_name", "status"}.issubset(
+                    self._cols(db, "w7_enterprise_leads")
+                )
+            )
+            self.assertIn("family_id", self._cols(db, "human_cookie_sessions"))
+            self.assertIn("family_id", self._cols(db, "human_sessions"))
+
+    def test_0131_populated_upgrade_backfill_and_constraints(self):
+        pre_0131 = [m for m in MIGRATIONS if int(m.name[:4]) <= 130]
+        m0131 = [m for m in MIGRATIONS if int(m.name[:4]) == 131]
+        self.assertEqual(len(m0131), 1)
+
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in pre_0131 if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in pre_0131 if int(m.name[:4]) > 10])
+
+            db.execute("BEGIN")
+            db.executemany(
+                "INSERT INTO human_users (id, display_name, created_at) VALUES (?, ?, ?)",
+                [
+                    ("usr_v2_only", "V2 Owner", "2026-12-01T00:00:00Z"),
+                    ("usr_free_only", "Free Owner", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                "INSERT INTO organizations (id, name, status, created_by_user_id, created_at, updated_at) "
+                "VALUES (?, ?, 'active', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [
+                    ("org_v2_paid", "V2 Paid Org", "usr_v2_only"),
+                    ("org_v2_trial_null", "V2 Trial Org", "usr_v2_only"),
+                    ("org_v2_dunning", "V2 Dunning Org", "usr_v2_only"),
+                    ("org_v2_cancelled", "V2 Cancelled Org", "usr_v2_only"),
+                    ("org_v2_business", "V2 Business Org", "usr_v2_only"),
+                    ("org_v2_free_clean", "V2 Clean Free Org", "usr_free_only"),
+                    ("org_v2_free_trialed", "V2 Trialed Free Org", "usr_free_only"),
+                    ("org_v1_only", "V1 Only Org", "usr_existing"),
+                    ("org_v2_dup_sub", "V2 Dup Sub Org", "usr_v2_only"),
+                ],
+            )
+            db.execute(
+                "INSERT INTO billing_customers (user_id, dodo_customer_id, created_at, updated_at) "
+                "VALUES ('usr_v2_only', 'cus_v2_owner_001', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+            )
+            # Existing dual-written v1 + v2 row for org_existing
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, "
+                " current_period_end, created_at, updated_at, seats, dodo_customer_id, cancel_at_period_end) "
+                "VALUES ('sub_v1_existing', 'usr_existing', 'org_existing', 'team_yearly', 'active', 'active', "
+                "        '2027-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 4, 'cus_v1_001', 1)"
+            )
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, "
+                " current_period_end, created_at, updated_at, seats, grace_until, cancel_at_period_end) "
+                "VALUES ('sub_v1_only_grace', 'usr_existing', 'org_v1_only', 'pro_monthly', 'on_hold', 'grace', "
+                "        '2026-12-10T00:00:00Z', '2026-11-10T00:00:00Z', '2026-12-10T00:00:00Z', 1, '2026-12-17T00:00:00Z', 0)"
+            )
+            db.executemany(
+                "INSERT INTO w7_billing_subscriptions_v2 "
+                "(org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status, "
+                " trial_started_at, trial_ends_at, paid_started_at, current_period_start, current_period_end, "
+                " dunning_attempt, next_retry_at, cancel_at_period_end, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "org_existing", "sub_v1_existing", "team", "yearly", 4, "active",
+                        "2026-11-15T00:00:00Z", "2026-11-29T00:00:00Z", "2026-12-01T00:00:00Z",
+                        "2026-12-01T00:00:00Z", "2027-12-01T00:00:00Z", 0, None, 1, "2026-12-10T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_paid", "sub_v2_paid_001", "team", "monthly", 5, "active",
+                        "2026-11-01T00:00:00Z", "2026-11-15T00:00:00Z", "2026-11-15T00:00:00Z",
+                        "2026-12-15T00:00:00Z", "2027-01-15T00:00:00Z", 0, None, 0, "2026-12-15T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_trial_null", None, "pro", "monthly", 1, "trialing",
+                        "2026-12-10T00:00:00Z", "2026-12-24T00:00:00Z", None,
+                        "2026-12-10T00:00:00Z", None, 0, None, 0, "2026-12-10T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_dunning", "sub_v2_dun_001", "pro", "yearly", 1, "dunning",
+                        None, None, "2026-01-01T00:00:00Z",
+                        "2026-12-01T00:00:00Z", "2026-12-16T00:00:00Z", 2, "2026-12-21T00:00:00Z", 0, "2026-12-16T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_cancelled", "sub_v2_can_001", "pro", "monthly", 1, "cancelled",
+                        None, None, "2026-10-01T00:00:00Z",
+                        "2026-10-01T00:00:00Z", "2026-11-01T00:00:00Z", 0, None, 1, "2026-11-01T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_business", "sub_v2_biz_001", "business", "yearly", 12, "refunded",
+                        None, None, "2026-12-01T00:00:00Z",
+                        "2026-12-01T00:00:00Z", "2027-12-01T00:00:00Z", 0, None, 0, "2026-12-05T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_free_clean", None, "free", "monthly", 1, "free",
+                        None, None, None, None, None, 0, None, 0, "2026-12-02T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_free_trialed", None, "free", "monthly", 1, "free",
+                        "2026-11-20T00:00:00Z", "2026-12-04T00:00:00Z", None,
+                        None, None, 0, None, 0, "2026-12-04T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_dup_sub", "sub_v1_only_grace", "pro", "monthly", 1, "active",
+                        None, None, None, None, None, 0, None, 0, "2026-12-11T00:00:00Z",
+                    ),
+                ],
+            )
+            db.executemany(
+                "INSERT INTO w7_billing_invoices "
+                "(id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, "
+                " amount_cents, currency, status, reason, refunded_cents, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'USD', ?, 'subscription', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [
+                    ("inv_0131_paid", "org_existing", "dodo_inv_001", "team", "yearly", 4, 80000, "paid", 0),
+                    ("inv_0131_ref", "org_v2_business", "dodo_inv_002", "business", "yearly", 12, 240000, "refunded", 240000),
+                    ("inv_0131_null", "org_v2_paid", None, "team", "monthly", 5, 10000, "paid", 2000),
+                ],
+            )
+            db.execute(
+                "INSERT INTO w8_system_email_outbox "
+                "(id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name, "
+                " from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at) "
+                "VALUES ('eml_0131_1', 'org_existing', 'welcome', 'en', 'rhash_1', 'dry_run', 'dry_run', "
+                "        'mail.kumiro.example', 'Welcome', 'Hello', '<p>Hello</p>', 'idem_existing_1', NULL, '2026-12-12T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO human_cookie_sessions "
+                "(session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at) "
+                "VALUES (?, 'org_existing', 'usr_existing', 'placeholder_csrf_hash', NULL, '2026-12-12T00:00:00Z', NULL)",
+                ("c" * 64,),
+            )
+            db.execute(
+                "INSERT INTO human_sessions "
+                "(id, org_id, user_id, token_hash, expires_at, revoked_at, created_at) "
+                "VALUES ('hses_0131_1', 'org_existing', 'usr_existing', 'placeholder_sess_hash', '2027-01-01T00:00:00Z', NULL, '2026-12-12T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO w7_enterprise_leads "
+                "(id, org_id, contact_email_hash, company_name, requested_seats, region_preference, notes, created_at) "
+                "VALUES ('lead_0131_1', 'org_existing', 'ehash_1', 'Example Corp', 50, 'auto', 'Need SSO', '2026-12-12T00:00:00Z')"
+            )
+            db.execute("COMMIT")
+
+            # Apply 0131 inside an explicit transaction with PRAGMA foreign_keys = ON.
+            db.executescript(f"BEGIN;\n{m0131[0].read_text()}\n;")
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone(), (1,))
+            db.execute("COMMIT")
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+            # Existing v1 row normalized + enriched from matching v2 row without duplication.
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM billing_subscriptions WHERE org_id = 'org_existing'"
+                ).fetchone(),
+                (1,),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, plan_tier, billing_interval, seat_quantity, trial_used_at, first_paid_at, current_period_start "
+                    "FROM billing_subscriptions WHERE dodo_subscription_id = 'sub_v1_existing'"
+                ).fetchone(),
+                (
+                    "active", "team", "yearly", 4,
+                    "2026-11-15T00:00:00Z", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z",
+                ),
+            )
+
+            # v2-only rows backfilled cleanly; pristine free skipped; colliding sub_id ignored.
+            self.assertEqual(
+                db.execute(
+                    "SELECT dodo_subscription_id, plan_code, plan_tier, billing_interval, seats, seat_quantity, "
+                    "       status, entitlement_status, dodo_customer_id, first_paid_at "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_paid'"
+                ).fetchone(),
+                (
+                    "sub_v2_paid_001", "team_monthly", "team", "monthly", 5, 5,
+                    "active", "active", "cus_v2_owner_001", "2026-11-15T00:00:00Z",
+                ),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT dodo_subscription_id, plan_code, status, entitlement_status, trial_used_at, trial_ends_at "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_trial_null'"
+                ).fetchone(),
+                (
+                    "legacy_v2:org_v2_trial_null", "pro_monthly", "trialing", "active",
+                    "2026-12-10T00:00:00Z", "2026-12-24T00:00:00Z",
+                ),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT plan_code, status, entitlement_status, dunning_attempt, next_retry_at, grace_until "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_dunning'"
+                ).fetchone(),
+                (
+                    "pro_yearly", "past_due", "grace", 2, "2026-12-21T00:00:00Z", "2026-12-21T00:00:00Z",
+                ),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, provider_status, entitlement_status, cancel_at_period_end "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_cancelled'"
+                ).fetchone(),
+                ("canceled", "cancelled", "revoked", 1),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT plan_code, plan_tier, status, refund_status, seat_quantity "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_business'"
+                ).fetchone(),
+                ("team_yearly", "business", "refunded", "succeeded", 12),
+            )
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM billing_subscriptions WHERE org_id = 'org_v2_free_clean'"
+                ).fetchone()
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, trial_used_at FROM billing_subscriptions WHERE org_id = 'org_v2_free_trialed'"
+                ).fetchone(),
+                ("free", "2026-11-20T00:00:00Z"),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, plan_tier, billing_interval FROM billing_subscriptions WHERE dodo_subscription_id = 'sub_v1_only_grace'"
+                ).fetchone(),
+                ("past_due", "pro", "monthly"),
+            )
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM billing_subscriptions WHERE org_id = 'org_v2_dup_sub'"
+                ).fetchone()
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE billing_subscriptions SET status = 'invalid_status' WHERE org_id = 'org_existing'"
+                )
+
+            # trial_used_at backfilled onto organizations and human_users.
+            self.assertEqual(
+                db.execute("SELECT trial_used_at FROM organizations WHERE id = 'org_v2_trial_null'").fetchone(),
+                ("2026-12-10T00:00:00Z",),
+            )
+            self.assertEqual(
+                db.execute("SELECT trial_used_at FROM organizations WHERE id = 'org_v2_free_clean'").fetchone(),
+                (None,),
+            )
+            self.assertEqual(
+                db.execute("SELECT trial_used_at FROM human_users WHERE id = 'usr_v2_only'").fetchone(),
+                ("2026-11-01T00:00:00Z",),
+            )
+
+            # w7_billing_invoices preserved, refund_status mapped, widened status CHECK, partial UNIQUE index.
+            self.assertEqual(
+                db.execute(
+                    "SELECT id, refund_status FROM w7_billing_invoices ORDER BY id"
+                ).fetchall(),
+                [("inv_0131_null", "partial"), ("inv_0131_paid", "none"), ("inv_0131_ref", "succeeded")],
+            )
+            db.execute(
+                "INSERT INTO w7_billing_invoices "
+                "(id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, "
+                " amount_cents, currency, status, reason, refunded_cents, created_at, updated_at, dodo_payment_id) "
+                "VALUES ('inv_0131_proc', 'org_existing', NULL, 'pro', 'monthly', 1, 800, 'USD', "
+                "        'processing', 'subscription', 0, '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'pay_unique_01')"
+            )
+            # Duplicate NULL dodo_payment_id is allowed.
+            db.execute(
+                "INSERT INTO w7_billing_invoices "
+                "(id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, "
+                " amount_cents, currency, status, reason, refunded_cents, created_at, updated_at, dodo_payment_id) "
+                "VALUES ('inv_0131_null_pay_2', 'org_existing', NULL, 'pro', 'monthly', 1, 800, 'USD', "
+                "        'failed', 'subscription', 0, '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', NULL)"
+            )
+            # Duplicate non-NULL dodo_payment_id is rejected by idx_w7_inv_dodo_payment.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w7_billing_invoices "
+                    "(id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, "
+                    " amount_cents, currency, status, reason, refunded_cents, created_at, updated_at, dodo_payment_id) "
+                    "VALUES ('inv_0131_dup_pay', 'org_v2_paid', NULL, 'pro', 'monthly', 1, 800, 'USD', "
+                    "        'paid', 'subscription', 0, '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'pay_unique_01')"
+                )
+
+            # w8_email_idempotency backfilled; outbox accepts 'pending', new templates, and same key across orgs.
+            self.assertEqual(
+                db.execute(
+                    "SELECT org_id, idempotency_key, outbox_id FROM w8_email_idempotency"
+                ).fetchall(),
+                [("org_existing", "idem_existing_1", "eml_0131_1")],
+            )
+            db.execute(
+                "INSERT INTO w8_system_email_outbox "
+                "(id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name, "
+                " from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at, claimed_at) "
+                "VALUES ('eml_0131_cross', 'org_v2_paid', 'invoice_receipt', 'vi', 'rhash_2', 'pending', 'cloudflare', "
+                "        'mail.kumiro.example', 'Receipt', 'Paid', '<p>Paid</p>', 'idem_existing_1', NULL, "
+                "        '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w8_system_email_outbox "
+                    "(id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name, "
+                    " from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at) "
+                    "VALUES ('eml_0131_same_dup', 'org_existing', 'welcome', 'en', 'rhash_1', 'pending', 'cloudflare', "
+                    "        'mail.kumiro.example', 'Dup', 'Dup', '<p>Dup</p>', 'idem_existing_1', NULL, '2026-12-17T00:00:00Z')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE w8_system_email_outbox SET delivery_mode = 'bogus_mode' WHERE id = 'eml_0131_1'"
+                )
+
+            # Existing lead + sessions preserved with new defaults.
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, contact_email_enc, contact_name FROM w7_enterprise_leads WHERE id = 'lead_0131_1'"
+                ).fetchone(),
+                ("new", None, None),
+            )
+            self.assertEqual(
+                db.execute("SELECT family_id FROM human_cookie_sessions WHERE session_id = ?", ("c" * 64,)).fetchone(),
+                (None,),
+            )
+            self.assertEqual(
+                db.execute("SELECT family_id FROM human_sessions WHERE id = 'hses_0131_1'").fetchone(),
+                (None,),
+            )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[131])
+        finally:
+            db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

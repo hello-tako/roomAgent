@@ -235,7 +235,8 @@ class D1PreflightTests(unittest.TestCase):
         db = database(len(FILES))
         db.execute("PRAGMA foreign_keys = OFF")
         db.execute(
-            "INSERT INTO organizations VALUES ('org_orphan', 'Orphan', 'active', 'usr_missing', 'now', 'now')"
+            "INSERT INTO organizations (id, name, status, created_by_user_id, created_at, updated_at) "
+            "VALUES ('org_orphan', 'Orphan', 'active', 'usr_missing', 'now', 'now')"
         )
         report = verify(evidence(db))
         self.assertIn("FOREIGN_KEY_VIOLATION", reasons(report, "STAGING_MIGRATION_SCHEMA_VERIFIED"))

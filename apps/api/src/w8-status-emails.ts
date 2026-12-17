@@ -1762,7 +1762,7 @@ export function registerW8StatusEmailRoutes(
          id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
          from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
        ) VALUES (?, ?, ?, ?, ?, 'dry_run', ?, ?, ?, ?, ?, ?, NULL, ?)
-       ON CONFLICT(idempotency_key) DO NOTHING`,
+       ON CONFLICT(org_id, idempotency_key) DO NOTHING`,
     )
       .bind(
         emailId,
@@ -1785,10 +1785,10 @@ export function registerW8StatusEmailRoutes(
         `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
                 from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
          FROM w8_system_email_outbox
-         WHERE idempotency_key = ?
+         WHERE org_id = ? AND idempotency_key = ?
          LIMIT 1`,
       )
-        .bind(idempotencyKey)
+        .bind(auth.orgId, idempotencyKey)
         .first<OutboxRow>();
       if (raced) {
         return respondExistingOutbox(raced);

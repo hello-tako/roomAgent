@@ -520,6 +520,10 @@
     {
       "name": "0130_v10_h3_compliance_ocsf_siem_watchdog.sql",
       "sha256": "e5520f2ecf035b3d429b183dab37c71d99d9a7f5114f116ca0a067caa05fe8a3"
+    },
+    {
+      "name": "0131_unified_billing_consents_and_email_fix.sql",
+      "sha256": "e8fc911eee8f077335d00f6cfa44ccaf8749cece8ac73d662a9c4bc3a9803a82"
     }
   ]
 }

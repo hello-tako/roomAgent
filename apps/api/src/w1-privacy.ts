@@ -139,7 +139,7 @@ export async function executeOrgDeletion(
   const batchResults = await db.batch([
     db
       .prepare(
-        `UPDATE organizations SET status = 'suspended', name = '[deleted]', updated_at = ?
+        `UPDATE organizations SET status = 'suspended', name = '[deleted]', deletion_status = 'deleted', updated_at = ?
          WHERE id = ? ${guardSql}`,
       )
       .bind(nowIso, orgId, orgId, nowIso),
@@ -406,6 +406,46 @@ export async function executeOrgDeletion(
     db
       .prepare(`DELETE FROM w8_system_email_outbox WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w8_email_idempotency WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w7_enterprise_leads WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    // Retain legal consent acceptance proof per user while scrubbing ip_hash and detaching the deleted org.
+    db
+      .prepare(
+        `UPDATE user_legal_consents
+         SET ip_hash = NULL, org_id = NULL
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    // Retain minimal billing/tax records for statutory accounting retention (up to 7 years per privacy.md);
+    // revoke local subscription entitlements/metadata (upstream Dodo cancellation runs prior to batch in T016)
+    // and clear optional invoice receipt/PDF links and line-item payloads.
+    db
+      .prepare(
+        `UPDATE billing_subscriptions
+         SET entitlement_status = 'revoked',
+             status = CASE WHEN status IN ('refunded', 'disputed') THEN status ELSE 'canceled' END,
+             cancel_at_period_end = 0,
+             grace_until = NULL,
+             pending_plan_change_json = NULL,
+             referred_by_code = NULL,
+             updated_at = ?
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w7_billing_invoices
+         SET receipt_url = NULL,
+             invoice_pdf_url = NULL,
+             line_items_json = NULL,
+             updated_at = ?
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
         `UPDATE v9_cloud_worktrees SET parent_worktree_id = NULL
