@@ -142,6 +142,7 @@ async function resolvePublicApiGatewayPrincipal(c: Ctx, requiredScope: string | 
   const auth = c.req.header("authorization");
   const primary = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope, {
     allowWhenV7Disabled: true,
+    request: c.req.raw,
   });
   if (
     primary.decision === "DENY" &&
@@ -151,6 +152,7 @@ async function resolvePublicApiGatewayPrincipal(c: Ctx, requiredScope: string | 
   ) {
     const base = await resolveGatewayPrincipal(c.env, auth, undefined, undefined, {
       allowWhenV7Disabled: true,
+      request: c.req.raw,
     });
     if (base.decision === "ALLOW" && base.actorType === "human") {
       const w7Role = await resolveW7HumanRole(c.env, base.orgId, base.actorId);
@@ -212,6 +214,7 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
         cookieHeader,
         method: c.req.method,
         csrfHeader: c.req.header("x-csrf-token"),
+        request: c.req.raw,
       });
       if (cookieRes.decision === "ALLOW" && cookieRes.actorId) {
         humanUserId = cookieRes.actorId;
@@ -256,6 +259,7 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
 
   const principal = await resolveGatewayPrincipal(c.env, auth, undefined, undefined, {
     allowWhenV7Disabled: true,
+    request: c.req.raw,
   });
   if (principal.decision !== "ALLOW") {
     return { ok: false, response: denyGateway(c, principal.reason) };
@@ -1471,7 +1475,7 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
       c.req.header("authorization"),
       undefined,
       undefined,
-      { allowWhenV7Disabled: true },
+      { allowWhenV7Disabled: true, request: c.req.raw },
     );
     if (principal.decision !== "ALLOW") {
       return denyGateway(c, principal.reason);
@@ -1490,7 +1494,7 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
       c.req.header("authorization"),
       undefined,
       "task.read",
-      { allowWhenV7Disabled: true },
+      { allowWhenV7Disabled: true, request: c.req.raw },
     );
     if (principal.decision !== "ALLOW") {
       return denyGateway(c, principal.reason);

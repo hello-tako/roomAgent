@@ -1,0 +1,1245 @@
+import { createId, sha256Hex } from "@ai-company/domain";
+import { evictDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { describe, expect, it, vi } from "vitest";
+import { dispatchA2APushNotifications } from "../src/a2a-route";
+import { generateGatewayToken, randomHex } from "../src/gateway-auth";
+import worker from "../src/index";
+import { executePushDeliveryJob, type PushDeliveryQueueJob } from "../src/push-queue";
+import {
+  computeDpopAccessTokenHashB64Url,
+  computeEcP256JwkThumbprintB64Url,
+  type EcP256PublicJwk,
+} from "../src/v9-dpop-merkle-admin2";
+import { signWebhookPayload } from "../src/webhooks-route";
+import {
+  agentStub,
+  artifactStub,
+  createStudio,
+  hire,
+  openBrowserSession,
+  organizationStub,
+  roomStub,
+} from "./helpers";
+
+const BASE_URL = "https://api.kumiro.test";
+const TEST_ENC_KEY = ["v11", "w1", "protocol", "enc", "key", "32chars!"].join("-");
+const dummyCtx = {
+  waitUntil: () => {},
+  passThroughOnException: () => {},
+} as unknown as ExecutionContext;
+
+function withEnv(overrides: Record<string, unknown> = {}): Env {
+  const descriptors: PropertyDescriptorMap = {};
+  for (const [key, value] of Object.entries(overrides)) {
+    descriptors[key] = { value, enumerable: true, configurable: true };
+  }
+  return Object.create(env, descriptors) as Env;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+function encodeJsonB64Url(value: unknown): string {
+  return bytesToBase64Url(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+async function generateDpopKeyPair() {
+  const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const pubRaw = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
+  const publicJwk: EcP256PublicJwk = {
+    kty: "EC",
+    crv: "P-256",
+    x: pubRaw.x!,
+    y: pubRaw.y!,
+  };
+  const jkt = await computeEcP256JwkThumbprintB64Url(publicJwk);
+  return { privateKey: pair.privateKey, publicJwk, jkt };
+}
+
+async function signDpopProof(input: {
+  privateKey: CryptoKey;
+  publicJwk: EcP256PublicJwk;
+  htm: string;
+  htu: string;
+  accessToken: string;
+}): Promise<string> {
+  const header = { typ: "dpop+jwt", alg: "ES256", jwk: input.publicJwk };
+  const payload = {
+    htm: input.htm,
+    htu: input.htu,
+    jti: `jti_${crypto.randomUUID()}`,
+    iat: Math.floor(Date.now() / 1000),
+    ath: await computeDpopAccessTokenHashB64Url(input.accessToken),
+  };
+  const signingInput = `${encodeJsonB64Url(header)}.${encodeJsonB64Url(payload)}`;
+  const sig = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    input.privateKey,
+    new TextEncoder().encode(signingInput),
+  );
+  return `${signingInput}.${bytesToBase64Url(new Uint8Array(sig))}`;
+}
+
+async function insertGatewayToken(input: {
+  orgId: string;
+  actorType: "human" | "employee";
+  actorId: string;
+  kind: "bot_pat" | "oauth_access";
+  scopes: string[];
+  expiresAt?: string | null;
+}): Promise<{ id: string; raw: string }> {
+  const gen = await generateGatewayToken(input.kind);
+  const id = createId("tok");
+  const now = new Date().toISOString();
+  const expiresAt =
+    input.expiresAt === undefined ? new Date(Date.now() + 3600_000).toISOString() : input.expiresAt;
+  await env.DB.prepare(
+    `INSERT INTO gateway_tokens
+       (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+        scopes_json, name, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      id,
+      input.orgId,
+      input.actorType,
+      input.actorId,
+      input.kind,
+      gen.prefix,
+      gen.hash,
+      JSON.stringify(input.scopes),
+      `test-${input.kind}`,
+      expiresAt,
+      now,
+    )
+    .run();
+  return { id, raw: gen.raw };
+}
+
+async function insertDpopToken(input: {
+  orgId: string;
+  roomId: string;
+  taskId: string;
+  employeeId: string;
+  issuedByUserId: string;
+  dpopJkt: string;
+  scopes: string[];
+}): Promise<{ id: string; raw: string }> {
+  const raw = `${["kmr", "ett"].join("_")}_${randomHex(24)}`;
+  const hash = await sha256Hex(raw);
+  const id = createId("tok");
+  const now = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 600_000).toISOString();
+  await env.DB.prepare(
+    `INSERT INTO v9_ephemeral_task_tokens (
+       id, org_id, room_id, task_id, employee_id, issued_by_user_id,
+       token_sha256, dpop_jkt, attenuated_scopes_json, lease_globs_json,
+       status, expires_at, created_at, revoked_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'active', ?, ?, NULL)`,
+  )
+    .bind(
+      id,
+      input.orgId,
+      input.roomId,
+      input.taskId,
+      input.employeeId,
+      input.issuedByUserId,
+      hash,
+      input.dpopJkt,
+      JSON.stringify(input.scopes),
+      expiresAt,
+      now,
+    )
+    .run();
+  return { id, raw };
+}
+
+async function setupWorkspace(label: string) {
+  const { store, org } = await createStudio(label);
+  const orgDo = organizationStub(org.id);
+  const ownerActor = { orgId: org.id, actorType: "human" as const, actorId: org.createdByUserId };
+  const ownerSess = await orgDo.issueHumanSession({ ...ownerActor, ttlSeconds: 3600 });
+  if (ownerSess.decision !== "ALLOW" || !ownerSess.token) {
+    throw new Error(`Owner session failed: ${ownerSess.reason}`);
+  }
+
+  const roomA = await store.createRoom(org.id, { name: `${label} A`, departmentId: null });
+  const roomB = await store.createRoom(org.id, { name: `${label} B`, departmentId: null });
+
+  const makeEmployee = async (
+    name: string,
+    roleCode: "employee" | "manager" = "manager",
+    joinRoomId: string | null = roomA.id,
+  ) => {
+    const emp = await hire(store, org.id, name);
+    await orgDo.adoptEmployee({ ...ownerActor, employeeId: emp.id });
+    const role = await store.getRoleByCode(org.id, roleCode);
+    if (!role) throw new Error(`Missing role ${roleCode}`);
+    await orgDo.assignRole({ ...ownerActor, employeeId: emp.id, roleId: role.id });
+    if (joinRoomId) {
+      const joined = await roomStub(org.id, joinRoomId).join({
+        ...ownerActor,
+        roomId: joinRoomId,
+        employeeId: emp.id,
+      });
+      if (joined.decision !== "ALLOW") throw new Error(`Join failed: ${joined.reason}`);
+    }
+    return emp;
+  };
+
+  const memberEmp = await makeEmployee(`${label} Member`, "manager", roomA.id);
+  const outsiderEmp = await makeEmployee(`${label} Outsider`, "manager", roomB.id);
+
+  const outsiderUser = await store.createHumanUser({ displayName: `${label} Human` });
+  await orgDo.upsertHumanMember({ ...ownerActor, targetUserId: outsiderUser.id, role: "member" });
+  const outsiderHumanSess = await orgDo.issueHumanSession({
+    orgId: org.id,
+    actorType: "human",
+    actorId: outsiderUser.id,
+    ttlSeconds: 3600,
+  });
+  if (outsiderHumanSess.decision !== "ALLOW" || !outsiderHumanSess.token) {
+    throw new Error(`Outsider human session failed: ${outsiderHumanSess.reason}`);
+  }
+
+  return {
+    store,
+    org,
+    orgDo,
+    ownerToken: ownerSess.token,
+    roomA,
+    roomB,
+    memberEmp,
+    outsiderEmp,
+    outsiderUser,
+    outsiderHumanToken: outsiderHumanSess.token,
+  };
+}
+
+describe("Wave V11-1 protocol security hardening", () => {
+  it("A2A enforces push-config scopes, room membership, encrypted pushToken, and DPoP request forwarding", async () => {
+    const ws = await setupWorkspace("V11 A2A");
+    const encEnv = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: TEST_ENC_KEY });
+    const noKeyEnv = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: "" });
+    const shortKeyEnv = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: "too-short" });
+
+    const a2a = (
+      method: string,
+      params: Record<string, unknown>,
+      headers: Record<string, string>,
+      runtimeEnv: Env = encEnv,
+    ) =>
+      worker.fetch(
+        new Request(`${BASE_URL}/orgs/${ws.org.id}/a2a`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        }),
+        runtimeEnv,
+        dummyCtx,
+      );
+
+    // Owner creates A2A task in roomA
+    const createRes = await a2a(
+      "message/send",
+      {
+        employee_id: ws.memberEmp.id,
+        room_id: ws.roomA.id,
+        message: { role: "user", parts: [{ text: "Run release check" }] },
+      },
+      { authorization: `Bearer ${ws.ownerToken}` },
+    );
+    expect(createRes.status).toBe(200);
+    const created = (await createRes.json()) as {
+      result: { id: string; task_id: string };
+    };
+    const a2aTaskId = created.result.id;
+    const linkedTaskId = created.result.task_id;
+    expect(a2aTaskId).toMatch(/^a2a_/);
+    expect(linkedTaskId).toMatch(/^task_/);
+
+    // 1. task.read-only gateway token: allowed on tasks/get, rejected on tasks/pushNotificationConfig/set
+    const readOnlyPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["task.read"],
+    });
+    const getOk = await a2a(
+      "tasks/get",
+      { id: a2aTaskId },
+      { authorization: `Bearer ${readOnlyPat.raw}` },
+    );
+    expect(getOk.status).toBe(200);
+
+    const pushReadOnly = await a2a(
+      "tasks/pushNotificationConfig/set",
+      { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/a2a" } },
+      { authorization: `Bearer ${readOnlyPat.raw}` },
+    );
+    expect(pushReadOnly.status).toBe(403);
+
+    // 2. task.read-only 64-hex runtime token rejected on tasks/pushNotificationConfig/set
+    const readOnlyRuntime = await openBrowserSession(ws.org, ws.memberEmp.id, ["task.read"]);
+    const pushRuntimeReadOnly = await a2a(
+      "tasks/pushNotificationConfig/set",
+      { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/a2a" } },
+      {
+        authorization: `Bearer ${readOnlyRuntime.token}`,
+        "x-employee-id": ws.memberEmp.id,
+      },
+    );
+    expect(pushRuntimeReadOnly.status).toBe(403);
+
+    // 3. Non-member employee (even with full task scopes) rejected on get, push config, and cancel
+    const outsiderPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.outsiderEmp.id,
+      kind: "bot_pat",
+      scopes: ["task.read", "task.create", "task.accept", "task.cancel"],
+    });
+    expect(
+      (await a2a("tasks/get", { id: a2aTaskId }, { authorization: `Bearer ${outsiderPat.raw}` }))
+        .status,
+    ).toBe(403);
+    expect(
+      (
+        await a2a(
+          "tasks/pushNotificationConfig/set",
+          { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/a2a" } },
+          { authorization: `Bearer ${outsiderPat.raw}` },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (await a2a("tasks/cancel", { id: a2aTaskId }, { authorization: `Bearer ${outsiderPat.raw}` }))
+        .status,
+    ).toBe(403);
+
+    // 4. Non-member human (not admin/owner, no room role) rejected on get and push config
+    expect(
+      (
+        await a2a(
+          "tasks/get",
+          { id: a2aTaskId },
+          { authorization: `Bearer ${ws.outsiderHumanToken}` },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await a2a(
+          "tasks/pushNotificationConfig/set",
+          { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/a2a" } },
+          { authorization: `Bearer ${ws.outsiderHumanToken}` },
+        )
+      ).status,
+    ).toBe(403);
+
+    // 5. Missing/short encryption key fails closed (503 ENCRYPTION_KEY_UNCONFIGURED) when pushToken is supplied
+    const acceptPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["task.accept"],
+    });
+    const pushTokenValue = `cbv_${randomHex(16)}`;
+    for (const badEnv of [env, noKeyEnv, shortKeyEnv]) {
+      const failRes = await a2a(
+        "tasks/pushNotificationConfig/set",
+        {
+          id: a2aTaskId,
+          pushNotificationConfig: {
+            url: "https://hooks.kumiro.test/a2a-auth",
+            token: pushTokenValue,
+          },
+        },
+        { authorization: `Bearer ${acceptPat.raw}` },
+        badEnv,
+      );
+      expect(failRes.status).toBe(503);
+      const failJson = (await failRes.json()) as {
+        error: { message: string; data?: { code?: string } };
+      };
+      expect(failJson.error.data?.code).toBe("ENCRYPTION_KEY_UNCONFIGURED");
+    }
+    const beforeRow = await env.DB.prepare(
+      `SELECT push_url, push_token_hash FROM a2a_tasks WHERE id = ?`,
+    )
+      .bind(a2aTaskId)
+      .first<{ push_url: string | null; push_token_hash: string | null }>();
+    expect(beforeRow?.push_token_hash).toBeNull();
+    expect(beforeRow?.push_url).toBeNull();
+
+    // 6. Without pushToken, missing encryption key remains allowed for backwards compatibility
+    const noTokenOk = await a2a(
+      "tasks/pushNotificationConfig/set",
+      { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/a2a-plain" } },
+      { authorization: `Bearer ${ws.ownerToken}` },
+      noKeyEnv,
+    );
+    expect(noTokenOk.status).toBe(200);
+
+    // 7. Member with task.accept and valid encryption key stores enc:v1: ciphertext (not plaintext or sha256)
+    const setOk = await a2a(
+      "tasks/pushNotificationConfig/set",
+      {
+        id: a2aTaskId,
+        pushNotificationConfig: {
+          url: "https://hooks.kumiro.test/a2a-auth",
+          token: pushTokenValue,
+        },
+      },
+      { authorization: `Bearer ${acceptPat.raw}` },
+      encEnv,
+    );
+    expect(setOk.status).toBe(200);
+
+    const storedRow = await env.DB.prepare(
+      `SELECT push_url, push_token_hash FROM a2a_tasks WHERE id = ?`,
+    )
+      .bind(a2aTaskId)
+      .first<{ push_url: string | null; push_token_hash: string | null }>();
+    const storedUrl = storedRow?.push_url ?? "";
+    expect(storedUrl.startsWith("enc:v1:")).toBe(true);
+    expect(storedUrl).not.toContain("hooks.kumiro.test");
+    const storedToken = storedRow?.push_token_hash ?? "";
+    expect(storedToken.startsWith("enc:v1:")).toBe(true);
+    expect(storedToken).not.toBe(pushTokenValue);
+    expect(storedToken).not.toContain(pushTokenValue);
+    expect(storedToken).not.toBe(await sha256Hex(pushTokenValue));
+
+    // 7b. Oversized or control-char pushToken and >64 KiB A2A body are rejected
+    expect(
+      (
+        await a2a(
+          "tasks/pushNotificationConfig/set",
+          {
+            id: a2aTaskId,
+            pushNotificationConfig: {
+              url: "https://hooks.kumiro.test/a2a-auth",
+              token: "x".repeat(2049),
+            },
+          },
+          { authorization: `Bearer ${acceptPat.raw}` },
+          encEnv,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await a2a(
+          "tasks/pushNotificationConfig/set",
+          {
+            id: a2aTaskId,
+            pushNotificationConfig: {
+              url: "https://hooks.kumiro.test/a2a-auth",
+              token: "bad\r\nheader",
+            },
+          },
+          { authorization: `Bearer ${acceptPat.raw}` },
+          encEnv,
+        )
+      ).status,
+    ).toBe(400);
+    const oversizedA2a = await worker.fetch(
+      new Request(`${BASE_URL}/orgs/${ws.org.id}/a2a`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ws.ownerToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tasks/get",
+          pad: "a".repeat(70000),
+        }),
+      }),
+      encEnv,
+      dummyCtx,
+    );
+    expect(oversizedA2a.status).toBe(413);
+
+    // 8. Both direct dispatchA2APushNotifications and queued executePushDeliveryJob deliver decrypted token
+    const capturedDirect: Headers[] = [];
+    const directRes = await dispatchA2APushNotifications(
+      encEnv,
+      ws.org.id,
+      linkedTaskId,
+      "task.updated",
+      { room_id: ws.roomA.id, event_id: "evt_direct_1" },
+      async (_input, init) => {
+        capturedDirect.push(new Headers(init?.headers));
+        return new Response("ok", { status: 200 });
+      },
+    );
+    expect(directRes).toEqual({ attempted: 1, delivered: 1 });
+    expect(capturedDirect[0]?.get("x-a2a-notification-token")).toBe(pushTokenValue);
+
+    const capturedQueued: Headers[] = [];
+    const job: PushDeliveryQueueJob = {
+      kind: "v7_push_delivery",
+      job_kind: "a2a_push",
+      org_id: ws.org.id,
+      target_id: a2aTaskId,
+      delivery_id: "whd_test_a2a_queued_1",
+      event_id: "evt_queued_1",
+      event_type: "task.updated",
+      room_id: ws.roomA.id,
+      payload: { subject_id: linkedTaskId },
+      attempt: 1,
+    };
+    const queuedRes = await executePushDeliveryJob(
+      encEnv,
+      job,
+      async (_input, init) => {
+        capturedQueued.push(new Headers(init?.headers));
+        return new Response("ok", { status: 200 });
+      },
+      5000,
+      async () => Response.json({ Answer: [] }),
+    );
+    expect(queuedRes.outcome).toBe("delivered");
+    expect(capturedQueued[0]?.get("x-a2a-notification-token")).toBe(pushTokenValue);
+
+    // 9. Signed DPoP token validates on A2A (request: c.req.raw forwarded)
+    const dpopEnv = withEnv({ V7_GATEWAY_ENABLED: "1", V10_PROTOCOL_MESH_ENABLED: "1" });
+    const dpopKey = await generateDpopKeyPair();
+    const dpopTok = await insertDpopToken({
+      orgId: ws.org.id,
+      roomId: ws.roomA.id,
+      taskId: linkedTaskId,
+      employeeId: ws.memberEmp.id,
+      issuedByUserId: ws.org.createdByUserId,
+      dpopJkt: dpopKey.jkt,
+      scopes: ["task.read"],
+    });
+    const a2aUrl = `${BASE_URL}/orgs/${ws.org.id}/a2a`;
+    const proof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      publicJwk: dpopKey.publicJwk,
+      htm: "POST",
+      htu: a2aUrl,
+      accessToken: dpopTok.raw,
+    });
+    const dpopGet = await a2a(
+      "tasks/get",
+      { id: a2aTaskId },
+      { authorization: `DPoP ${dpopTok.raw}`, dpop: proof },
+      dpopEnv,
+    );
+    expect(dpopGet.status).toBe(200);
+
+    // 10. DPoP fails closed on roomless/taskless A2A records and missing room_id / mismatched employee_id
+    const roomlessA2aId = `a2a_${randomHex(16)}`;
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO a2a_tasks (id, org_id, room_id, task_id, employee_id, context_id, state, last_message_json, created_at, updated_at)
+       VALUES (?, ?, NULL, NULL, ?, 'ctx_rl', 'submitted', '{}', ?, ?)`,
+    )
+      .bind(roomlessA2aId, ws.org.id, ws.memberEmp.id, nowIso, nowIso)
+      .run();
+    const proofRoomless = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      publicJwk: dpopKey.publicJwk,
+      htm: "POST",
+      htu: a2aUrl,
+      accessToken: dpopTok.raw,
+    });
+    expect(
+      (
+        await a2a(
+          "tasks/get",
+          { id: roomlessA2aId },
+          { authorization: `DPoP ${dpopTok.raw}`, dpop: proofRoomless },
+          dpopEnv,
+        )
+      ).status,
+    ).toBe(403);
+
+    const dpopCreateTok = await insertDpopToken({
+      orgId: ws.org.id,
+      roomId: ws.roomA.id,
+      taskId: linkedTaskId,
+      employeeId: ws.memberEmp.id,
+      issuedByUserId: ws.org.createdByUserId,
+      dpopJkt: dpopKey.jkt,
+      scopes: ["task.create"],
+    });
+    for (const sendParams of [
+      { employee_id: ws.memberEmp.id, message: { role: "user", parts: [{ text: "No room" }] } },
+      {
+        employee_id: ws.outsiderEmp.id,
+        room_id: ws.roomA.id,
+        message: { role: "user", parts: [{ text: "Wrong emp" }] },
+      },
+    ]) {
+      const sendProof = await signDpopProof({
+        privateKey: dpopKey.privateKey,
+        publicJwk: dpopKey.publicJwk,
+        htm: "POST",
+        htu: a2aUrl,
+        accessToken: dpopCreateTok.raw,
+      });
+      expect(
+        (
+          await a2a(
+            "message/send",
+            sendParams,
+            { authorization: `DPoP ${dpopCreateTok.raw}`, dpop: sendProof },
+            dpopEnv,
+          )
+        ).status,
+      ).toBe(403);
+    }
+  });
+
+  it("ACP requires task.create for session/prompt create_task and enforces room membership on fs/read_artifact", async () => {
+    const ws = await setupWorkspace("V11 ACP");
+
+    const acp = (
+      method: string,
+      params: Record<string, unknown>,
+      token: string,
+      extraHeaders: Record<string, string> = {},
+      runtimeEnv: Env = withEnv({ V7_GATEWAY_ENABLED: "1", V10_PROTOCOL_MESH_ENABLED: "1" }),
+    ) =>
+      worker.fetch(
+        new Request(`${BASE_URL}/orgs/${ws.org.id}/acp`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: extraHeaders.authorization ?? `Bearer ${token}`,
+            ...extraHeaders,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        }),
+        runtimeEnv,
+        dummyCtx,
+      );
+
+    // 1. session/prompt with create_task: true rejected without task.create, without posting a stray message
+    const sendOnlyPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["room.message.send"],
+    });
+    const deniedPrompt = await acp(
+      "session/prompt",
+      { room_id: ws.roomA.id, text: "Should not post", create_task: true },
+      sendOnlyPat.raw,
+    );
+    expect(deniedPrompt.status).toBe(403);
+
+    const eventsAfterDeny = await roomStub(ws.org.id, ws.roomA.id).eventsSince({
+      orgId: ws.org.id,
+      roomId: ws.roomA.id,
+      actorType: "human",
+      actorId: ws.org.createdByUserId,
+      afterSeq: 0,
+    });
+    expect(
+      eventsAfterDeny.events.some(
+        (ev) => ev.type === "message.created" && ev.data.body === "Should not post",
+      ),
+    ).toBe(false);
+
+    // 2. Same send-only token succeeds when create_task is omitted
+    const okMsgOnly = await acp(
+      "session/prompt",
+      { room_id: ws.roomA.id, text: "Plain message allowed" },
+      sendOnlyPat.raw,
+    );
+    expect(okMsgOnly.status).toBe(200);
+    const msgOnlyBody = (await okMsgOnly.json()) as { result: { task_id: string | null } };
+    expect(msgOnlyBody.result.task_id).toBeNull();
+
+    // 3. Token with both room.message.send and task.create succeeds with create_task: true
+    const sendAndCreatePat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["room.message.send", "task.create"],
+    });
+    const okWithTask = await acp(
+      "session/prompt",
+      { room_id: ws.roomA.id, text: "Message and task", create_task: true },
+      sendAndCreatePat.raw,
+    );
+    expect(okWithTask.status).toBe(200);
+    const withTaskBody = (await okWithTask.json()) as { result: { task_id: string | null } };
+    expect(withTaskBody.result.task_id).toMatch(/^task_/);
+
+    // 4. fs/read_artifact enforces room membership
+    const putRes = await artifactStub(ws.org.id).put({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      roomId: ws.roomA.id,
+      idempotencyKey: `v11_acp_art_${randomHex(6)}`,
+      artifactId: null,
+      taskId: withTaskBody.result.task_id,
+      mediaType: "text/plain",
+      filename: "notes.txt",
+      checksum: null,
+      bodyBase64: btoa("confidential roomA note"),
+    });
+    expect(putRes.decision).toBe("ALLOW");
+    const artifactId = putRes.artifactId!;
+
+    const memberArtPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["artifact.read"],
+    });
+    const outsiderArtPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.outsiderEmp.id,
+      kind: "bot_pat",
+      scopes: ["artifact.read"],
+    });
+
+    const memberRead = await acp("fs/read_artifact", { artifact_id: artifactId }, memberArtPat.raw);
+    expect(memberRead.status).toBe(200);
+    const memberReadJson = (await memberRead.json()) as {
+      result: { artifact: { id: string; room_id: string; task_room_id?: unknown } };
+    };
+    expect(memberReadJson.result.artifact.id).toBe(artifactId);
+    expect(memberReadJson.result.artifact.room_id).toBe(ws.roomA.id);
+    expect("task_room_id" in memberReadJson.result.artifact).toBe(false);
+
+    expect(
+      (await acp("fs/read_artifact", { artifact_id: artifactId }, outsiderArtPat.raw)).status,
+    ).toBe(403);
+    expect(
+      (await acp("fs/read_artifact", { artifact_id: artifactId }, ws.outsiderHumanToken)).status,
+    ).toBe(403);
+    expect((await acp("fs/read_artifact", { artifact_id: artifactId }, ws.ownerToken)).status).toBe(
+      200,
+    );
+
+    // 5. DPoP forwarding on W5 Public API v1 (/v1/rooms/:roomId/tasks) and ACP
+    const dpopEnv = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      W5_PUBLIC_API_SDK_ENABLED: "1",
+      V10_PROTOCOL_MESH_ENABLED: "1",
+    });
+    const dpopKey = await generateDpopKeyPair();
+    const dpopTok = await insertDpopToken({
+      orgId: ws.org.id,
+      roomId: ws.roomA.id,
+      taskId: withTaskBody.result.task_id!,
+      employeeId: ws.memberEmp.id,
+      issuedByUserId: ws.org.createdByUserId,
+      dpopJkt: dpopKey.jkt,
+      scopes: ["task.read", "artifact.read"],
+    });
+
+    const w5Url = `${BASE_URL}/v1/rooms/${ws.roomA.id}/tasks`;
+    const w5Proof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      publicJwk: dpopKey.publicJwk,
+      htm: "GET",
+      htu: w5Url,
+      accessToken: dpopTok.raw,
+    });
+    const w5Res = await worker.fetch(
+      new Request(w5Url, {
+        method: "GET",
+        headers: { authorization: `DPoP ${dpopTok.raw}`, dpop: w5Proof },
+      }),
+      dpopEnv,
+      dummyCtx,
+    );
+    expect(w5Res.status).toBe(200);
+
+    const acpUrl = `${BASE_URL}/orgs/${ws.org.id}/acp`;
+    const acpProof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      publicJwk: dpopKey.publicJwk,
+      htm: "POST",
+      htu: acpUrl,
+      accessToken: dpopTok.raw,
+    });
+    const dpopArtRes = await acp(
+      "fs/read_artifact",
+      { artifact_id: artifactId },
+      "",
+      { authorization: `DPoP ${dpopTok.raw}`, dpop: acpProof },
+      dpopEnv,
+    );
+    expect(dpopArtRes.status).toBe(200);
+
+    // 6. DPoP fails closed on taskless artifact (task_id IS NULL) in the same room
+    const tasklessPut = await artifactStub(ws.org.id).put({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      roomId: ws.roomA.id,
+      idempotencyKey: `v11_acp_art_notask_${randomHex(6)}`,
+      artifactId: null,
+      taskId: null,
+      mediaType: "text/plain",
+      filename: "room-wide.txt",
+      checksum: null,
+      bodyBase64: btoa("room-wide note"),
+    });
+    expect(tasklessPut.decision).toBe("ALLOW");
+    const tasklessProof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      publicJwk: dpopKey.publicJwk,
+      htm: "POST",
+      htu: acpUrl,
+      accessToken: dpopTok.raw,
+    });
+    expect(
+      (
+        await acp(
+          "fs/read_artifact",
+          { artifact_id: tasklessPut.artifactId! },
+          "",
+          { authorization: `DPoP ${dpopTok.raw}`, dpop: tasklessProof },
+          dpopEnv,
+        )
+      ).status,
+    ).toBe(403);
+  });
+
+  it("webhooks management and inbound delivery remain intact with request context forwarding", async () => {
+    const ws = await setupWorkspace("V11 Webhook");
+    const hookEnv = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: TEST_ENC_KEY });
+    const createRes = await worker.fetch(
+      new Request(`${BASE_URL}/orgs/${ws.org.id}/inbound-hooks`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ws.ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          room_id: ws.roomA.id,
+          name: "CI Hook",
+          target_action: "room.message",
+        }),
+      }),
+      hookEnv,
+      dummyCtx,
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { signing_secret: string; ingest_path: string };
+    const payload = JSON.stringify({ text: "Build green" });
+    const sig = await signWebhookPayload(
+      created.signing_secret,
+      Math.floor(Date.now() / 1000),
+      payload,
+    );
+    const deliverRes = await worker.fetch(
+      new Request(`${BASE_URL}${created.ingest_path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kumiro-signature-256": sig },
+        body: payload,
+      }),
+      hookEnv,
+      dummyCtx,
+    );
+    expect(deliverRes.status).toBe(201);
+    const createdWithId = created as { id?: string; signing_secret: string; ingest_path: string };
+    const roomEvents = await roomStub(ws.org.id, ws.roomA.id).eventsSince({
+      orgId: ws.org.id,
+      roomId: ws.roomA.id,
+      actorType: "human",
+      actorId: ws.org.createdByUserId,
+      afterSeq: 0,
+    });
+    const hookEv = roomEvents.events.find(
+      (ev) => ev.type === "message.created" && ev.data.body === "[CI Hook] Build green",
+    );
+    expect(hookEv?.data.actor_type).toBe("external_chat");
+    expect(hookEv?.data.source).toBe("inbound_webhook");
+    expect(hookEv?.data.actor_id).toBe(`webhook:${createdWithId.id ?? ""}`);
+  });
+
+  it("agent-stream accepts valid kmr_bot_, kmr_at_, kmr_ett_ DPoP, and 64-hex tokens while enforcing revocation and identity checks", async () => {
+    const ws = await setupWorkspace("V11 Stream");
+    const otherWs = await setupWorkspace("V11 Stream Other");
+    const v7On = withEnv({ V7_GATEWAY_ENABLED: "1" });
+    const v7Off = withEnv({ V7_GATEWAY_ENABLED: "0" });
+    const v10On = withEnv({ V7_GATEWAY_ENABLED: "0", V10_PROTOCOL_MESH_ENABLED: "1" });
+
+    const streamUrl = (orgId: string, employeeId: string) =>
+      `${BASE_URL}/orgs/${orgId}/agents/${employeeId}/stream`;
+
+    const openStream = (
+      orgId: string,
+      employeeId: string,
+      headers: Record<string, string>,
+      runtimeEnv: Env = v7On,
+    ) =>
+      worker.fetch(
+        new Request(streamUrl(orgId, employeeId), {
+          method: "GET",
+          headers: { Upgrade: "websocket", ...headers },
+        }),
+        runtimeEnv,
+        dummyCtx,
+      );
+
+    // 1. Bogus token rejected 401
+    expect(
+      (await openStream(ws.org.id, ws.memberEmp.id, { authorization: "Bearer not-a-token" }))
+        .status,
+    ).toBe(401);
+
+    // 2. Spoofed x-kumiro-stream-grant without auth rejected 401
+    expect(
+      (await openStream(ws.org.id, ws.memberEmp.id, { "x-kumiro-stream-grant": "a".repeat(64) }))
+        .status,
+    ).toBe(401);
+
+    // 3. Valid 64-hex runtime token works (and survives concurrent kmr_bot_ connect + strips spoofed grant)
+    const runtime = await openBrowserSession(ws.org, ws.memberEmp.id, ["room.read"]);
+    const rtRes = await openStream(ws.org.id, ws.memberEmp.id, {
+      authorization: `Bearer ${runtime.token}`,
+      "x-kumiro-stream-grant": "f".repeat(64),
+    });
+    expect(rtRes.status).toBe(101);
+    const rtSock = rtRes.webSocket!;
+    rtSock.accept();
+    const rtFrames: Array<{ type: string; data: Record<string, unknown> }> = [];
+    let rtClosed = false;
+    rtSock.addEventListener("message", (ev) =>
+      rtFrames.push(JSON.parse(String(ev.data)) as { type: string; data: Record<string, unknown> }),
+    );
+    rtSock.addEventListener("close", () => {
+      rtClosed = true;
+    });
+    await vi.waitFor(() => expect(rtFrames.some((f) => f.type === "stream.ready")).toBe(true));
+
+    // 4. Valid kmr_bot_ with room.read connects, receives events, pongs, and survives hibernation
+    const botPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["room.read"],
+    });
+    // Rejected when V7 flag is off
+    expect(
+      (
+        await openStream(
+          ws.org.id,
+          ws.memberEmp.id,
+          { authorization: `Bearer ${botPat.raw}` },
+          v7Off,
+        )
+      ).status,
+    ).toBe(401);
+
+    const botRes = await openStream(ws.org.id, ws.memberEmp.id, {
+      authorization: `Bearer ${botPat.raw}`,
+    });
+    expect(botRes.status).toBe(101);
+    const botSock = botRes.webSocket!;
+    botSock.accept();
+    const botFrames: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const botClosed = new Promise<{ code: number }>((resolve) =>
+      botSock.addEventListener("close", (ev) => resolve({ code: ev.code })),
+    );
+    botSock.addEventListener("message", (ev) =>
+      botFrames.push(
+        JSON.parse(String(ev.data)) as { type: string; data: Record<string, unknown> },
+      ),
+    );
+    await vi.waitFor(() => expect(botFrames.some((f) => f.type === "stream.ready")).toBe(true));
+    expect(rtClosed).toBe(false);
+
+    // Ping/pong works for gateway stream socket
+    botSock.send(JSON.stringify({ type: "ping" }));
+    await vi.waitFor(() => expect(botFrames.some((f) => f.type === "pong")).toBe(true));
+
+    // Survives hibernation and receives live pushStreamEvent on BOTH sockets
+    const stub = agentStub(ws.org.id, ws.memberEmp.id);
+    await evictDurableObject(stub, { webSockets: "hibernate" });
+    await stub.pushStreamEvent({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      type: "room.message",
+      data: { room_id: ws.roomA.id, body: "hello gateway stream" },
+    });
+    await vi.waitFor(() => {
+      expect(
+        botFrames.some((f) => f.type === "room.message" && f.data.body === "hello gateway stream"),
+      ).toBe(true);
+      expect(
+        rtFrames.some((f) => f.type === "room.message" && f.data.body === "hello gateway stream"),
+      ).toBe(true);
+    });
+
+    // 5. Wrong employeeId, wrong org, human token, and missing room.read scope are rejected
+    expect(
+      (await openStream(ws.org.id, ws.outsiderEmp.id, { authorization: `Bearer ${botPat.raw}` }))
+        .status,
+    ).toBe(403);
+    expect(
+      (
+        await openStream(otherWs.org.id, otherWs.memberEmp.id, {
+          authorization: `Bearer ${botPat.raw}`,
+        })
+      ).status,
+    ).toBe(404);
+    const humanOauth = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "human",
+      actorId: ws.org.createdByUserId,
+      kind: "oauth_access",
+      scopes: ["room.read"],
+    });
+    expect(
+      (await openStream(ws.org.id, ws.memberEmp.id, { authorization: `Bearer ${humanOauth.raw}` }))
+        .status,
+    ).toBe(403);
+    const noReadPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["task.read"],
+    });
+    expect(
+      (await openStream(ws.org.id, ws.memberEmp.id, { authorization: `Bearer ${noReadPat.raw}` }))
+        .status,
+    ).toBe(403);
+
+    // 6. Revoking the kmr_bot_ closes the active gateway stream on next push and blocks reconnects
+    await env.DB.prepare(`UPDATE gateway_tokens SET revoked_at = ? WHERE id = ?`)
+      .bind(new Date().toISOString(), botPat.id)
+      .run();
+    await stub.pushStreamEvent({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      type: "room.message",
+      data: { room_id: ws.roomA.id, body: "after revoke" },
+    });
+    expect((await botClosed).code).toBe(4001);
+    expect(botFrames.some((f) => f.type === "room.message" && f.data.body === "after revoke")).toBe(
+      false,
+    );
+    expect(
+      (await openStream(ws.org.id, ws.memberEmp.id, { authorization: `Bearer ${botPat.raw}` }))
+        .status,
+    ).toBe(401);
+
+    // Runtime socket remains open after unrelated gateway token revocation
+    expect(rtClosed).toBe(false);
+    rtSock.close();
+
+    // 7. Valid kmr_at_ (oauth_access) also upgrades
+    const empOauth = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "oauth_access",
+      scopes: ["room.read"],
+    });
+    const oauthRes = await openStream(ws.org.id, ws.memberEmp.id, {
+      authorization: `Bearer ${empOauth.raw}`,
+    });
+    expect(oauthRes.status).toBe(101);
+    const oauthSock = oauthRes.webSocket!;
+    oauthSock.accept();
+    oauthSock.close();
+
+    // 8. Valid DPoP kmr_ett_ upgrades when V10_PROTOCOL_MESH_ENABLED === "1", rejected when off or proof invalid
+    const taskId = createId("task");
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO tasks
+         (id, org_id, title, objective, state, creator_type, creator_id, room_id,
+          handoff_count, human_review_required, version, created_at, updated_at)
+       VALUES (?, ?, 'Stream task', 'Verify DPoP', 'CREATED', 'human', ?, ?, 0, 0, 1, ?, ?)`,
+    )
+      .bind(taskId, ws.org.id, ws.org.createdByUserId, ws.roomA.id, nowIso, nowIso)
+      .run();
+    const dpopKey = await generateDpopKeyPair();
+    const dpopTok = await insertDpopToken({
+      orgId: ws.org.id,
+      roomId: ws.roomA.id,
+      taskId,
+      employeeId: ws.memberEmp.id,
+      issuedByUserId: ws.org.createdByUserId,
+      dpopJkt: dpopKey.jkt,
+      scopes: ["room.read"],
+    });
+    const targetUrl = streamUrl(ws.org.id, ws.memberEmp.id);
+    const badProofRes = await openStream(
+      ws.org.id,
+      ws.memberEmp.id,
+      { authorization: `DPoP ${dpopTok.raw}`, dpop: "not-a-jwt" },
+      v10On,
+    );
+    expect(badProofRes.status).toBe(401);
+
+    const proofOff = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      publicJwk: dpopKey.publicJwk,
+      htm: "GET",
+      htu: targetUrl,
+      accessToken: dpopTok.raw,
+    });
+    expect(
+      (
+        await openStream(
+          ws.org.id,
+          ws.memberEmp.id,
+          { authorization: `DPoP ${dpopTok.raw}`, dpop: proofOff },
+          v7On,
+        )
+      ).status,
+    ).toBe(401);
+
+    const proofOn = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      publicJwk: dpopKey.publicJwk,
+      htm: "GET",
+      htu: targetUrl,
+      accessToken: dpopTok.raw,
+    });
+    const dpopRes = await openStream(
+      ws.org.id,
+      ws.memberEmp.id,
+      { authorization: `DPoP ${dpopTok.raw}`, dpop: proofOn },
+      v10On,
+    );
+    expect(dpopRes.status).toBe(101);
+    const dpopSock = dpopRes.webSocket!;
+    dpopSock.accept();
+    const dpopFrames: Array<{ type: string; data: Record<string, unknown> }> = [];
+    dpopSock.addEventListener("message", (ev) =>
+      dpopFrames.push(
+        JSON.parse(String(ev.data)) as { type: string; data: Record<string, unknown> },
+      ),
+    );
+    await vi.waitFor(() => expect(dpopFrames.some((f) => f.type === "stream.ready")).toBe(true));
+
+    // Bound DPoP stream fails closed on live events from other rooms/tasks or missing room_id/task_id
+    const otherTaskId = createId("task");
+    await stub.pushStreamEvent({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      type: "room.message",
+      data: { room_id: ws.roomB.id, task_id: taskId, body: "dpop-wrong-room" },
+    });
+    await stub.pushStreamEvent({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      type: "room.message",
+      data: { room_id: ws.roomA.id, task_id: otherTaskId, body: "dpop-wrong-task" },
+    });
+    await stub.pushStreamEvent({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      type: "room.message",
+      data: { task_id: taskId, body: "dpop-missing-room" },
+    });
+    await stub.pushStreamEvent({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      type: "room.message",
+      data: { room_id: ws.roomA.id, body: "dpop-missing-task" },
+    });
+    await stub.pushStreamEvent({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      type: "room.message",
+      data: { room_id: ws.roomA.id, task_id: taskId, body: "dpop-exact-match" },
+    });
+    await vi.waitFor(() =>
+      expect(
+        dpopFrames.some((f) => f.type === "room.message" && f.data.body === "dpop-exact-match"),
+      ).toBe(true),
+    );
+    const liveBodies = dpopFrames.filter((f) => f.type === "room.message").map((f) => f.data.body);
+    expect(liveBodies).toEqual(["dpop-exact-match"]);
+    dpopSock.close();
+
+    // Bound DPoP stream also filters resume_from replay fail-closed
+    const replayProof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      publicJwk: dpopKey.publicJwk,
+      htm: "GET",
+      htu: targetUrl,
+      accessToken: dpopTok.raw,
+    });
+    const dpopReplayRes = await worker.fetch(
+      new Request(`${targetUrl}?resume_from=0`, {
+        method: "GET",
+        headers: {
+          Upgrade: "websocket",
+          authorization: `DPoP ${dpopTok.raw}`,
+          dpop: replayProof,
+        },
+      }),
+      v10On,
+      dummyCtx,
+    );
+    expect(dpopReplayRes.status).toBe(101);
+    const dpopReplaySock = dpopReplayRes.webSocket!;
+    dpopReplaySock.accept();
+    const replayFrames: Array<{ type: string; data: Record<string, unknown> }> = [];
+    dpopReplaySock.addEventListener("message", (ev) =>
+      replayFrames.push(
+        JSON.parse(String(ev.data)) as { type: string; data: Record<string, unknown> },
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(
+        replayFrames.some((f) => f.type === "room.message" && f.data.body === "dpop-exact-match"),
+      ).toBe(true),
+    );
+    const replayBodies = replayFrames
+      .filter((f) => f.type === "room.message")
+      .map((f) => f.data.body);
+    expect(replayBodies).toEqual(["dpop-exact-match"]);
+    dpopReplaySock.close();
+
+    // 9. Single-use stream grant cannot be replayed directly against AgentDO
+    const granted = await stub.registerStreamGrant({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      tokenId: empOauth.id,
+      tokenKind: "oauth_access",
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    expect(granted.decision).toBe("ALLOW");
+    const firstUse = await stub.fetch(
+      new Request(targetUrl, {
+        headers: { Upgrade: "websocket", "x-kumiro-stream-grant": granted.grant! },
+      }),
+    );
+    expect(firstUse.status).toBe(101);
+    firstUse.webSocket!.accept();
+    firstUse.webSocket!.close();
+    const replayUse = await stub.fetch(
+      new Request(targetUrl, {
+        headers: { Upgrade: "websocket", "x-kumiro-stream-grant": granted.grant! },
+      }),
+    );
+    expect(replayUse.status).toBe(401);
+  });
+});

@@ -163,6 +163,7 @@ export interface TaskCommand {
   completionPolicy?: TaskCompletionPolicy;
   submittedHandoff?: HandoffRef & { kind: "file" | "github_pr"; prHead?: string };
   expectedHandoff?: HandoffRef;
+  isHandoff?: boolean;
 }
 
 export interface TaskResult {
@@ -3216,6 +3217,16 @@ export class TaskDO extends DurableObject<TaskEnv> {
       command.command === "fail" &&
       command.actorType === "employee" &&
       task.assignee_id === command.actorId
+    ) {
+      return "task.accept";
+    }
+    if (
+      command.command === "assign" &&
+      command.isHandoff === true &&
+      command.actorType === "employee" &&
+      task.assignee_id === command.actorId &&
+      command.assigneeId !== null &&
+      command.assigneeId !== command.actorId
     ) {
       return "task.accept";
     }

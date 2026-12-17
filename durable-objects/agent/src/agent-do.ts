@@ -176,11 +176,35 @@ type MetaRow = {
   current_task_id: string | null;
 };
 
+export type GatewayStreamTokenKind = "bot_pat" | "oauth_access" | "dpop_ephemeral_task";
+
+export interface RegisterStreamGrantCommand {
+  orgId: string;
+  employeeId: string;
+  tokenId: string;
+  tokenKind: GatewayStreamTokenKind;
+  expiresAt?: string | null;
+  roomId?: string | null;
+  taskId?: string | null;
+}
+
+export interface RegisterStreamGrantResult {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  grant?: string;
+}
+
 interface SocketAttachment {
   kind?: "inbox" | "stream";
   authenticated: boolean;
   authDeadlineAt: number;
   sessionId?: string;
+  authKind?: "session" | "gateway";
+  gatewayTokenId?: string;
+  gatewayTokenKind?: GatewayStreamTokenKind;
+  gatewayExpiresAt?: string | null;
+  boundRoomId?: string | null;
+  boundTaskId?: string | null;
   connectedAt?: number;
   missedPongs?: number;
   awaitingPong?: boolean;
@@ -270,6 +294,8 @@ const STREAM_RETENTION_MS = 24 * 60 * 60 * 1000;
 const STREAM_HEARTBEAT_INTERVAL_MS = 30_000;
 const STREAM_MAX_MISSED_PONGS = 2;
 const STREAM_MAX_CONNECTIONS = 3;
+const STREAM_GRANT_TTL_MS = 30_000;
+const STREAM_GRANT_MAX_PENDING = 32;
 const STREAM_EVENT_TYPES = new Set<AgentStreamEventType>([
   "task.assigned",
   "memory.summary_due",
@@ -300,6 +326,9 @@ function deny(reason: string): SessionCheck {
 }
 
 export class AgentDO extends DurableObject<AgentEnv> {
+  private streamSendChain: Promise<void> = Promise.resolve();
+  private readonly streamLastSentSeq = new WeakMap<WebSocket, number>();
+
   constructor(ctx: DurableObjectState, env: AgentEnv) {
     super(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -365,36 +394,130 @@ export class AgentDO extends DurableObject<AgentEnv> {
         { status: 403 },
       );
     }
-    const authHeader = request.headers.get("authorization") ?? "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    if (!/^[0-9a-f]{64}$/.test(token)) {
-      return Response.json(
-        {
-          error: {
-            code: "NOT_AUTHENTICATED",
-            message: "A valid runtime session bearer token is required.",
+    const grantHeader = request.headers.get("x-kumiro-stream-grant")?.trim() ?? "";
+    let verifiedSessionId: string;
+    let gatewayAuth:
+      | {
+          tokenId: string;
+          tokenKind: GatewayStreamTokenKind;
+          expiresAt: string | null;
+          boundRoomId: string | null;
+          boundTaskId: string | null;
+        }
+      | undefined;
+    if (grantHeader) {
+      if (!/^[0-9a-f]{64}$/.test(grantHeader)) {
+        return Response.json(
+          { error: { code: "NOT_AUTHENTICATED", message: "Stream grant is not valid." } },
+          { status: 401 },
+        );
+      }
+      const grantHash = await sha256Hex(grantHeader);
+      const nowMs = Date.now();
+      let consumed: {
+        token_id: string;
+        token_kind: string;
+        token_expires_at: string | null;
+        room_id: string | null;
+        task_id: string | null;
+      } | null = null;
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(`DELETE FROM stream_grants WHERE expires_at_ms <= ?`, nowMs);
+        const row = this.ctx.storage.sql
+          .exec<{
+            token_id: string;
+            token_kind: string;
+            token_expires_at: string | null;
+            room_id: string | null;
+            task_id: string | null;
+          }>(
+            `SELECT token_id, token_kind, token_expires_at, room_id, task_id FROM stream_grants WHERE grant_hash = ? LIMIT 1`,
+            grantHash,
+          )
+          .toArray()[0];
+        if (row) {
+          this.ctx.storage.sql.exec(`DELETE FROM stream_grants WHERE grant_hash = ?`, grantHash);
+          consumed = row;
+        }
+      });
+      const consumedRow = consumed as {
+        token_id: string;
+        token_kind: string;
+        token_expires_at: string | null;
+        room_id: string | null;
+        task_id: string | null;
+      } | null;
+      if (
+        !consumedRow ||
+        !isGatewayStreamTokenKind(consumedRow.token_kind) ||
+        (consumedRow.token_kind === "dpop_ephemeral_task" &&
+          (!consumedRow.room_id || !consumedRow.task_id))
+      ) {
+        return Response.json(
+          { error: { code: "NOT_AUTHENTICATED", message: "Stream grant is invalid or expired." } },
+          { status: 401 },
+        );
+      }
+      const liveCheck = await this.checkGatewayStreamAuth(
+        bound,
+        consumedRow.token_id,
+        consumedRow.token_kind,
+        consumedRow.token_expires_at,
+        new Date(nowMs).toISOString(),
+      );
+      if (!liveCheck.ok) {
+        const status =
+          liveCheck.reason === "TENANT_BOUNDARY"
+            ? 404
+            : liveCheck.reason === "SUSPENDED_AGENT_DENY" || liveCheck.reason === "ORG_LOCKED"
+              ? 403
+              : 401;
+        return Response.json(
+          { error: { code: liveCheck.reason, message: "Gateway token was rejected." } },
+          { status },
+        );
+      }
+      verifiedSessionId = createId("ses");
+      gatewayAuth = {
+        tokenId: consumedRow.token_id,
+        tokenKind: consumedRow.token_kind,
+        expiresAt: consumedRow.token_expires_at,
+        boundRoomId: consumedRow.room_id,
+        boundTaskId: consumedRow.task_id,
+      };
+    } else {
+      const authHeader = request.headers.get("authorization") ?? "";
+      const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      if (!/^[0-9a-f]{64}$/.test(token)) {
+        return Response.json(
+          {
+            error: {
+              code: "NOT_AUTHENTICATED",
+              message: "A valid runtime session bearer token is required.",
+            },
           },
-        },
-        { status: 401 },
-      );
-    }
-    const verified = await this.verify({
-      orgId: bound.orgId,
-      employeeId: bound.employeeId,
-      token,
-      scope: "",
-    });
-    if (verified.decision === "DENY" || !verified.sessionId) {
-      const status =
-        verified.reason === "TENANT_BOUNDARY"
-          ? 404
-          : verified.reason === "SUSPENDED_AGENT_DENY" || verified.reason === "NO_SCOPE"
-            ? 403
-            : 401;
-      return Response.json(
-        { error: { code: verified.reason, message: "Session was rejected." } },
-        { status },
-      );
+          { status: 401 },
+        );
+      }
+      const verified = await this.verify({
+        orgId: bound.orgId,
+        employeeId: bound.employeeId,
+        token,
+        scope: "",
+      });
+      if (verified.decision === "DENY" || !verified.sessionId) {
+        const status =
+          verified.reason === "TENANT_BOUNDARY"
+            ? 404
+            : verified.reason === "SUSPENDED_AGENT_DENY" || verified.reason === "NO_SCOPE"
+              ? 403
+              : 401;
+        return Response.json(
+          { error: { code: verified.reason, message: "Session was rejected." } },
+          { status },
+        );
+      }
+      verifiedSessionId = verified.sessionId;
     }
 
     const rawResume = url.searchParams.get("resume_from");
@@ -453,16 +576,27 @@ export class AgentDO extends DurableObject<AgentEnv> {
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server, ["stream"]);
-    server.serializeAttachment({
+    const streamAttachment: StreamSocketAttachment = {
       kind: "stream",
       authenticated: true,
       authDeadlineAt: 0,
-      sessionId: verified.sessionId,
+      sessionId: verifiedSessionId,
+      ...(gatewayAuth
+        ? {
+            authKind: "gateway" as const,
+            gatewayTokenId: gatewayAuth.tokenId,
+            gatewayTokenKind: gatewayAuth.tokenKind,
+            gatewayExpiresAt: gatewayAuth.expiresAt,
+            ...(gatewayAuth.boundRoomId !== null ? { boundRoomId: gatewayAuth.boundRoomId } : {}),
+            ...(gatewayAuth.boundTaskId !== null ? { boundTaskId: gatewayAuth.boundTaskId } : {}),
+          }
+        : {}),
       connectedAt: now,
       missedPongs: 0,
       awaitingPong: false,
       nextPingAt: now + STREAM_HEARTBEAT_INTERVAL_MS,
-    } satisfies StreamSocketAttachment);
+    };
+    server.serializeAttachment(streamAttachment);
 
     const nowIso = new Date(now).toISOString();
     this.ctx.storage.transactionSync(() => {
@@ -486,7 +620,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
         type: "stream.ready",
         seq: streamMeta.latest_seq,
         data: {
-          session_id: verified.sessionId,
+          session_id: verifiedSessionId,
           employee_id: bound.employeeId,
           latest_seq: streamMeta.latest_seq,
         },
@@ -526,11 +660,16 @@ export class AgentDO extends DurableObject<AgentEnv> {
           )
           .toArray();
         for (const row of replayRows) {
-          server.send(formatStreamEventFrame(row));
+          const parsedData = parseStreamEventData(row.data_json);
+          if (!streamEventMatchesAttachment(streamAttachment, parsedData)) {
+            continue;
+          }
+          server.send(formatStreamEventFrame(row, parsedData));
         }
       }
     }
 
+    this.streamLastSentSeq.set(server, streamMeta.latest_seq);
     await this.refreshAlarm();
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -544,7 +683,8 @@ export class AgentDO extends DurableObject<AgentEnv> {
     }
     const now = Date.now();
     const eventId = command.eventId ?? createId("evt");
-    const dataJson = JSON.stringify(command.data ?? {});
+    const eventData: Record<string, unknown> = command.data ?? {};
+    const dataJson = JSON.stringify(eventData);
     let seq = 0;
     this.ctx.storage.transactionSync(() => {
       this.ensureMeta(command.orgId, command.employeeId);
@@ -563,30 +703,184 @@ export class AgentDO extends DurableObject<AgentEnv> {
       this.ctx.storage.sql.exec(`UPDATE stream_meta SET latest_seq = ? WHERE id = 1`, seq);
       this.pruneStreamEvents(now);
     });
-    const frame = formatStreamEventFrame({
-      seq,
-      event_id: eventId,
-      type: command.type,
-      data_json: dataJson,
-      created_at_ms: now,
-    });
-    const nowIso = new Date(now).toISOString();
-    for (const socket of this.openStreamSockets()) {
-      const att = readStreamAttachment(socket);
-      if (att) {
-        const sess = this.sessionById(att.sessionId);
-        if (!sess || sess.revoked_at || sess.expires_at <= nowIso) {
-          this.closeSocket(socket, sess?.revoked_at ? "SESSION_REVOKED" : "SESSION_EXPIRED");
+    const frame = formatStreamEventFrame(
+      {
+        seq,
+        event_id: eventId,
+        type: command.type,
+        data_json: dataJson,
+        created_at_ms: now,
+      },
+      eventData,
+    );
+    const bound = { orgId: command.orgId, employeeId: command.employeeId };
+    const assignedSeq = seq;
+    const deliver = async (): Promise<void> => {
+      const checkNowIso = new Date(Math.max(now, Date.now())).toISOString();
+      for (const socket of this.openStreamSockets()) {
+        const lastSent = this.streamLastSentSeq.get(socket);
+        if (lastSent !== undefined && assignedSeq <= lastSent) {
           continue;
         }
+        const att = readStreamAttachment(socket);
+        if (!att) {
+          continue;
+        }
+        if (att.authKind === "gateway") {
+          const check = await this.checkGatewayStreamAuth(
+            bound,
+            att.gatewayTokenId ?? "",
+            att.gatewayTokenKind,
+            att.gatewayExpiresAt ?? null,
+            checkNowIso,
+          );
+          if (!check.ok) {
+            this.closeSocket(socket, check.reason);
+            continue;
+          }
+        } else {
+          const sess = this.sessionById(att.sessionId);
+          if (!sess || sess.revoked_at || sess.expires_at <= checkNowIso) {
+            this.closeSocket(socket, sess?.revoked_at ? "SESSION_REVOKED" : "SESSION_EXPIRED");
+            continue;
+          }
+        }
+        if (!streamEventMatchesAttachment(att, eventData)) {
+          continue;
+        }
+        try {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(frame);
+            this.streamLastSentSeq.set(socket, assignedSeq);
+          }
+        } catch {
+          // Best-effort delivery; dead sockets will close.
+        }
       }
-      try {
-        socket.send(frame);
-      } catch {
-        // Best-effort delivery; dead sockets will close.
-      }
-    }
+    };
+    const delivery = this.streamSendChain.then(deliver, deliver);
+    this.streamSendChain = delivery.catch(() => {});
+    await delivery;
     return { decision: "ALLOW", reason: "ALLOWED", seq };
+  }
+
+  /** Registers a short-lived, single-use upgrade grant after the Worker verifies a gateway/DPoP token. */
+  async registerStreamGrant(
+    command: RegisterStreamGrantCommand,
+  ): Promise<RegisterStreamGrantResult> {
+    if (!this.same(command.orgId, command.employeeId)) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY" };
+    }
+    const boundRoomId =
+      typeof command.roomId === "string" && command.roomId.length > 0 ? command.roomId : null;
+    const boundTaskId =
+      typeof command.taskId === "string" && command.taskId.length > 0 ? command.taskId : null;
+    if (
+      typeof command.tokenId !== "string" ||
+      command.tokenId.length === 0 ||
+      command.tokenId.length > 128 ||
+      !isGatewayStreamTokenKind(command.tokenKind) ||
+      (command.tokenKind === "dpop_ephemeral_task" && (!boundRoomId || !boundTaskId))
+    ) {
+      return { decision: "DENY", reason: "INVALID_INPUT" };
+    }
+    if (!(await this.employeeExists({ orgId: command.orgId, employeeId: command.employeeId }))) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY" };
+    }
+    const grant = randomSecret();
+    const grantHash = await sha256Hex(grant);
+    const nowMs = Date.now();
+    const expiresAtMs = nowMs + STREAM_GRANT_TTL_MS;
+    const tokenExpiresAt = typeof command.expiresAt === "string" ? command.expiresAt : null;
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(`DELETE FROM stream_grants WHERE expires_at_ms <= ?`, nowMs);
+      this.ctx.storage.sql.exec(
+        `DELETE FROM stream_grants
+         WHERE grant_hash NOT IN (
+           SELECT grant_hash FROM stream_grants ORDER BY expires_at_ms DESC LIMIT ?
+         )`,
+        STREAM_GRANT_MAX_PENDING - 1,
+      );
+      this.ctx.storage.sql.exec(
+        `INSERT INTO stream_grants (grant_hash, token_id, token_kind, token_expires_at, room_id, task_id, expires_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        grantHash,
+        command.tokenId,
+        command.tokenKind,
+        tokenExpiresAt,
+        boundRoomId,
+        boundTaskId,
+        expiresAtMs,
+      );
+    });
+    return { decision: "ALLOW", reason: "ALLOWED", grant };
+  }
+
+  private async checkGatewayStreamAuth(
+    bound: BoundAgent,
+    tokenId: string,
+    tokenKind: GatewayStreamTokenKind | undefined,
+    cachedExpiresAt: string | null,
+    nowIso: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (!tokenId || !tokenKind) {
+      return { ok: false, reason: "SESSION_INVALID" };
+    }
+    if (cachedExpiresAt && cachedExpiresAt <= nowIso) {
+      return { ok: false, reason: "SESSION_EXPIRED" };
+    }
+    const emp = await this.env.DB.prepare(
+      `SELECT e.status AS employee_status,
+              o.status AS org_status,
+              COALESCE(c.locked, 0) AS org_locked
+       FROM employees e
+       JOIN organizations o ON o.id = e.org_id
+       LEFT JOIN platform_org_controls c ON c.org_id = o.id
+       WHERE e.org_id = ? AND e.id = ?
+       LIMIT 1`,
+    )
+      .bind(bound.orgId, bound.employeeId)
+      .first<{ employee_status: string; org_status: string; org_locked: number }>();
+    if (!emp || emp.org_status !== "active") {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    if (Number(emp.org_locked) !== 0) {
+      return { ok: false, reason: "ORG_LOCKED" };
+    }
+    if (emp.employee_status !== "active") {
+      return { ok: false, reason: "SUSPENDED_AGENT_DENY" };
+    }
+    if (tokenKind === "dpop_ephemeral_task") {
+      const tok = await this.env.DB.prepare(
+        `SELECT status, expires_at, revoked_at FROM v9_ephemeral_task_tokens
+         WHERE org_id = ? AND id = ? AND employee_id = ? LIMIT 1`,
+      )
+        .bind(bound.orgId, tokenId, bound.employeeId)
+        .first<{ status: string; expires_at: string; revoked_at: string | null }>();
+      if (!tok || tok.revoked_at || tok.status === "revoked") {
+        return { ok: false, reason: "SESSION_REVOKED" };
+      }
+      if (tok.status === "expired" || tok.expires_at <= nowIso) {
+        return { ok: false, reason: "SESSION_EXPIRED" };
+      }
+      if (tok.status !== "active") {
+        return { ok: false, reason: "SESSION_INVALID" };
+      }
+      return { ok: true };
+    }
+    const tok = await this.env.DB.prepare(
+      `SELECT expires_at, revoked_at FROM gateway_tokens
+       WHERE org_id = ? AND id = ? AND actor_type = 'employee' AND actor_id = ? LIMIT 1`,
+    )
+      .bind(bound.orgId, tokenId, bound.employeeId)
+      .first<{ expires_at: string | null; revoked_at: string | null }>();
+    if (!tok || tok.revoked_at) {
+      return { ok: false, reason: "SESSION_REVOKED" };
+    }
+    if (tok.expires_at && tok.expires_at <= nowIso) {
+      return { ok: false, reason: "SESSION_EXPIRED" };
+    }
+    return { ok: true };
   }
 
   async expireSessionForTest(sessionId: string): Promise<{ expired: boolean }> {
@@ -626,10 +920,43 @@ export class AgentDO extends DurableObject<AgentEnv> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
+    const nowIso = new Date(now).toISOString();
     const edgePerf = this.isV9EdgePerfEnabled();
+    const bound = this.bound();
+    const closedSockets = new Set<WebSocket>();
     for (const socket of this.ctx.getWebSockets()) {
       const streamAtt = readStreamAttachment(socket);
       if (streamAtt) {
+        if (streamAtt.authKind === "gateway" && socket.readyState === WebSocket.OPEN) {
+          const expiresAtMs = streamAtt.gatewayExpiresAt
+            ? Date.parse(streamAtt.gatewayExpiresAt)
+            : Number.NaN;
+          if (Number.isFinite(expiresAtMs) && expiresAtMs <= now) {
+            this.closeSocket(socket, "SESSION_EXPIRED");
+            closedSockets.add(socket);
+            continue;
+          }
+          if (!bound) {
+            this.closeSocket(socket, "TENANT_BOUNDARY");
+            closedSockets.add(socket);
+            continue;
+          }
+          const check = await this.checkGatewayStreamAuth(
+            bound,
+            streamAtt.gatewayTokenId ?? "",
+            streamAtt.gatewayTokenKind,
+            streamAtt.gatewayExpiresAt ?? null,
+            nowIso,
+          );
+          if (!check.ok) {
+            this.closeSocket(socket, check.reason);
+            closedSockets.add(socket);
+            continue;
+          }
+          if (socket.readyState !== WebSocket.OPEN) {
+            continue;
+          }
+        }
         if (!edgePerf && streamAtt.nextPingAt <= now) {
           const missedPongs = streamAtt.awaitingPong
             ? streamAtt.missedPongs + 1
@@ -650,6 +977,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
               // Ignore send error before close.
             }
             socket.close(4002, "heartbeat.timeout");
+            closedSockets.add(socket);
           } else {
             try {
               socket.send(JSON.stringify({ v: 1, type: "ping", data: { ts: now } }));
@@ -661,6 +989,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
               } satisfies StreamSocketAttachment);
             } catch {
               socket.close(1011, "heartbeat.send_failed");
+              closedSockets.add(socket);
             }
           }
         }
@@ -673,10 +1002,11 @@ export class AgentDO extends DurableObject<AgentEnv> {
           agentEnvelope("error", { code: "AUTH_TIMEOUT", message: "Session hello timed out." }),
         );
         socket.close(4001, "authentication.timeout");
+        closedSockets.add(socket);
       }
     }
     await this.retryPendingWorkAcks();
-    await this.refreshAlarm();
+    await this.refreshAlarm(closedSockets.size > 0 ? closedSockets : undefined);
   }
 
   async redeem(command: RedeemCommand): Promise<RedeemResult> {
@@ -1413,14 +1743,28 @@ export class AgentDO extends DurableObject<AgentEnv> {
     if (!bound) {
       return;
     }
-    const live = await this.sessionOpen({
-      ...bound,
-      sessionId: streamAtt.sessionId,
-      scope: "",
-    });
-    if (live.decision === "DENY") {
-      this.closeSocket(ws, live.reason);
-      return;
+    if (streamAtt.authKind === "gateway") {
+      const check = await this.checkGatewayStreamAuth(
+        bound,
+        streamAtt.gatewayTokenId ?? "",
+        streamAtt.gatewayTokenKind,
+        streamAtt.gatewayExpiresAt ?? null,
+        new Date().toISOString(),
+      );
+      if (!check.ok) {
+        this.closeSocket(ws, check.reason);
+        return;
+      }
+    } else {
+      const live = await this.sessionOpen({
+        ...bound,
+        sessionId: streamAtt.sessionId,
+        scope: "",
+      });
+      if (live.decision === "DENY") {
+        this.closeSocket(ws, live.reason);
+        return;
+      }
     }
     const now = Date.now();
     if (msgType === "pong" || msgType === "heartbeat") {
@@ -1807,12 +2151,14 @@ export class AgentDO extends DurableObject<AgentEnv> {
     return this.env.V9_EDGE_PERF_ENABLED === "1";
   }
 
-  private async refreshAlarm(closingSocket?: WebSocket): Promise<void> {
+  private async refreshAlarm(closingSocket?: WebSocket | Set<WebSocket>): Promise<void> {
+    const isClosing = (socket: WebSocket) =>
+      closingSocket instanceof Set ? closingSocket.has(socket) : socket === closingSocket;
     const activeSockets = this.ctx
       .getWebSockets()
       .filter(
         (socket) =>
-          socket !== closingSocket &&
+          !isClosing(socket) &&
           socket.readyState !== WebSocket.CLOSING &&
           socket.readyState !== WebSocket.CLOSED,
       );
@@ -1822,13 +2168,17 @@ export class AgentDO extends DurableObject<AgentEnv> {
         (attachment): attachment is SocketAttachment => !!attachment && !attachment.authenticated,
       )
       .map((attachment) => attachment.authDeadlineAt);
+    const openStreamAttachments = activeSockets
+      .filter((socket) => socket.readyState === WebSocket.OPEN)
+      .map(readStreamAttachment)
+      .filter((attachment): attachment is StreamSocketAttachment => !!attachment);
     const streamPingDeadlines = this.isV9EdgePerfEnabled()
       ? []
-      : activeSockets
-          .filter((socket) => socket.readyState === WebSocket.OPEN)
-          .map(readStreamAttachment)
-          .filter((attachment): attachment is StreamSocketAttachment => !!attachment)
-          .map((attachment) => attachment.nextPingAt);
+      : openStreamAttachments.map((attachment) => attachment.nextPingAt);
+    const gatewayExpiryDeadlines = openStreamAttachments
+      .filter((attachment) => attachment.authKind === "gateway" && !!attachment.gatewayExpiresAt)
+      .map((attachment) => Date.parse(attachment.gatewayExpiresAt!))
+      .filter((ts) => Number.isFinite(ts));
     const pending = this.ctx.storage.sql
       .exec<{ next_attempt_at: string | null }>(
         `SELECT MIN(next_attempt_at) AS next_attempt_at FROM work_ack_retries`,
@@ -1838,6 +2188,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
     const deadlines = [
       ...socketDeadlines,
       ...streamPingDeadlines,
+      ...gatewayExpiryDeadlines,
       ...(Number.isFinite(pendingAt) ? [pendingAt] : []),
     ];
     if (deadlines.length === 0) {
@@ -2136,9 +2487,25 @@ export class AgentDO extends DurableObject<AgentEnv> {
         data_json TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       )`,
+      `CREATE TABLE IF NOT EXISTS stream_grants (
+        grant_hash TEXT PRIMARY KEY,
+        token_id TEXT NOT NULL,
+        token_kind TEXT NOT NULL,
+        token_expires_at TEXT,
+        room_id TEXT,
+        task_id TEXT,
+        expires_at_ms INTEGER NOT NULL
+      )`,
     ];
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
+    }
+    for (const column of ["room_id TEXT", "task_id TEXT"]) {
+      try {
+        this.ctx.storage.sql.exec(`ALTER TABLE stream_grants ADD COLUMN ${column}`);
+      } catch {
+        // Column already exists on initialized instances.
+      }
     }
   }
 
@@ -2452,22 +2819,49 @@ function packetRoom(value: string): string | null | undefined {
   return value;
 }
 
-function formatStreamEventFrame(row: {
-  seq: number;
-  event_id: string;
-  type: string;
-  data_json: string;
-  created_at_ms: number;
-}): string {
-  let data: Record<string, unknown> = {};
+function parseStreamEventData(dataJson: string): Record<string, unknown> {
   try {
-    const parsed: unknown = JSON.parse(row.data_json);
+    const parsed: unknown = JSON.parse(dataJson);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      data = parsed as Record<string, unknown>;
+      return parsed as Record<string, unknown>;
     }
   } catch {
-    data = {};
+    // Fall through to empty object (fail closed for bound sockets).
   }
+  return {};
+}
+
+function streamEventMatchesAttachment(
+  att: StreamSocketAttachment,
+  data: Record<string, unknown> | null | undefined,
+): boolean {
+  if (att.gatewayTokenKind === "dpop_ephemeral_task" && (!att.boundRoomId || !att.boundTaskId)) {
+    return false;
+  }
+  if (att.boundRoomId) {
+    if (!data || typeof data.room_id !== "string" || data.room_id !== att.boundRoomId) {
+      return false;
+    }
+  }
+  if (att.boundTaskId) {
+    if (!data || typeof data.task_id !== "string" || data.task_id !== att.boundTaskId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function formatStreamEventFrame(
+  row: {
+    seq: number;
+    event_id: string;
+    type: string;
+    data_json: string;
+    created_at_ms: number;
+  },
+  parsedData?: Record<string, unknown>,
+): string {
+  const data = parsedData ?? parseStreamEventData(row.data_json);
   return JSON.stringify({
     v: 1,
     seq: row.seq,
@@ -2476,6 +2870,10 @@ function formatStreamEventFrame(row: {
     created_at: new Date(row.created_at_ms).toISOString(),
     data,
   });
+}
+
+function isGatewayStreamTokenKind(value: unknown): value is GatewayStreamTokenKind {
+  return value === "bot_pat" || value === "oauth_access" || value === "dpop_ephemeral_task";
 }
 
 function readSocketAttachment(ws: WebSocket): SocketAttachment | null {
@@ -2496,6 +2894,22 @@ function readSocketAttachment(ws: WebSocket): SocketAttachment | null {
     authenticated: record.authenticated,
     authDeadlineAt: record.authDeadlineAt,
     ...(typeof record.sessionId === "string" ? { sessionId: record.sessionId } : {}),
+    ...(record.authKind === "session" || record.authKind === "gateway"
+      ? { authKind: record.authKind }
+      : {}),
+    ...(typeof record.gatewayTokenId === "string" ? { gatewayTokenId: record.gatewayTokenId } : {}),
+    ...(isGatewayStreamTokenKind(record.gatewayTokenKind)
+      ? { gatewayTokenKind: record.gatewayTokenKind }
+      : {}),
+    ...(typeof record.gatewayExpiresAt === "string" || record.gatewayExpiresAt === null
+      ? { gatewayExpiresAt: record.gatewayExpiresAt }
+      : {}),
+    ...(typeof record.boundRoomId === "string" || record.boundRoomId === null
+      ? { boundRoomId: record.boundRoomId }
+      : {}),
+    ...(typeof record.boundTaskId === "string" || record.boundTaskId === null
+      ? { boundTaskId: record.boundTaskId }
+      : {}),
     ...(typeof record.connectedAt === "number" ? { connectedAt: record.connectedAt } : {}),
     ...(typeof record.missedPongs === "number" ? { missedPongs: record.missedPongs } : {}),
     ...(typeof record.awaitingPong === "boolean" ? { awaitingPong: record.awaitingPong } : {}),
@@ -2517,6 +2931,31 @@ function readStreamAttachment(ws: WebSocket): StreamSocketAttachment | null {
     typeof attachment.nextPingAt !== "number"
   ) {
     return null;
+  }
+  if (attachment.authKind === "gateway") {
+    if (
+      typeof attachment.gatewayTokenId !== "string" ||
+      attachment.gatewayTokenId.length === 0 ||
+      !isGatewayStreamTokenKind(attachment.gatewayTokenKind)
+    ) {
+      return null;
+    }
+    return {
+      kind: "stream",
+      authenticated: true,
+      authDeadlineAt: attachment.authDeadlineAt,
+      sessionId: attachment.sessionId,
+      authKind: "gateway",
+      gatewayTokenId: attachment.gatewayTokenId,
+      gatewayTokenKind: attachment.gatewayTokenKind,
+      gatewayExpiresAt: attachment.gatewayExpiresAt ?? null,
+      ...(attachment.boundRoomId !== undefined ? { boundRoomId: attachment.boundRoomId } : {}),
+      ...(attachment.boundTaskId !== undefined ? { boundTaskId: attachment.boundTaskId } : {}),
+      connectedAt: attachment.connectedAt,
+      missedPongs: attachment.missedPongs,
+      awaitingPong: attachment.awaitingPong,
+      nextPingAt: attachment.nextPingAt,
+    };
   }
   return {
     kind: "stream",

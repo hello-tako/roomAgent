@@ -63,6 +63,7 @@ interface RoomEnv {
   AGENT_DELIVERY?: Queue;
   V7_GATEWAY_ENABLED?: string;
   V9_STREAMING_ENABLED?: string;
+  V11_KNOCK_PAIR_ENABLED?: string;
 }
 
 type RoomActorType = "human" | "employee";
@@ -78,6 +79,18 @@ export interface RoomExternalBridgeMessageCommand {
   allowAgentTrigger: boolean;
   body: string;
   idempotencyKey: string;
+  mentionsJson?: string | null;
+}
+
+export interface RoomInboundWebhookMessageCommand {
+  orgId: string;
+  roomId: string;
+  hookId: string;
+  hookName: string;
+  createdBy: string;
+  body: string;
+  idempotencyKey: string;
+  messagePrefix?: string;
   mentionsJson?: string | null;
 }
 
@@ -1383,7 +1396,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   private async messageAudience(
-    command: RoomMessageCommand | RoomExternalBridgeMessageCommand,
+    command:
+      RoomMessageCommand | RoomExternalBridgeMessageCommand | RoomInboundWebhookMessageCommand,
     body: string,
   ) {
     const prefix =
@@ -1416,12 +1430,43 @@ export class RoomDO extends DurableObject<RoomEnv> {
       !this.isAgentMuted(id) &&
       !("actorType" in command && command.actorType === "employee" && id === command.actorId);
     const recipients = mentions?.filter((id) => id.startsWith("@") || eligible(id)) ?? null;
+    let targets: string[];
+    if (recipients === null) {
+      targets = members.map((m) => m.id).filter(eligible);
+    } else {
+      const direct = recipients.filter((id) => !id.startsWith("@"));
+      const allowBroadcast =
+        ("actorType" in command && command.actorType === "human") ||
+        ("platform" in command && command.allowAgentTrigger === true);
+      const expandAll =
+        allowBroadcast && this.env.V11_KNOCK_PAIR_ENABLED === "1" && recipients.includes("@all");
+      const expandHere = allowBroadcast && recipients.includes("@here");
+      if (!expandAll && !expandHere) {
+        targets = direct;
+      } else {
+        const targetSet = new Set<string>(direct);
+        if (expandAll) {
+          for (const m of members) {
+            if (eligible(m.id)) targetSet.add(m.id);
+          }
+        } else if (expandHere) {
+          const presMap = new Map(
+            this.sqlAll<{ employee_id: string; state: string }>(
+              `SELECT employee_id, state FROM presence`,
+            ).map((p) => [p.employee_id, p.state]),
+          );
+          for (const m of members) {
+            if (!eligible(m.id)) continue;
+            const state = presMap.get(m.id) ?? "offline";
+            if (state === "online" || state === "idle") targetSet.add(m.id);
+          }
+        }
+        targets = [...targetSet];
+      }
+    }
     return {
       mentionsJson: recipients === null ? null : JSON.stringify(recipients),
-      targets:
-        recipients === null
-          ? members.map((m) => m.id).filter(eligible)
-          : recipients.filter((id) => !id.startsWith("@")),
+      targets,
     };
   }
 
@@ -1687,6 +1732,102 @@ export class RoomDO extends DurableObject<RoomEnv> {
           externalActorId,
           published.event,
           allowTrigger ? targets : [],
+        ).catch(() => {
+          console.warn("room.message notification fanout failed");
+        }),
+      );
+    }
+    return published;
+  }
+
+  async postInboundWebhookMessage(
+    command: RoomInboundWebhookMessageCommand,
+  ): Promise<RoomMutation> {
+    const bound = this.bound();
+    if (
+      !bound ||
+      command.orgId !== bound.orgId ||
+      command.roomId !== bound.roomId ||
+      !(await this.roomExists(bound))
+    ) {
+      return { ...deny("TENANT_BOUNDARY", this.seq()), event: null, duplicate: false };
+    }
+    const auth = await this.env.ORGANIZATION.getByName(`org:${command.orgId}`).authorize({
+      orgId: command.orgId,
+      actorType: "human",
+      actorId: command.createdBy,
+      action: "room.message.send",
+      resourceType: "room",
+      resourceId: command.roomId,
+    });
+    if (auth.decision === "DENY") {
+      return { ...deny(auth.reason, this.seq()), event: null, duplicate: false };
+    }
+    const body = messageBody(command.body);
+    const key = idempotencyKey(command.idempotencyKey);
+    if (!body || !key) {
+      return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
+    }
+    const externalActorId = `webhook:${command.hookId}`;
+    const existing = this.findIdempotent(externalActorId, key);
+    if (existing) {
+      return { ...allow(existing.seq), event: existing, duplicate: true };
+    }
+    const nowMs = Date.now();
+    const audience = await this.messageAudience(command, body);
+    if (!audience) return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
+    const { mentionsJson } = audience;
+    const data: RoomData = {
+      actor_id: externalActorId,
+      actor_type: "external_chat",
+      hook_id: command.hookId,
+      hook_name: command.hookName,
+      source: "inbound_webhook",
+      reply_depth: 0,
+      body,
+      idempotency_key: key,
+      at: new Date(nowMs).toISOString(),
+      ...(mentionsJson !== null ? { mentions_json: mentionsJson } : {}),
+    };
+    const published = await this.publish({
+      type: "message.created",
+      actorType: "external_chat",
+      actorId: externalActorId,
+      idempotencyKey: key,
+      data,
+      orgId: command.orgId,
+      roomId: command.roomId,
+    });
+    if (published.decision === "ALLOW" && !published.duplicate && published.event) {
+      await this.maybeSummaryDue(command.orgId, command.roomId);
+      if (this.isV7Enabled()) {
+        await this.recordInitialDeliveries(
+          command.orgId,
+          command.roomId,
+          published.event,
+          [],
+          nowMs,
+        );
+        await this.enqueueAgentWakes(
+          command.orgId,
+          command.roomId,
+          [],
+          published.event.seq,
+          published.event.event_id,
+          "external_chat",
+          externalActorId,
+          typeof published.event.data.body === "string" ? published.event.data.body : "",
+          { allowAgentWakes: false },
+        );
+      }
+      this.ctx.waitUntil(
+        this.pushRoomMessageToMembers(
+          command.orgId,
+          command.roomId,
+          "external_chat",
+          externalActorId,
+          published.event,
+          [],
         ).catch(() => {
           console.warn("room.message notification fanout failed");
         }),

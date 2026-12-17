@@ -48,7 +48,7 @@ export interface HostedRunnerQueueJob {
   trigger_seq: number;
   trigger_event_id: string;
   context_before_seq?: number;
-  actor_type: "human" | "employee";
+  actor_type: "human" | "employee" | "external_chat";
   actor_id: string;
   body: string;
   attempt: number;

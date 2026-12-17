@@ -3,7 +3,9 @@ import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { isUltraFlagEnabled } from "./ultra-flags";
+import { isDpopTaskTokenAuthorization, type DpopTaskTokenBinding } from "./v10-protocol-mesh";
 import { recordServerUsageMeters } from "./w7-metering-billing";
+import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -12,24 +14,51 @@ type Ctx = Context<EnvVars>;
 export const ACP_PROTOCOL_VERSION = "2026-01";
 const ACP_MODES = new Set(["code", "architect", "ask", "daily"]);
 
+type ResolvedAcpPrincipal = {
+  ok: true;
+  actorType: "human" | "employee";
+  actorId: string;
+  scopes: string[];
+  authKind: "gateway" | "http";
+  permissions?: Set<string>;
+  dpopBinding?: DpopTaskTokenBinding;
+};
+
 async function resolveAcpPrincipal(
   c: Ctx,
   orgId: string,
   requiredScope: string,
-): Promise<
-  | { ok: true; actorType: "human" | "employee"; actorId: string; scopes: string[] }
-  | { ok: false; status: 401 | 403 | 404; code: string }
-> {
+  binding?: { roomId?: string; taskId?: string },
+): Promise<ResolvedAcpPrincipal | { ok: false; status: 401 | 403 | 404; code: string }> {
   const auth = c.req.header("authorization");
-  const gw = await resolveGatewayPrincipal(c.env, auth, orgId, requiredScope);
+  const gw = await resolveGatewayPrincipal(c.env, auth, orgId, requiredScope, {
+    request: c.req.raw,
+    ...(binding?.roomId ? { roomId: binding.roomId } : {}),
+    ...(binding?.taskId ? { taskId: binding.taskId } : {}),
+  });
   if (gw.decision === "ALLOW") {
-    return { ok: true, actorType: gw.actorType, actorId: gw.actorId, scopes: gw.scopes };
+    return {
+      ok: true,
+      actorType: gw.actorType,
+      actorId: gw.actorId,
+      scopes: gw.scopes,
+      authKind: "gateway",
+      permissions: gw.permissions,
+      ...(gw.dpopBinding ? { dpopBinding: gw.dpopBinding } : {}),
+    };
   }
   if (gw.reason === "TENANT_BOUNDARY") {
     return { ok: false, status: 404, code: "TENANT_BOUNDARY" };
   }
-  if (gw.reason === "NO_SCOPE" || gw.reason === "SUSPENDED_AGENT_DENY") {
+  if (
+    gw.reason === "NO_SCOPE" ||
+    gw.reason === "SUSPENDED_AGENT_DENY" ||
+    gw.reason === "SCOPE_ATTENUATED_DENIED"
+  ) {
     return { ok: false, status: 403, code: gw.reason };
+  }
+  if (isDpopTaskTokenAuthorization(auth)) {
+    return { ok: false, status: 401, code: gw.reason || "DPOP_PROOF_INVALID" };
   }
   const http = await resolveHttpPrincipal(
     c.env,
@@ -37,6 +66,10 @@ async function resolveAcpPrincipal(
     auth,
     c.req.header("x-employee-id"),
     requiredScope,
+    {
+      request: c.req.raw,
+      ...(binding?.roomId ? { roomId: binding.roomId } : {}),
+    },
   );
   if (http.decision === "ALLOW" && http.actorType && http.actorId) {
     return {
@@ -44,7 +77,18 @@ async function resolveAcpPrincipal(
       actorType: http.actorType,
       actorId: http.actorId,
       scopes: [requiredScope],
+      authKind: "http",
     };
+  }
+  if (http.reason === "TENANT_BOUNDARY") {
+    return { ok: false, status: 404, code: "TENANT_BOUNDARY" };
+  }
+  if (
+    http.reason === "NO_SCOPE" ||
+    http.reason === "SUSPENDED_AGENT_DENY" ||
+    http.reason === "CSRF_INVALID"
+  ) {
+    return { ok: false, status: 403, code: http.reason };
   }
   return { ok: false, status: 401, code: http.reason || "SESSION_INVALID" };
 }
@@ -132,7 +176,18 @@ export function registerAcpRoutes(app: ApiApp): void {
         ? (rpc.params as Record<string, unknown>)
         : {};
 
-    const principal = await resolveAcpPrincipal(c, orgId, requiredScopeForAcpMethod(method));
+    const paramRoomId =
+      typeof params.room_id === "string" && isId(params.room_id.trim(), "room")
+        ? params.room_id.trim()
+        : undefined;
+    const paramTaskId =
+      typeof params.task_id === "string" && isId(params.task_id.trim(), "task")
+        ? params.task_id.trim()
+        : undefined;
+    const principal = await resolveAcpPrincipal(c, orgId, requiredScopeForAcpMethod(method), {
+      ...(paramRoomId ? { roomId: paramRoomId } : {}),
+      ...(paramTaskId ? { taskId: paramTaskId } : {}),
+    });
     if (!principal.ok) {
       return rpcErr(rpcId, -32001, `Unauthorized: ${principal.code}`, principal.status);
     }
@@ -216,6 +271,45 @@ export function registerAcpRoutes(app: ApiApp): void {
           "Valid room_id and prompt text (1..2000 chars) are required.",
           400,
         );
+      }
+
+      if (params.create_task === true) {
+        if (principal.authKind === "gateway") {
+          const hasTaskCreate =
+            principal.permissions?.has("task.create") ?? principal.scopes.includes("task.create");
+          if (!hasTaskCreate) {
+            return rpcErr(rpcId, -32001, "Unauthorized: NO_SCOPE (task.create required)", 403);
+          }
+        } else if (principal.actorType === "employee") {
+          const taskAuth = await resolveHttpPrincipal(
+            c.env,
+            orgId,
+            c.req.header("authorization"),
+            c.req.header("x-employee-id"),
+            "task.create",
+            { request: c.req.raw, roomId },
+          );
+          if (taskAuth.decision !== "ALLOW") {
+            return rpcErr(rpcId, -32001, `Unauthorized: ${taskAuth.reason || "NO_SCOPE"}`, 403);
+          }
+        } else if (principal.actorType === "human") {
+          const canCreate = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
+            orgId,
+            actorType: "human",
+            actorId: principal.actorId,
+            action: "task.create",
+            resourceType: "room",
+            resourceId: roomId,
+          });
+          if (canCreate.decision !== "ALLOW") {
+            return rpcErr(
+              rpcId,
+              -32003,
+              `Unauthorized: ${canCreate.reason || "NO_PERMISSION"}`,
+              canCreate.reason === "TENANT_BOUNDARY" ? 404 : 403,
+            );
+          }
+        }
       }
 
       const idempotencyKey =
@@ -350,8 +444,16 @@ export function registerAcpRoutes(app: ApiApp): void {
     }
 
     if (method === "fs/list_leases") {
-      const roomId =
-        typeof params.room_id === "string" && isId(params.room_id, "room") ? params.room_id : null;
+      let roomId: string | null = paramRoomId ?? null;
+      if (principal.dpopBinding) {
+        if (params.room_id !== undefined && params.room_id !== null && !paramRoomId) {
+          return rpcErr(rpcId, -32602, "Valid room_id is required.", 400);
+        }
+        if (paramRoomId && paramRoomId !== principal.dpopBinding.roomId) {
+          return rpcErr(rpcId, -32003, "Lease listing denied: SCOPE_ATTENUATED_DENIED", 403);
+        }
+        roomId = principal.dpopBinding.roomId;
+      }
       if (principal.actorType === "employee") {
         const res = await c.env.TASK.getByName(`tasks:${orgId}`).listLeases({
           orgId,
@@ -404,18 +506,148 @@ export function registerAcpRoutes(app: ApiApp): void {
       }
       const row = await c.env.DB.prepare(
         `SELECT a.id, a.room_id, a.task_id, a.canonical_version,
-                v.sha256, v.media_type, v.size, v.filename, v.created_at
+                v.sha256, v.media_type, v.size, v.filename, v.created_at,
+                t.room_id AS task_room_id
          FROM artifacts a
          JOIN artifact_versions v
            ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
+         LEFT JOIN tasks t
+           ON t.org_id = a.org_id AND t.id = a.task_id
          WHERE a.org_id = ? AND a.id = ?`,
       )
         .bind(orgId, artifactId)
-        .first<Record<string, string | number | null>>();
+        .first<{
+          id: string;
+          room_id: string | null;
+          task_id: string | null;
+          canonical_version: number;
+          sha256: string;
+          media_type: string;
+          size: number;
+          filename: string | null;
+          created_at: string;
+          task_room_id: string | null;
+        }>();
       if (!row) {
         return rpcErr(rpcId, -32004, "Artifact was not found.", 404);
       }
-      return rpcOk(rpcId, { artifact: row });
+      const effectiveRoomId = row.room_id ?? row.task_room_id;
+      if (principal.dpopBinding) {
+        if (
+          !effectiveRoomId ||
+          effectiveRoomId !== principal.dpopBinding.roomId ||
+          !row.task_id ||
+          row.task_id !== principal.dpopBinding.taskId
+        ) {
+          return rpcErr(rpcId, -32003, "Artifact access denied: SCOPE_ATTENUATED_DENIED", 403);
+        }
+      }
+      if (effectiveRoomId) {
+        const roomRow = await c.env.DB.prepare(
+          `SELECT o.created_by_user_id AS owner,
+                  rr.role AS room_role,
+                  EXISTS(
+                    SELECT 1 FROM room_memberships m
+                    WHERE m.org_id = r.org_id AND m.room_id = r.id
+                      AND m.employee_id = ? AND m.status = 'active'
+                  ) AS employee_joined,
+                  (
+                    SELECT h.role FROM organization_human_memberships h
+                    WHERE h.org_id = r.org_id AND h.user_id = ? AND h.status = 'active'
+                    LIMIT 1
+                  ) AS human_org_role
+           FROM rooms r
+           JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
+           LEFT JOIN room_roles rr
+             ON rr.org_id = r.org_id AND rr.room_id = r.id
+            AND rr.actor_type = ? AND rr.actor_id = ?
+           WHERE r.org_id = ? AND r.id = ? AND r.status = 'active'
+           LIMIT 1`,
+        )
+          .bind(
+            principal.actorId,
+            principal.actorId,
+            principal.actorType,
+            principal.actorId,
+            orgId,
+            effectiveRoomId,
+          )
+          .first<{
+            owner: string;
+            room_role: string | null;
+            employee_joined: number;
+            human_org_role: string | null;
+          }>();
+        if (!roomRow) {
+          return rpcErr(rpcId, -32004, "Artifact was not found.", 404);
+        }
+        if (principal.actorType === "employee") {
+          if (!roomRow.employee_joined) {
+            return rpcErr(rpcId, -32003, "Artifact access denied: NOT_MEMBER", 403);
+          }
+        } else {
+          const isOrgOwnerOrAdmin =
+            principal.actorId === roomRow.owner ||
+            roomRow.human_org_role === "owner" ||
+            roomRow.human_org_role === "admin";
+          const hasRoomRole = Boolean(roomRow.human_org_role && roomRow.room_role);
+          if (!isOrgOwnerOrAdmin && !hasRoomRole) {
+            return rpcErr(rpcId, -32003, "Artifact access denied: FORBIDDEN", 403);
+          }
+          if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+            const w7 = await enforceW7RoomRbacIfEnabled(
+              c.env,
+              orgId,
+              principal.actorId,
+              effectiveRoomId,
+              "artifact.read",
+            );
+            if (!w7.allow) {
+              return rpcErr(rpcId, -32003, `Artifact access denied: ${w7.reason}`, 403);
+            }
+          }
+        }
+      } else {
+        if (principal.actorType !== "human") {
+          return rpcErr(rpcId, -32003, "Artifact access denied: FORBIDDEN", 403);
+        }
+        const orgRow = await c.env.DB.prepare(
+          `SELECT o.created_by_user_id AS owner,
+                  (
+                    SELECT h.role FROM organization_human_memberships h
+                    WHERE h.org_id = o.id AND h.user_id = ? AND h.status = 'active'
+                    LIMIT 1
+                  ) AS human_org_role
+           FROM organizations o
+           WHERE o.id = ? AND o.status = 'active'
+           LIMIT 1`,
+        )
+          .bind(principal.actorId, orgId)
+          .first<{ owner: string; human_org_role: string | null }>();
+        if (!orgRow) {
+          return rpcErr(rpcId, -32004, "Artifact was not found.", 404);
+        }
+        const isOrgOwnerOrAdmin =
+          principal.actorId === orgRow.owner ||
+          orgRow.human_org_role === "owner" ||
+          orgRow.human_org_role === "admin";
+        if (!isOrgOwnerOrAdmin) {
+          return rpcErr(rpcId, -32003, "Artifact access denied: FORBIDDEN", 403);
+        }
+      }
+      return rpcOk(rpcId, {
+        artifact: {
+          id: row.id,
+          room_id: row.room_id,
+          task_id: row.task_id,
+          canonical_version: row.canonical_version,
+          sha256: row.sha256,
+          media_type: row.media_type,
+          size: row.size,
+          filename: row.filename,
+          created_at: row.created_at,
+        },
+      });
     }
 
     return rpcErr(rpcId, -32601, `Method not found: ${method}`, 400);

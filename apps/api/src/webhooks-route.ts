@@ -801,6 +801,7 @@ export async function requireHumanManager(
       cookieHeader,
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
     },
   );
   if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
@@ -1414,11 +1415,14 @@ export function registerWebhookRoutes(app: ApiApp): void {
         400,
       );
     }
-    const posted = await c.env.ROOM.getByName(`room:${hook.org_id}:${hook.room_id}`).postMessage({
+    const posted = await c.env.ROOM.getByName(
+      `room:${hook.org_id}:${hook.room_id}`,
+    ).postInboundWebhookMessage({
       orgId: hook.org_id,
       roomId: hook.room_id,
-      actorType: "human",
-      actorId: hook.created_by,
+      hookId: hook.id,
+      hookName: hook.name,
+      createdBy: hook.created_by,
       body: `[${hook.name}] ${text}`.slice(0, 2000),
       messagePrefix: `[${hook.name}] `,
       idempotencyKey,

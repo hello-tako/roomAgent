@@ -1,59 +1,300 @@
-import { isId, sha256Hex } from "@ai-company/domain";
+import { isId } from "@ai-company/domain";
 import { isRoomReadonly } from "@ai-company/organization";
 import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
+import { limitedBody } from "./platform-control";
 import { gateDirectPush } from "./push-queue";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
-import { assertSafeWebhookUrl } from "./webhooks-route";
+import { isDpopTaskTokenAuthorization, type DpopTaskTokenBinding } from "./v10-protocol-mesh";
+import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
+import {
+  protectSigningSecret,
+  resolveAndAssertSafeWebhookUrl,
+  revealSigningSecret,
+} from "./webhooks-route";
+
+const MAX_A2A_BODY_BYTES = 65_536;
+const MAX_A2A_PUSH_TOKEN_CHARS = 2048;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
 
+type ResolvedA2APrincipal = {
+  ok: true;
+  actorType: "human" | "employee";
+  actorId: string;
+  authKind: "gateway" | "http";
+  dpopBinding?: DpopTaskTokenBinding;
+};
+
 async function resolveA2APrincipal(
   c: Ctx,
   orgId: string,
-  requiredScope: string,
-): Promise<
-  | { ok: true; actorType: "human" | "employee"; actorId: string }
-  | { ok: false; status: 401 | 403 | 404; code: string }
-> {
+  requiredScopes: string | readonly string[],
+): Promise<ResolvedA2APrincipal | { ok: false; status: 401 | 403 | 404; code: string }> {
+  const scopes = Array.isArray(requiredScopes) ? requiredScopes : [requiredScopes];
   const auth = c.req.header("authorization");
-  const gw = await resolveGatewayPrincipal(c.env, auth, orgId, requiredScope);
+  const gw = await resolveGatewayPrincipal(
+    c.env,
+    auth,
+    orgId,
+    scopes.length === 1 ? scopes[0] : undefined,
+    { request: c.req.raw },
+  );
   if (gw.decision === "ALLOW") {
-    return { ok: true, actorType: gw.actorType, actorId: gw.actorId };
+    if (scopes.length > 1 && !scopes.some((s) => gw.permissions.has(s))) {
+      return {
+        ok: false,
+        status: 403,
+        code: gw.tokenKind === "dpop_ephemeral_task" ? "SCOPE_ATTENUATED_DENIED" : "NO_SCOPE",
+      };
+    }
+    return {
+      ok: true,
+      actorType: gw.actorType,
+      actorId: gw.actorId,
+      authKind: "gateway",
+      ...(gw.dpopBinding ? { dpopBinding: gw.dpopBinding } : {}),
+    };
   }
   if (gw.reason === "TENANT_BOUNDARY") {
     return { ok: false, status: 404, code: "TENANT_BOUNDARY" };
   }
-  if (gw.reason === "NO_SCOPE" || gw.reason === "SUSPENDED_AGENT_DENY") {
+  if (
+    gw.reason === "NO_SCOPE" ||
+    gw.reason === "SUSPENDED_AGENT_DENY" ||
+    gw.reason === "SCOPE_ATTENUATED_DENIED"
+  ) {
     return { ok: false, status: 403, code: gw.reason };
   }
-  const http = await resolveHttpPrincipal(
-    c.env,
-    orgId,
-    auth,
-    c.req.header("x-employee-id"),
-    requiredScope,
-  );
-  if (http.decision === "ALLOW" && http.actorType && http.actorId) {
-    return { ok: true, actorType: http.actorType, actorId: http.actorId };
+  if (isDpopTaskTokenAuthorization(auth)) {
+    return { ok: false, status: 401, code: gw.reason || "DPOP_PROOF_INVALID" };
   }
-  return { ok: false, status: 401, code: http.reason || "SESSION_INVALID" };
+
+  let lastReason = "SESSION_INVALID";
+  for (const scope of scopes) {
+    const http = await resolveHttpPrincipal(
+      c.env,
+      orgId,
+      auth,
+      c.req.header("x-employee-id"),
+      scope,
+      { request: c.req.raw },
+    );
+    if (http.decision === "ALLOW" && http.actorType && http.actorId) {
+      return { ok: true, actorType: http.actorType, actorId: http.actorId, authKind: "http" };
+    }
+    lastReason = http.reason || "SESSION_INVALID";
+    if (lastReason !== "NO_SCOPE") {
+      break;
+    }
+  }
+  if (lastReason === "TENANT_BOUNDARY") {
+    return { ok: false, status: 404, code: "TENANT_BOUNDARY" };
+  }
+  if (
+    lastReason === "NO_SCOPE" ||
+    lastReason === "SUSPENDED_AGENT_DENY" ||
+    lastReason === "CSRF_INVALID"
+  ) {
+    return { ok: false, status: 403, code: lastReason };
+  }
+  return { ok: false, status: 401, code: lastReason };
+}
+
+async function assertA2ATaskAccess(
+  c: Ctx,
+  orgId: string,
+  principal: ResolvedA2APrincipal,
+  taskRow: { room_id: string | null; task_id: string | null; employee_id: string },
+  scope: "task.read" | "task.create" | "task.cancel" | readonly ("task.create" | "task.accept")[],
+): Promise<
+  | {
+      ok: true;
+      isOrgOwnerOrAdmin: boolean;
+      isTaskCreator: boolean;
+      effectiveRoomId: string | null;
+    }
+  | { ok: false; status: 403 | 404; code: string }
+> {
+  if (principal.dpopBinding) {
+    if (taskRow.room_id && principal.dpopBinding.roomId !== taskRow.room_id) {
+      return { ok: false, status: 403, code: "SCOPE_ATTENUATED_DENIED" };
+    }
+    if (!taskRow.task_id || principal.dpopBinding.taskId !== taskRow.task_id) {
+      return { ok: false, status: 403, code: "SCOPE_ATTENUATED_DENIED" };
+    }
+  }
+
+  let isTaskCreator = false;
+  let effectiveRoomId = taskRow.room_id;
+  if (taskRow.task_id) {
+    const linked = await c.env.DB.prepare(
+      `SELECT creator_type, creator_id, room_id FROM tasks WHERE org_id = ? AND id = ? LIMIT 1`,
+    )
+      .bind(orgId, taskRow.task_id)
+      .first<{ creator_type: string; creator_id: string; room_id: string | null }>();
+    if (linked) {
+      isTaskCreator =
+        linked.creator_type === principal.actorType && linked.creator_id === principal.actorId;
+      if (!effectiveRoomId && linked.room_id) {
+        effectiveRoomId = linked.room_id;
+      }
+    }
+  }
+
+  if (
+    principal.dpopBinding &&
+    (!effectiveRoomId ||
+      principal.dpopBinding.roomId !== effectiveRoomId ||
+      !taskRow.task_id ||
+      principal.dpopBinding.taskId !== taskRow.task_id)
+  ) {
+    return { ok: false, status: 403, code: "SCOPE_ATTENUATED_DENIED" };
+  }
+
+  if (effectiveRoomId) {
+    const roomRow = await c.env.DB.prepare(
+      `SELECT o.created_by_user_id AS owner,
+              rr.role AS room_role,
+              EXISTS(
+                SELECT 1 FROM room_memberships m
+                WHERE m.org_id = r.org_id AND m.room_id = r.id
+                  AND m.employee_id = ? AND m.status = 'active'
+              ) AS employee_joined,
+              (
+                SELECT h.role FROM organization_human_memberships h
+                WHERE h.org_id = r.org_id AND h.user_id = ? AND h.status = 'active'
+                LIMIT 1
+              ) AS human_org_role
+       FROM rooms r
+       JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
+       LEFT JOIN room_roles rr
+         ON rr.org_id = r.org_id AND rr.room_id = r.id
+        AND rr.actor_type = ? AND rr.actor_id = ?
+       WHERE r.org_id = ? AND r.id = ? AND r.status = 'active'
+       LIMIT 1`,
+    )
+      .bind(
+        principal.actorId,
+        principal.actorId,
+        principal.actorType,
+        principal.actorId,
+        orgId,
+        effectiveRoomId,
+      )
+      .first<{
+        owner: string;
+        room_role: string | null;
+        employee_joined: number;
+        human_org_role: string | null;
+      }>();
+    if (!roomRow) {
+      return { ok: false, status: 404, code: "NOT_FOUND" };
+    }
+    if (principal.actorType === "employee") {
+      if (!roomRow.employee_joined && !isTaskCreator) {
+        return { ok: false, status: 403, code: "FORBIDDEN" };
+      }
+      return { ok: true, isOrgOwnerOrAdmin: false, isTaskCreator, effectiveRoomId };
+    }
+    const isOrgOwnerOrAdmin =
+      principal.actorId === roomRow.owner ||
+      roomRow.human_org_role === "owner" ||
+      roomRow.human_org_role === "admin";
+    const isActiveHuman = principal.actorId === roomRow.owner || Boolean(roomRow.human_org_role);
+    const hasRoomRole = isActiveHuman && Boolean(roomRow.room_role);
+    if (!isOrgOwnerOrAdmin && !hasRoomRole && !(isActiveHuman && isTaskCreator)) {
+      return { ok: false, status: 403, code: "FORBIDDEN" };
+    }
+    if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+      const scopes = Array.isArray(scope) ? scope : [scope];
+      let w7Allowed = false;
+      let lastReason = "NO_PERMISSION";
+      for (const candidateScope of scopes) {
+        const w7 = await enforceW7RoomRbacIfEnabled(
+          c.env,
+          orgId,
+          principal.actorId,
+          effectiveRoomId,
+          candidateScope,
+        );
+        if (w7.allow) {
+          w7Allowed = true;
+          break;
+        }
+        lastReason = w7.reason;
+      }
+      if (!w7Allowed) {
+        return { ok: false, status: 403, code: lastReason };
+      }
+    }
+    return { ok: true, isOrgOwnerOrAdmin, isTaskCreator, effectiveRoomId };
+  }
+
+  if (principal.actorType === "employee") {
+    if (!isTaskCreator && taskRow.employee_id !== principal.actorId) {
+      return { ok: false, status: 403, code: "FORBIDDEN" };
+    }
+    return { ok: true, isOrgOwnerOrAdmin: false, isTaskCreator, effectiveRoomId };
+  }
+
+  const orgRow = await c.env.DB.prepare(
+    `SELECT o.created_by_user_id AS owner,
+            (
+              SELECT h.role FROM organization_human_memberships h
+              WHERE h.org_id = o.id AND h.user_id = ? AND h.status = 'active'
+              LIMIT 1
+            ) AS human_org_role
+     FROM organizations o
+     WHERE o.id = ? AND o.status = 'active'
+     LIMIT 1`,
+  )
+    .bind(principal.actorId, orgId)
+    .first<{ owner: string; human_org_role: string | null }>();
+  if (!orgRow) {
+    return { ok: false, status: 404, code: "NOT_FOUND" };
+  }
+  const isOrgOwnerOrAdmin =
+    principal.actorId === orgRow.owner ||
+    orgRow.human_org_role === "owner" ||
+    orgRow.human_org_role === "admin";
+  const isActiveHuman = principal.actorId === orgRow.owner || Boolean(orgRow.human_org_role);
+  if (!isOrgOwnerOrAdmin && !(isActiveHuman && isTaskCreator)) {
+    return { ok: false, status: 403, code: "FORBIDDEN" };
+  }
+  return { ok: true, isOrgOwnerOrAdmin, isTaskCreator, effectiveRoomId };
 }
 
 function rpcErr(
   id: string | number | null,
   code: number,
   message: string,
-  status: 200 | 400 | 401 | 403 | 404 = 200,
+  status: 200 | 400 | 401 | 403 | 404 | 413 | 503 = 200,
+  data?: Record<string, unknown>,
 ) {
-  return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+  return new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      error: data ? { code, message, data } : { code, message },
+    }),
+    {
+      status,
+      headers: { "content-type": "application/json" },
+    },
+  );
 }
 
 function rpcOk(id: string | number | null, result: Record<string, unknown>) {
@@ -191,9 +432,13 @@ export function registerA2ARoutes(app: ApiApp): void {
       return rpcErr(null, -32004, "Organization was not found.", 404);
     }
 
+    const rawBody = await limitedBody(c.req.raw, MAX_A2A_BODY_BYTES);
+    if (rawBody === null) {
+      return rpcErr(null, -32600, "Request body too large.", 413);
+    }
     let body: unknown;
     try {
-      body = await c.req.json();
+      body = JSON.parse(rawBody);
     } catch {
       return rpcErr(null, -32700, "Parse error.", 400);
     }
@@ -208,30 +453,30 @@ export function registerA2ARoutes(app: ApiApp): void {
         ? (rpc.params as Record<string, unknown>)
         : {};
 
-    const requiredScope =
+    const requiredScopes: readonly string[] =
       method === "message/send"
-        ? "task.create"
+        ? ["task.create"]
         : method === "tasks/cancel"
-          ? "task.cancel"
-          : "task.read";
+          ? ["task.cancel"]
+          : method === "tasks/pushNotificationConfig/set"
+            ? ["task.create", "task.accept"]
+            : ["task.read"];
 
-    const principal = await resolveA2APrincipal(c, orgId, requiredScope);
+    const principal = await resolveA2APrincipal(c, orgId, requiredScopes);
     if (!principal.ok) {
       return rpcErr(rpcId, -32001, `Unauthorized: ${principal.code}`, principal.status);
     }
 
     const nowIso = new Date().toISOString();
     // A2A persists its own records even when no canonical task is created.
-    if (principal.actorType === "employee" && method !== "tasks/get") {
-      const roomId =
-        method === "message/send"
-          ? typeof params.room_id === "string" && isId(params.room_id, "room") && params.room_id
-          : typeof params.id === "string" &&
-            (await c.env.DB.prepare("SELECT room_id FROM a2a_tasks WHERE org_id=? AND id=?")
-              .bind(orgId, params.id.trim())
-              .first<string>("room_id"));
-      if (roomId && (await isRoomReadonly(c.env, orgId, roomId, principal.actorId)))
+    if (principal.actorType === "employee" && method === "message/send") {
+      const rawRoomId = typeof params.room_id === "string" ? params.room_id.trim() : "";
+      if (
+        isId(rawRoomId, "room") &&
+        (await isRoomReadonly(c.env, orgId, rawRoomId, principal.actorId))
+      ) {
         return rpcErr(rpcId, -32001, "NO_PERMISSION", 403);
+      }
     }
 
     if (method === "message/send") {
@@ -241,8 +486,14 @@ export function registerA2ARoutes(app: ApiApp): void {
           : principal.actorType === "employee"
             ? principal.actorId
             : "";
-      const roomId =
-        typeof params.room_id === "string" && isId(params.room_id, "room") ? params.room_id : null;
+      const rawRoomId = typeof params.room_id === "string" ? params.room_id.trim() : "";
+      const roomId = isId(rawRoomId, "room") ? rawRoomId : null;
+      if (
+        principal.dpopBinding &&
+        (roomId !== principal.dpopBinding.roomId || employeeId !== principal.actorId)
+      ) {
+        return rpcErr(rpcId, -32003, "SCOPE_ATTENUATED_DENIED", 403);
+      }
       const contextId =
         typeof params.contextId === "string"
           ? params.contextId.slice(0, 80)
@@ -285,9 +536,18 @@ export function registerA2ARoutes(app: ApiApp): void {
           roomId,
           dependsOn: [],
         });
-        if (created.decision === "ALLOW" && created.taskId) {
-          linkedTaskId = created.taskId;
+        if (created.decision !== "ALLOW" || !created.taskId) {
+          const status =
+            created.reason === "TENANT_BOUNDARY" || created.reason === "NOT_FOUND"
+              ? 404
+              : created.reason === "INVALID_INPUT"
+                ? 400
+                : 403;
+          return rpcErr(rpcId, -32003, `Task creation rejected: ${created.reason}`, status, {
+            code: created.reason,
+          });
         }
+        linkedTaskId = created.taskId;
       }
 
       const a2aTaskId = `a2a_${randomHex(16)}`;
@@ -343,6 +603,10 @@ export function registerA2ARoutes(app: ApiApp): void {
       if (!row) {
         return rpcErr(rpcId, -32004, "A2A task was not found.", 404);
       }
+      const access = await assertA2ATaskAccess(c, orgId, principal, row, "task.read");
+      if (!access.ok) {
+        return rpcErr(rpcId, -32003, access.code, access.status);
+      }
       return rpcOk(rpcId, {
         id: row.id,
         contextId: row.context_id,
@@ -358,21 +622,51 @@ export function registerA2ARoutes(app: ApiApp): void {
         return rpcErr(rpcId, -32602, "params.id is required.", 400);
       }
       const row = await c.env.DB.prepare(
-        `SELECT id, task_id, state FROM a2a_tasks WHERE org_id = ? AND id = ?`,
+        `SELECT id, room_id, task_id, employee_id, state FROM a2a_tasks WHERE org_id = ? AND id = ?`,
       )
         .bind(orgId, a2aTaskId)
-        .first<{ id: string; task_id: string | null; state: string }>();
+        .first<{
+          id: string;
+          room_id: string | null;
+          task_id: string | null;
+          employee_id: string;
+          state: string;
+        }>();
       if (!row) {
         return rpcErr(rpcId, -32004, "A2A task was not found.", 404);
       }
-      await c.env.DB.prepare(
-        `UPDATE a2a_tasks SET state = 'canceled', updated_at = ? WHERE org_id = ? AND id = ?`,
-      )
-        .bind(nowIso, orgId, a2aTaskId)
-        .run();
+      const access = await assertA2ATaskAccess(c, orgId, principal, row, "task.cancel");
+      if (!access.ok) {
+        return rpcErr(rpcId, -32003, access.code, access.status);
+      }
+      if (
+        principal.actorType === "employee" &&
+        access.effectiveRoomId &&
+        (await isRoomReadonly(c.env, orgId, access.effectiveRoomId, principal.actorId))
+      ) {
+        return rpcErr(rpcId, -32001, "NO_PERMISSION", 403);
+      }
+      if (
+        principal.authKind === "http" &&
+        principal.actorType === "human" &&
+        !access.isOrgOwnerOrAdmin
+      ) {
+        const canCancel = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
+          orgId,
+          actorType: "human",
+          actorId: principal.actorId,
+          action: "task.cancel",
+          resourceType: access.effectiveRoomId ? "room" : "organization",
+          resourceId: access.effectiveRoomId ?? orgId,
+        });
+        if (canCancel.decision !== "ALLOW") {
+          return rpcErr(rpcId, -32003, "NO_PERMISSION", 403);
+        }
+      }
       if (row.task_id) {
-        await c.env.TASK.getByName(`tasks:${orgId}`)
-          .execute({
+        let cancelRes: { decision: string; reason: string };
+        try {
+          cancelRes = await c.env.TASK.getByName(`tasks:${orgId}`).execute({
             orgId,
             actorType: principal.actorType,
             actorId: principal.actorId,
@@ -384,9 +678,23 @@ export function registerA2ARoutes(app: ApiApp): void {
             objective: null,
             roomId: null,
             dependsOn: [],
-          })
-          .catch(() => {});
+          });
+        } catch {
+          return rpcErr(rpcId, -32002, "Failed to cancel linked task.", 503);
+        }
+        if (cancelRes.decision !== "ALLOW") {
+          const status =
+            cancelRes.reason === "TENANT_BOUNDARY" || cancelRes.reason === "NOT_FOUND" ? 404 : 403;
+          return rpcErr(rpcId, -32003, `Cancel denied: ${cancelRes.reason}`, status, {
+            code: cancelRes.reason,
+          });
+        }
       }
+      await c.env.DB.prepare(
+        `UPDATE a2a_tasks SET state = 'canceled', updated_at = ? WHERE org_id = ? AND id = ?`,
+      )
+        .bind(nowIso, orgId, a2aTaskId)
+        .run();
       return rpcOk(rpcId, {
         id: a2aTaskId,
         status: { state: "canceled", timestamp: nowIso },
@@ -407,15 +715,126 @@ export function registerA2ARoutes(app: ApiApp): void {
       if (!a2aTaskId || !pushUrl) {
         return rpcErr(rpcId, -32602, "id and pushNotificationConfig.url are required.", 400);
       }
-      const safe = assertSafeWebhookUrl(pushUrl);
+      if (pushToken.length > MAX_A2A_PUSH_TOKEN_CHARS || hasAsciiControlChar(pushToken)) {
+        return rpcErr(
+          rpcId,
+          -32602,
+          "pushNotificationConfig.token must be at most 2048 characters without control characters.",
+          400,
+        );
+      }
+      const row = await c.env.DB.prepare(
+        `SELECT id, room_id, task_id, employee_id FROM a2a_tasks WHERE org_id = ? AND id = ?`,
+      )
+        .bind(orgId, a2aTaskId)
+        .first<{
+          id: string;
+          room_id: string | null;
+          task_id: string | null;
+          employee_id: string;
+        }>();
+      if (!row) {
+        return rpcErr(rpcId, -32004, "A2A task was not found.", 404);
+      }
+      const access = await assertA2ATaskAccess(c, orgId, principal, row, [
+        "task.create",
+        "task.accept",
+      ]);
+      if (!access.ok) {
+        return rpcErr(rpcId, -32003, access.code, access.status);
+      }
+      if (
+        principal.actorType === "employee" &&
+        access.effectiveRoomId &&
+        (await isRoomReadonly(c.env, orgId, access.effectiveRoomId, principal.actorId))
+      ) {
+        return rpcErr(rpcId, -32001, "NO_PERMISSION", 403);
+      }
+      if (
+        principal.actorType === "employee" &&
+        !access.isOrgOwnerOrAdmin &&
+        !access.isTaskCreator &&
+        row.employee_id !== principal.actorId
+      ) {
+        return rpcErr(rpcId, -32003, "FORBIDDEN", 403);
+      }
+      if (
+        principal.authKind === "http" &&
+        principal.actorType === "human" &&
+        !access.isOrgOwnerOrAdmin
+      ) {
+        const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
+        const [canCreate, canAccept] = await Promise.all([
+          orgStub.authorize({
+            orgId,
+            actorType: "human",
+            actorId: principal.actorId,
+            action: "task.create",
+            resourceType: access.effectiveRoomId ? "room" : "organization",
+            resourceId: access.effectiveRoomId ?? orgId,
+          }),
+          orgStub.authorize({
+            orgId,
+            actorType: "human",
+            actorId: principal.actorId,
+            action: "task.accept",
+            resourceType: access.effectiveRoomId ? "room" : "organization",
+            resourceId: access.effectiveRoomId ?? orgId,
+          }),
+        ]);
+        if (canCreate.decision !== "ALLOW" && canAccept.decision !== "ALLOW") {
+          return rpcErr(rpcId, -32003, "NO_PERMISSION", 403);
+        }
+      }
+      const safe = await resolveAndAssertSafeWebhookUrl(pushUrl);
       if (!safe.ok) {
         return rpcErr(rpcId, -32602, `Push URL rejected: ${safe.reason}`, 400);
       }
-      const tokenHash = pushToken ? await sha256Hex(pushToken) : null;
+      const rawKey = (c.env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
+      const keyMaterial = typeof rawKey === "string" ? rawKey.trim() : "";
+      if (pushToken && keyMaterial.length < 16) {
+        return rpcErr(
+          rpcId,
+          -32002,
+          "ENCRYPTION_KEY_UNCONFIGURED: WEBHOOK_ENCRYPTION_KEY (>=16 chars) is required to store pushToken.",
+          503,
+          { code: "ENCRYPTION_KEY_UNCONFIGURED" },
+        );
+      }
+      let storedPushUrl = safe.url.toString();
+      let encryptedToken: string | null = null;
+      if (keyMaterial.length >= 16) {
+        try {
+          storedPushUrl = await protectSigningSecret(c.env, storedPushUrl);
+          if (pushToken) {
+            encryptedToken = await protectSigningSecret(c.env, pushToken);
+          }
+        } catch {
+          return rpcErr(
+            rpcId,
+            -32002,
+            "ENCRYPTION_KEY_UNCONFIGURED: Failed to encrypt push notification config.",
+            503,
+            { code: "ENCRYPTION_KEY_UNCONFIGURED" },
+          );
+        }
+        if (
+          !storedPushUrl.startsWith("enc:v1:") ||
+          (pushToken && !encryptedToken?.startsWith("enc:v1:"))
+        ) {
+          return rpcErr(
+            rpcId,
+            -32002,
+            "ENCRYPTION_KEY_UNCONFIGURED: Refusing to store unencrypted push notification config.",
+            503,
+            { code: "ENCRYPTION_KEY_UNCONFIGURED" },
+          );
+        }
+      }
       const updated = await c.env.DB.prepare(
         `UPDATE a2a_tasks SET push_url = ?, push_token_hash = ?, updated_at = ? WHERE org_id = ? AND id = ?`,
       )
-        .bind(safe.url.toString(), tokenHash, nowIso, orgId, a2aTaskId)
+        .bind(storedPushUrl, encryptedToken, nowIso, orgId, a2aTaskId)
         .run();
       if (updated.meta.changes !== 1) {
         return rpcErr(rpcId, -32004, "A2A task was not found.", 404);
@@ -465,15 +884,22 @@ export async function dispatchA2APushNotifications(
   payload: Record<string, unknown>,
   fetcher: typeof fetch = fetch,
   timeoutMs: number = A2A_PUSH_TIMEOUT_MS,
+  dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
 ): Promise<{ attempted: number; delivered: number }> {
   const rows = await env.DB.prepare(
-    `SELECT id, push_url, context_id, room_id
+    `SELECT id, push_url, push_token_hash, context_id, room_id
      FROM a2a_tasks
      WHERE org_id = ? AND task_id = ? AND push_url IS NOT NULL
      LIMIT 10`,
   )
     .bind(orgId, taskId)
-    .all<{ id: string; push_url: string; context_id: string | null; room_id: string | null }>();
+    .all<{
+      id: string;
+      push_url: string;
+      push_token_hash: string | null;
+      context_id: string | null;
+      room_id: string | null;
+    }>();
 
   const targets = rows.results ?? [];
   let attempted = 0;
@@ -504,21 +930,37 @@ export async function dispatchA2APushNotifications(
         }
         continue;
       }
-      const safe = assertSafeWebhookUrl(row.push_url);
+      let targetUrl = row.push_url;
+      let notificationToken: string | null = null;
+      try {
+        if (targetUrl.startsWith("enc:v1:")) {
+          targetUrl = await revealSigningSecret(env, targetUrl);
+        }
+        if (row.push_token_hash?.startsWith("enc:v1:")) {
+          notificationToken = await revealSigningSecret(env, row.push_token_hash);
+        }
+      } catch {
+        continue;
+      }
+      const safe = await resolveAndAssertSafeWebhookUrl(targetUrl, dnsFetcher);
       if (!safe.ok) continue;
       attempted += 1;
       try {
+        const headers: Record<string, string> = {
+          "content-type": "application/json",
+          "user-agent": "Kumiro-A2A/1.0",
+          "x-kumiro-a2a-event": eventType,
+        };
+        if (notificationToken) {
+          headers["x-a2a-notification-token"] = notificationToken;
+        }
         const res = await fetchA2AWithTimeout(
           fetcher,
           safe.url.toString(),
           {
             method: "POST",
             redirect: "manual",
-            headers: {
-              "content-type": "application/json",
-              "user-agent": "Kumiro-A2A/1.0",
-              "x-kumiro-a2a-event": eventType,
-            },
+            headers,
             body: JSON.stringify({
               id: row.id,
               contextId: row.context_id,
