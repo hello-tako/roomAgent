@@ -1360,7 +1360,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     ];
     expect(
       loginSetCookies.some(
-        (c) => c.startsWith("__Host-kumiro_csrf=") && c.includes("Max-Age=86400"),
+        (c) => c.startsWith("__Host-kumiro_csrf=") && c.includes("Max-Age=604800"),
       ),
     ).toBe(true);
     const c1 = (await cookieLogin1.json()) as { csrf_token: string };
@@ -1450,11 +1450,18 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       ctx,
     );
     expect(cookieTotpVerify.status).toBe(200);
+    const c1RotSession = extractSetCookieVal(cookieTotpVerify, "__Host-kumiro_session");
+    const c1RotCsrf = extractSetCookieVal(cookieTotpVerify, "__Host-kumiro_csrf");
+    const activeCookieHeader =
+      c1RotSession && c1RotCsrf
+        ? `__Host-kumiro_session=${c1RotSession}; __Host-kumiro_csrf=${c1RotCsrf}`
+        : cookieHeader1;
+    const activeCsrf = c1RotCsrf || c1.csrf_token;
 
     const cookieRotateNoCsrf = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/tokens/${patIssued.id}/rotate`, {
         method: "POST",
-        headers: { cookie: cookieHeader1 },
+        headers: { cookie: activeCookieHeader },
       }),
       onEnv,
       ctx,
@@ -1464,7 +1471,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     const cookieRotateOk = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/tokens/${patIssued.id}/rotate`, {
         method: "POST",
-        headers: { cookie: cookieHeader1, "x-csrf-token": c1.csrf_token },
+        headers: { cookie: activeCookieHeader, "x-csrf-token": activeCsrf },
       }),
       onEnv,
       ctx,

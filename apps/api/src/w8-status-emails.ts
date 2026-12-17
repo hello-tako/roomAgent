@@ -1416,7 +1416,10 @@ export async function sweepPlanHistoryRetention(
   pruned_room_activity: number;
   pruned_thread_messages: number;
 }> {
-  if (!flagOn(env?.BILLING_ENABLED) || !env?.DB) {
+  if (
+    (!flagOn(env?.BILLING_ENABLED) && !isUltraFlagEnabled(env, "W7_ENTITLEMENTS_V2_ENABLED")) ||
+    !env?.DB
+  ) {
     return {
       pruned_outbox: 0,
       pruned_idempotency: 0,
