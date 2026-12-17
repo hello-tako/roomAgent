@@ -14,6 +14,7 @@ import {
 import type { Context, Hono } from "hono";
 import { checkResourceLimit, denialBody } from "./entitlements";
 import { generateGatewayToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
+import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principal";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
 import { enforceW7RoomRbacIfEnabled, resolveW7HumanRole } from "./w7-team-enterprise-growth";
@@ -30,7 +31,8 @@ async function requireHumanOwnerOrManager(
   const requestId = c.get("requestId");
   const auth = c.req.header("authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (!/^hum_[0-9a-f]{64}$/.test(token)) {
+  const cookieHeader = c.req.header("cookie");
+  if (auth.trim() ? !/^hum_[0-9a-f]{64}$/.test(token) : !extractCookieSessionToken(cookieHeader)) {
     return {
       ok: false,
       response: c.json(
@@ -45,11 +47,35 @@ async function requireHumanOwnerOrManager(
       ),
     };
   }
-  const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
+  const principal = await resolveHttpPrincipal(
+    c.env,
     orgId,
-    token,
-  });
-  if (verified.decision !== "ALLOW" || !verified.userId) {
+    token ? auth : undefined,
+    undefined,
+    requiredPermissions[0] ?? "",
+    {
+      cookieHeader,
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf"),
+      request: c.req.raw,
+    },
+  );
+  if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
+    if (principal.reason === "CSRF_INVALID") {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            error: {
+              code: "CSRF_INVALID",
+              message: "Valid CSRF double-submit token is required.",
+              request_id: requestId,
+            },
+          },
+          403,
+        ),
+      };
+    }
     return {
       ok: false,
       response: c.json(
@@ -64,8 +90,9 @@ async function requireHumanOwnerOrManager(
       ),
     };
   }
+  const userId = principal.actorId;
   if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
-    const w7Role = await resolveW7HumanRole(c.env, orgId, verified.userId);
+    const w7Role = await resolveW7HumanRole(c.env, orgId, userId);
     if (!w7Role.active || !w7Role.role || w7Role.role === "billing" || w7Role.role === "guest") {
       return {
         ok: false,
@@ -86,7 +113,7 @@ async function requireHumanOwnerOrManager(
     const decision = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
       orgId,
       actorType: "human",
-      actorId: verified.userId,
+      actorId: userId,
       action: perm,
       resourceType: "organization",
       resourceId: orgId,
@@ -107,29 +134,55 @@ async function requireHumanOwnerOrManager(
       };
     }
   }
-  return { ok: true, userId: verified.userId };
+  return { ok: true, userId };
 }
 
 async function resolvePlaybookPrincipal(
   c: Ctx,
   orgId: string,
+  roomId: string,
 ): Promise<
-  { ok: true; actorType: "human" | "employee"; actorId: string } | { ok: false; response: Response }
+  | { ok: true; actorType: "human" | "employee"; actorId: string; canAssign: boolean }
+  | { ok: false; response: Response }
 > {
   const requestId = c.get("requestId");
   const auth = c.req.header("authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (/^hum_[0-9a-f]{64}$/.test(token)) {
+  const cookieHeader = c.req.header("cookie");
+  if (
+    /^hum_[0-9a-f]{64}$/.test(token) ||
+    (!auth.trim() && Boolean(extractCookieSessionToken(cookieHeader)))
+  ) {
     const human = await requireHumanOwnerOrManager(c, orgId, ["task.create", "room.message.send"]);
     if (!human.ok) return human;
-    return { ok: true, actorType: "human", actorId: human.userId };
+    return { ok: true, actorType: "human", actorId: human.userId, canAssign: true };
   }
-  const gw = await resolveGatewayPrincipal(c.env, auth, orgId, "task.create");
+  const gw = await resolveGatewayPrincipal(c.env, auth, orgId, "task.create", {
+    request: c.req.raw,
+    roomId,
+  });
   if (gw.decision === "ALLOW" && gw.permissions.has("room.message.send")) {
-    return { ok: true, actorType: gw.actorType, actorId: gw.actorId };
+    return {
+      ok: true,
+      actorType: gw.actorType,
+      actorId: gw.actorId,
+      canAssign: gw.permissions.has("task.assign"),
+    };
   }
-  const reason = gw.decision === "ALLOW" ? "NO_SCOPE" : gw.reason;
-  const status = reason === "TENANT_BOUNDARY" ? 404 : reason === "NO_SCOPE" ? 403 : 401;
+  const reason =
+    gw.decision === "ALLOW"
+      ? gw.tokenKind === "dpop_ephemeral_task"
+        ? "SCOPE_ATTENUATED_DENIED"
+        : "NO_SCOPE"
+      : gw.reason;
+  const status =
+    reason === "TENANT_BOUNDARY"
+      ? 404
+      : reason === "NO_SCOPE" ||
+          reason === "SUSPENDED_AGENT_DENY" ||
+          reason === "SCOPE_ATTENUATED_DENIED"
+        ? 403
+        : 401;
   return {
     ok: false,
     response: c.json(
@@ -143,6 +196,68 @@ async function resolvePlaybookPrincipal(
       status,
     ),
   };
+}
+
+interface ActiveRoomEmployee {
+  id: string;
+  display_name: string;
+}
+
+function tokenizeMatchWords(value: string): string[] {
+  return value
+    .normalize("NFC")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((part) => part.length > 0);
+}
+
+function containsTokenPhrase(haystack: readonly string[], needle: readonly string[]): boolean {
+  if (needle.length === 0 || needle.length > haystack.length) return false;
+  for (let i = 0; i <= haystack.length - needle.length; i += 1) {
+    let matched = true;
+    for (let j = 0; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+function matchPlaybookStepEmployee(
+  recommendedTemplates: readonly string[] | undefined,
+  roomEmployees: readonly ActiveRoomEmployee[],
+): ActiveRoomEmployee | null {
+  if (!recommendedTemplates?.length || roomEmployees.length === 0) return null;
+  for (const templateId of recommendedTemplates) {
+    const trimmed = templateId.trim();
+    if (!trimmed) continue;
+    const tpl = getBotTemplate(trimmed);
+    const needles = [
+      ...new Set(
+        [
+          trimmed.toLowerCase(),
+          trimmed.replace(/-/g, " ").toLowerCase(),
+          tpl?.name.trim().toLowerCase() ?? "",
+        ].filter((v) => v.length > 0),
+      ),
+    ];
+    const exact = roomEmployees.find((emp) =>
+      needles.includes(emp.display_name.trim().toLowerCase()),
+    );
+    if (exact) return exact;
+    const needleTokenPhrases = needles
+      .map((needle) => tokenizeMatchWords(needle))
+      .filter((tokens) => tokens.length > 0);
+    const partial = roomEmployees.find((emp) => {
+      const empTokens = tokenizeMatchWords(emp.display_name);
+      return needleTokenPhrases.some((phrase) => containsTokenPhrase(empTokens, phrase));
+    });
+    if (partial) return partial;
+  }
+  return null;
 }
 
 export function registerBotAndPlaybookRoutes(app: ApiApp): void {
@@ -588,7 +703,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       );
     }
 
-    const principal = await resolvePlaybookPrincipal(c, orgId);
+    const principal = await resolvePlaybookPrincipal(c, orgId, roomId);
     if (!principal.ok) return principal.response;
     if (principal.actorType === "human") {
       const w7Rbac = await enforceW7RoomRbacIfEnabled(
@@ -644,9 +759,29 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       // Optional JSON body
     }
 
+    const roomEmployees = (
+      await c.env.DB.prepare(
+        `SELECT e.id, e.display_name
+         FROM room_memberships m
+         JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id
+         WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active' AND e.status = 'active'
+         ORDER BY m.joined_at ASC, e.id ASC`,
+      )
+        .bind(orgId, roomId)
+        .all<ActiveRoomEmployee>()
+    ).results;
+
     const taskStub = c.env.TASK.getByName(`tasks:${orgId}`);
     const createdByKey = new Map<string, string>();
-    const createdTasks: Array<{ key: string; task_id: string; title: string; state: string }> = [];
+    const matchedIds = new Set<string>();
+    const mentionLabels = new Set<string>();
+    const createdTasks: Array<{
+      key: string;
+      task_id: string;
+      title: string;
+      state: string;
+      assignee_id: string | null;
+    }> = [];
 
     for (const step of playbook.steps) {
       const dependsOn = step.dependsOnKeys
@@ -681,18 +816,54 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
           res.reason === "TENANT_BOUNDARY" ? 404 : 403,
         );
       }
+
+      let finalState = res.state ?? "CREATED";
+      let assigneeId: string | null = null;
+      const matched = matchPlaybookStepEmployee(step.recommendedTemplates, roomEmployees);
+      if (matched && principal.canAssign) {
+        // TaskDO.create always initializes assignee_id to null; follow up with an authorized assign.
+        const assigned = await taskStub.execute({
+          orgId,
+          actorType: principal.actorType,
+          actorId: principal.actorId,
+          idempotencyKey: `pbasg_${randomHex(10)}`,
+          command: "assign",
+          taskId: res.taskId,
+          assigneeId: matched.id,
+          title: null,
+          objective: null,
+          roomId: null,
+          dependsOn: [],
+        });
+        if (assigned.decision === "ALLOW") {
+          assigneeId = matched.id;
+          finalState = assigned.state ?? finalState;
+          matchedIds.add(matched.id);
+          const hasAt = matched.display_name.includes("@");
+          const safeName = matched.display_name.replaceAll("@", "").replace(/\s+/g, " ").trim();
+          if (safeName.length > 0) {
+            mentionLabels.add(
+              hasAt || /^(?:all|here)\b/i.test(safeName) ? safeName : `@${safeName}`,
+            );
+          }
+        }
+      }
+
       createdByKey.set(step.key, res.taskId);
       createdTasks.push({
         key: step.key,
         task_id: res.taskId,
         title: step.title,
-        state: res.state ?? "CREATED",
+        state: finalState,
+        assignee_id: assigneeId,
       });
     }
 
+    const mentionSuffix = mentionLabels.size > 0 ? ` ${[...mentionLabels].join(" ")}` : "";
+    const baseAnnouncement = `${playbook.announcement}${mentionSuffix}`;
     const announcementText = contextNote
-      ? `${playbook.announcement}\nContext: ${contextNote}`
-      : playbook.announcement;
+      ? `${baseAnnouncement}\nContext: ${contextNote}`
+      : baseAnnouncement;
 
     const posted = await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).postMessage({
       orgId,
@@ -702,6 +873,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       body: announcementText,
       idempotencyKey: `pbmsg_${randomHex(10)}`,
       taskId: createdTasks[0]?.task_id ?? null,
+      ...(matchedIds.size > 0 ? { mentionsJson: JSON.stringify([...matchedIds]) } : {}),
     });
 
     return c.json(

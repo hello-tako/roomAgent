@@ -952,7 +952,9 @@ describe("W6 Console v2", () => {
     const preBefore = host.container
       .all()
       .find((n) => n.attributes["data-testid"] === "onboarding-setup-command");
-    expect(preBefore?.text()).toContain(".cursor/mcp.json");
+    expect(preBefore?.text()).toContain("mcp");
+    expect(JSON.parse(preBefore?.text() ?? "{}")).not.toHaveProperty("$comment");
+    expect(host.container.text()).toContain(".cursor/mcp.json");
     expect(preBefore?.text()).not.toContain("@kumiro/cli");
     expect(preBefore?.text()).not.toContain("--join-code");
 
@@ -967,7 +969,9 @@ describe("W6 Console v2", () => {
     );
     expect(calls.some((c) => c.includes(`/rooms/${createdRoomId}/members`))).toBe(true);
     expect(calls.some((c) => c.includes(`/employees/${provisionedEmpId}/join-codes`))).toBe(true);
-    expect(preBefore?.text()).toContain("Call room_join with join_code placeholder-live-join-01");
+    expect(host.container.text()).toContain(
+      "Call room_join with join_code placeholder-live-join-01",
+    );
     expect(host.container.text()).toContain("Issued live join code for Cursor.");
   });
 

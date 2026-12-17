@@ -46,8 +46,13 @@ const SIWINDSURF: IconGlyph = {
   path: "M23.55 5.067c-1.2038-.002-2.1806.973-2.1806 2.1765v4.8676c0 .972-.8035 1.7594-1.7597 1.7594-.568 0-1.1352-.286-1.4718-.7659l-4.9713-7.1003c-.4125-.5896-1.0837-.941-1.8103-.941-1.1334 0-2.1533.9635-2.1533 2.153v4.8957c0 .972-.7969 1.7594-1.7596 1.7594-.57 0-1.1363-.286-1.4728-.7658L.4076 5.1598C.2822 4.9798 0 5.0688 0 5.2882v4.2452c0 .2147.0656.4228.1884.599l5.4748 7.8183c.3234.462.8006.8052 1.3509.9298 1.3771.313 2.6446-.747 2.6446-2.0977v-4.893c0-.972.7875-1.7593 1.7596-1.7593h.003a1.798 1.798 0 0 1 1.4718.7658l4.9723 7.0994c.4135.5905 1.05.941 1.8093.941 1.1587 0 2.1515-.9645 2.1515-2.153v-4.8948c0-.972.7875-1.7594 1.7596-1.7594h.194a.22.22 0 0 0 .2204-.2202v-4.622a.22.22 0 0 0-.2203-.2203Z",
 };
 
-/** Second step for every client: redeem the one-time code with the `room_join` tool. */
-const joinStep = (code: string) => `# Then ask the agent: "Call room_join with join_code ${code}"`;
+/** Human-readable prompt telling the agent how to redeem a one-time join code. */
+export function formatMcpJoinInstruction(code: string): string {
+  return `Call room_join with join_code ${code}`;
+}
+
+/** Second step for shell/TOML clients: redeem the one-time code with the `room_join` tool. */
+const joinStep = (code: string) => `# Then ask the agent: "${formatMcpJoinInstruction(code)}"`;
 
 export type AgentBrandId =
   "claude" | "codex" | "gemini" | "cursor" | "copilot" | "windsurf" | "mcp";
@@ -63,7 +68,11 @@ export interface AgentBrandMeta {
   vendor: string;
   accent: string;
   accentSoft: string;
+  configPath?: string;
+  configFormat: "cli" | "toml" | "json" | "text";
   mcpSnippet: (joinCode: string, roomName?: string) => string;
+  /** Pure configuration snippet without embedded comments or follow-up prompt metadata. */
+  mcpSnippetConfig: () => string;
   connectCliCommand: (options?: ConnectCliCommandOptions) => string;
   oneClickDeepLink?: (roomId?: string) => string;
 }
@@ -144,7 +153,9 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     vendor: "Anthropic",
     accent: "var(--k-agent-claude)",
     accentSoft: "var(--k-agent-claude-soft)",
+    configFormat: "cli",
     mcpSnippet: (code) => `claude mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
+    mcpSnippetConfig: () => `claude mcp add --transport http kumiro ${MCP_URL}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("claude", options),
   },
   codex: {
@@ -153,8 +164,11 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     vendor: "OpenAI",
     accent: "var(--k-agent-codex)",
     accentSoft: "var(--k-agent-codex-soft)",
+    configPath: "~/.codex/config.toml",
+    configFormat: "toml",
     mcpSnippet: (code) =>
       `# ~/.codex/config.toml\n[mcp_servers.kumiro]\nurl = "${MCP_URL}"\n${joinStep(code)}`,
+    mcpSnippetConfig: () => `[mcp_servers.kumiro]\nurl = "${MCP_URL}"`,
     connectCliCommand: (options) => buildOneClickConnectCommand("codex", options),
   },
   gemini: {
@@ -163,7 +177,9 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     vendor: "Google",
     accent: "var(--k-agent-gemini)",
     accentSoft: "var(--k-agent-gemini-soft)",
+    configFormat: "cli",
     mcpSnippet: (code) => `gemini mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
+    mcpSnippetConfig: () => `gemini mcp add --transport http kumiro ${MCP_URL}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("gemini", options),
   },
   cursor: {
@@ -172,8 +188,10 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     vendor: "Cursor",
     accent: "var(--k-agent-cursor)",
     accentSoft: "var(--k-agent-cursor-soft)",
-    mcpSnippet: (code) =>
-      `// .cursor/mcp.json\n{ "mcpServers": { "kumiro": { "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
+    configPath: ".cursor/mcp.json",
+    configFormat: "json",
+    mcpSnippet: () => JSON.stringify({ mcpServers: { kumiro: { url: MCP_URL } } }, null, 2),
+    mcpSnippetConfig: () => JSON.stringify({ mcpServers: { kumiro: { url: MCP_URL } } }, null, 2),
     connectCliCommand: (options) => buildOneClickConnectCommand("cursor", options),
     oneClickDeepLink: buildCursorDeepLink,
   },
@@ -183,8 +201,12 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     vendor: "GitHub",
     accent: "var(--k-agent-grok)",
     accentSoft: "var(--k-agent-grok-soft)",
-    mcpSnippet: (code) =>
-      `// .vscode/mcp.json\n{ "servers": { "kumiro": { "type": "http", "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
+    configPath: ".vscode/mcp.json",
+    configFormat: "json",
+    mcpSnippet: () =>
+      JSON.stringify({ servers: { kumiro: { type: "http", url: MCP_URL } } }, null, 2),
+    mcpSnippetConfig: () =>
+      JSON.stringify({ servers: { kumiro: { type: "http", url: MCP_URL } } }, null, 2),
     connectCliCommand: (options) => buildOneClickConnectCommand("copilot", options),
     oneClickDeepLink: buildVscodeDeepLink,
   },
@@ -194,8 +216,11 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     vendor: "Codeium",
     accent: "var(--k-agent-kimi)",
     accentSoft: "var(--k-agent-kimi-soft)",
-    mcpSnippet: (code) =>
-      `// ~/.codeium/windsurf/mcp_config.json\n{ "mcpServers": { "kumiro": { "serverUrl": "${MCP_URL}" } } }\n${joinStep(code)}`,
+    configPath: "~/.codeium/windsurf/mcp_config.json",
+    configFormat: "json",
+    mcpSnippet: () => JSON.stringify({ mcpServers: { kumiro: { serverUrl: MCP_URL } } }, null, 2),
+    mcpSnippetConfig: () =>
+      JSON.stringify({ mcpServers: { kumiro: { serverUrl: MCP_URL } } }, null, 2),
     connectCliCommand: (options) => buildOneClickConnectCommand("windsurf", options),
   },
   mcp: {
@@ -204,7 +229,9 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     vendor: "MCP Standard",
     accent: "var(--k-agent-custom)",
     accentSoft: "var(--k-agent-custom-soft)",
+    configFormat: "text",
     mcpSnippet: (code) => `# Any MCP client (Streamable HTTP)\nURL: ${MCP_URL}\n${joinStep(code)}`,
+    mcpSnippetConfig: () => JSON.stringify({ mcpServers: { kumiro: { url: MCP_URL } } }, null, 2),
     connectCliCommand: (options) => buildOneClickConnectCommand("mcp", options),
   },
 };
@@ -316,7 +343,7 @@ export function AgentBadgeAvatar({
 }: {
   brandId: AgentBrandId;
   size?: number;
-  status?: "online" | "working" | "idle" | "tripped";
+  status?: "online" | "working" | "idle" | "offline" | "tripped";
 }) {
   const meta = AGENT_BRANDS[brandId];
   const dotColor =

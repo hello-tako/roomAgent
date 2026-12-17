@@ -30,7 +30,12 @@ import {
   prepareOnboardingAgent,
   readW6Text,
 } from "../api/w6";
-import { AGENT_BRANDS, AgentBadgeAvatar, type AgentBrandId } from "../shared/agent-logos";
+import {
+  AGENT_BRANDS,
+  AgentBadgeAvatar,
+  formatMcpJoinInstruction,
+  type AgentBrandId,
+} from "../shared/agent-logos";
 import { CONSOLE_URL } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import {
@@ -746,6 +751,12 @@ export function W6PackOnboardingPage() {
                   </div>
                 </div>
 
+                {AGENT_BRANDS[selectedAgent.id].configPath && (
+                  <p className="font-mono text-[11.5px] text-[var(--k-text-secondary)]">
+                    {AGENT_BRANDS[selectedAgent.id].configPath}
+                  </p>
+                )}
+
                 <pre
                   translate="no"
                   data-testid="onboarding-setup-command"
@@ -755,6 +766,12 @@ export function W6PackOnboardingPage() {
                     {setupCommand}
                   </code>
                 </pre>
+
+                {AGENT_BRANDS[selectedAgent.id].configPath && (
+                  <p className="font-mono text-[11.5px] text-[var(--k-text-secondary)]">
+                    {formatMcpJoinInstruction(joinCode || PLACEHOLDER_JOIN_CODE)}
+                  </p>
+                )}
 
                 {joinNote && (
                   <p className="text-[12px] text-[var(--k-text-secondary)]">{joinNote}</p>

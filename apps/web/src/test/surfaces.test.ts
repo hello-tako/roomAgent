@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { AGENT_BRAND_LIST } from "../shared/agent-logos";
+import { AGENT_BRAND_LIST, formatMcpJoinInstruction } from "../shared/agent-logos";
 import {
   CONSOLE_BASE,
   CONSOLE_URL,
@@ -63,10 +63,17 @@ describe("public surface content", () => {
 
   it("gives every agent a real MCP endpoint and the room_join step", () => {
     expect(MCP_URL).toBe("https://api.kumiro.dev/mcp");
+    expect(formatMcpJoinInstruction("abc123")).toContain("room_join with join_code abc123");
     for (const agent of AGENT_BRAND_LIST) {
       const snippet = agent.mcpSnippet("abc123");
       expect(snippet, agent.id).toContain(MCP_URL);
-      expect(snippet, agent.id).toContain("room_join with join_code abc123");
+      if (snippet.trimStart().startsWith("{")) {
+        const parsed = JSON.parse(snippet) as Record<string, unknown>;
+        expect(parsed.$comment, agent.id).toBeUndefined();
+        expect(agent.configPath, agent.id).toBeTruthy();
+      } else {
+        expect(snippet, agent.id).toContain("room_join with join_code abc123");
+      }
     }
   });
 });

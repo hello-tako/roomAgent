@@ -39,6 +39,7 @@ import {
 } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
+  ApiError,
   applyRoomControl,
   createTask,
   getGraph,
@@ -73,6 +74,7 @@ import {
   AGENT_BRANDS,
   AgentBadgeAvatar,
   AgentLogo,
+  formatMcpJoinInstruction,
   resolveAgentBrandId,
   type AgentBrandId,
 } from "../shared/agent-logos";
@@ -101,6 +103,90 @@ import { useRoomSocket, type RoomSocketStatus } from "./useRoomSocket";
 const RoomHyperionStage = lazy(() =>
   import("./RoomHyperionStage").then((m) => ({ default: m.RoomHyperionStage })),
 );
+
+function isFeatureDisabled(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404 && err.code === "FEATURE_DISABLED";
+}
+
+export function escapeTomlString(value: string): string {
+  return value
+    .replaceAll("\\", "\\\\")
+    .replaceAll('"', '\\"')
+    .replaceAll("\n", "\\n")
+    .replaceAll("\r", "\\r")
+    .replaceAll("\t", "\\t");
+}
+
+function buildPatSnippet(brandId: AgentBrandId, apiUrl: string, token: string): string {
+  const apiBase = apiUrl.replace(/\/+$/, "");
+  const mcpUrl = `${apiBase}/mcp`;
+  const authHeader = `Bearer ${token}`;
+  if (brandId === "codex") {
+    return `[mcp_servers.kumiro]\nurl = "${escapeTomlString(mcpUrl)}"\nhttp_headers = { Authorization = "${escapeTomlString(authHeader)}" }`;
+  }
+  if (brandId === "copilot") {
+    return JSON.stringify(
+      {
+        servers: {
+          kumiro: {
+            type: "http",
+            url: mcpUrl,
+            headers: {
+              Authorization: authHeader,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+  }
+  if (brandId === "windsurf") {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          kumiro: {
+            serverUrl: mcpUrl,
+            headers: {
+              Authorization: authHeader,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+  }
+  const standardMcp = {
+    mcpServers: {
+      kumiro: {
+        url: mcpUrl,
+        headers: {
+          Authorization: authHeader,
+        },
+      },
+    },
+  };
+  if (brandId === "mcp") {
+    const roomsUrl = `${apiBase}/v1/rooms`;
+    return JSON.stringify(
+      {
+        authorization: authHeader,
+        mcp: standardMcp,
+        rest_v1: {
+          list_rooms_url: roomsUrl,
+          example_curl: `curl -H "Authorization: ${authHeader}" "${roomsUrl}"`,
+        },
+      },
+      null,
+      2,
+    );
+  }
+  return JSON.stringify(standardMcp, null, 2);
+}
+
+const TEMPLATES_DISABLED_MESSAGE =
+  "V7 Gateway is currently disabled on this workspace. Use the Join Code tab to connect an MCP agent right now.";
 
 function formatTtl(expiresAt: string, nowMs: number): { label: string; urgent: boolean } {
   const sec = Math.max(0, Math.floor((Date.parse(expiresAt) - nowMs) / 1000));
@@ -228,6 +314,11 @@ export function RoomPage() {
   // Wave 5: Bot Templates + Playbooks state
   const [botTemplates, setBotTemplates] = useState<BotTemplateItem[]>([]);
   const [playbooks, setPlaybooks] = useState<RoomPlaybookItem[]>([]);
+  const [templatesUnavailable, setTemplatesUnavailable] = useState(false);
+  const [templatesError, setTemplatesError] = useState<string | null>(null);
+  const [templatesAttempt, setTemplatesAttempt] = useState(0);
+  const [playbooksUnavailable, setPlaybooksUnavailable] = useState(false);
+  const [templatesLoaded, setTemplatesLoaded] = useState(false);
   const [runningPlaybookId, setRunningPlaybookId] = useState<string | null>(null);
 
   // Wave N2: Live Ephemeral Glass-Box Activity Stream + 1-Tap Elicitation Answers
@@ -242,6 +333,7 @@ export function RoomPage() {
   const [inviteAgent, setInviteAgent] = useState<AgentBrandId>("claude");
   const [inviteEmployeeId, setInviteEmployeeId] = useState<string>("");
   const [inviteAuthMode, setInviteAuthMode] = useState<"template" | "pat" | "joincode">("template");
+  const [userPickedInviteTab, setUserPickedInviteTab] = useState(false);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("muse");
   const [selectedProtocol, setSelectedProtocol] = useState<GatewayProtocol>("mcp");
   const [templateBotName, setTemplateBotName] = useState<string>("");
@@ -477,14 +569,51 @@ export function RoomPage() {
   }, [loadRoom]);
 
   useEffect(() => {
+    let cancelled = false;
+    let tplDisabled = false;
+    let tplError: string | null = null;
+    let pbDisabled = false;
+    setTemplatesLoaded(false);
+    setTemplatesError(null);
     void Promise.all([
-      listBotTemplates().catch(() => ({ templates: [] as BotTemplateItem[] })),
-      listPlaybooks().catch(() => ({ playbooks: [] as RoomPlaybookItem[] })),
+      listBotTemplates().catch((err: unknown) => {
+        if (isFeatureDisabled(err)) {
+          tplDisabled = true;
+        } else if (err instanceof ApiError) {
+          tplError = err.message.trim() || `Request failed (HTTP ${err.status}).`;
+        } else {
+          tplError =
+            err instanceof Error && err.message.trim().length > 0
+              ? err.message
+              : "Could not load bot templates.";
+        }
+        return { templates: [] as BotTemplateItem[] };
+      }),
+      listPlaybooks().catch((err: unknown) => {
+        if (isFeatureDisabled(err)) {
+          pbDisabled = true;
+        }
+        return { playbooks: [] as RoomPlaybookItem[] };
+      }),
     ]).then(([tRes, pRes]) => {
+      if (cancelled) return;
+      setTemplatesUnavailable(tplDisabled);
+      setTemplatesError(tplError);
+      setPlaybooksUnavailable(pbDisabled);
       setBotTemplates(Array.isArray(tRes.templates) ? tRes.templates : []);
       setPlaybooks(Array.isArray(pRes.playbooks) ? pRes.playbooks : []);
+      setTemplatesLoaded(true);
     });
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [templatesAttempt]);
+
+  useEffect(() => {
+    if (templatesUnavailable && !userPickedInviteTab && inviteAuthMode === "template") {
+      setInviteAuthMode("joincode");
+    }
+  }, [inviteAuthMode, templatesUnavailable, userPickedInviteTab]);
 
   const lastSeq = useMemo(
     () => events.reduce((max, ev) => (ev.seq > max ? ev.seq : max), 0),
@@ -563,17 +692,24 @@ export function RoomPage() {
     return [...map.values()];
   }, [detail?.members, orgEmployees]);
 
+  useEffect(() => {
+    if (inviteOpen && !inviteEmployeeId && inviteCandidates.length > 0) {
+      setInviteEmployeeId(inviteCandidates[0]!.id);
+    }
+  }, [inviteCandidates, inviteEmployeeId, inviteOpen]);
+
   const openInviteModal = (preferredEmployeeId?: string) => {
     setInviteOpen(true);
     setIssuedSecret("");
     setQuickConnectResult(null);
     setJoinError(null);
     setCopiedInvite(false);
+    setUserPickedInviteTab(false);
     if (preferredEmployeeId) {
-      setInviteAuthMode("pat");
+      setInviteAuthMode(templatesUnavailable ? "joincode" : "pat");
       setInviteEmployeeId(preferredEmployeeId);
     } else {
-      setInviteAuthMode("template");
+      setInviteAuthMode(templatesUnavailable ? "joincode" : "template");
       const chosen = inviteCandidates[0]?.id ?? "";
       setInviteEmployeeId(chosen);
     }
@@ -602,10 +738,15 @@ export function RoomPage() {
       await refreshSidePanels();
       pushToast({
         tone: "success",
-        title: `${res.employee.display_name} connected via ${res.protocol.toUpperCase()}`,
+        title: `${res.employee.display_name} created — paste the config below to finish connecting`,
       });
     } catch (err) {
-      setJoinError(err instanceof Error ? err.message : "Quick-connect failed.");
+      if (isFeatureDisabled(err)) {
+        setTemplatesUnavailable(true);
+        setJoinError(TEMPLATES_DISABLED_MESSAGE);
+      } else {
+        setJoinError(err instanceof Error ? err.message : "Quick-connect failed.");
+      }
     } finally {
       setIssuingSecret(false);
     }
@@ -622,10 +763,18 @@ export function RoomPage() {
         title: `Playbook "${res.playbook_name}" launched (${res.tasks.length} tasks)`,
       });
     } catch (err) {
-      pushToast({
-        tone: "error",
-        title: err instanceof Error ? err.message : "Failed to run playbook",
-      });
+      if (isFeatureDisabled(err)) {
+        setPlaybooksUnavailable(true);
+        pushToast({
+          tone: "warning",
+          title: "Playbooks require V7 Gateway to be enabled on this workspace.",
+        });
+      } else {
+        pushToast({
+          tone: "error",
+          title: err instanceof Error ? err.message : "Failed to run playbook",
+        });
+      }
     } finally {
       setRunningPlaybookId(null);
     }
@@ -658,8 +807,14 @@ export function RoomPage() {
         setIssuedSecret(res.code);
         pushToast({ tone: "success", title: "One-time join code issued (10m)" });
       }
-    } catch {
-      setJoinError("Could not issue credentials. Verify your role permissions and try again.");
+    } catch (err) {
+      if (inviteAuthMode === "pat" && isFeatureDisabled(err)) {
+        setJoinError(
+          "Bot PATs require V7 Gateway to be enabled on this workspace. Use Join Code instead.",
+        );
+      } else {
+        setJoinError("Could not issue credentials. Verify your role permissions and try again.");
+      }
     } finally {
       setIssuingSecret(false);
     }
@@ -984,10 +1139,13 @@ export function RoomPage() {
   const inviteSnippet = useMemo(() => {
     if (inviteAuthMode === "template") {
       if (!quickConnectResult) {
-        return (
-          joinError ??
-          "Pick any Coding Agent or Daily-Work Bot template (Claude, Codex, Gemini, Muse, Grokbot, Cue) and click 1-Click Connect."
-        );
+        if (templatesError) {
+          return "Could not load bot templates. Retry above or switch to Join Code.";
+        }
+        if (templatesUnavailable) {
+          return "1-Click Templates require V7 Gateway. Switch to Join Code to issue a 10-minute MCP join code.";
+        }
+        return "Pick any Coding Agent or Daily-Work Bot template (Claude, Codex, Gemini, Muse, Grokbot, Cue) and click 1-Click Connect.";
       }
       const conn = quickConnectResult.connection;
       if (quickConnectResult.protocol === "mcp" && conn.mcp_json) {
@@ -996,42 +1154,77 @@ export function RoomPage() {
       if (quickConnectResult.protocol === "acp" && conn.acp_config) {
         return JSON.stringify(conn.acp_config, null, 2);
       }
+      const connExtra = conn as typeof conn & {
+        auth_header_usage?: string;
+        agent_api_endpoint?: string;
+        mcp_url?: string;
+        rest_base_url?: string;
+        push_target_endpoint?: string;
+        push_targets_management?: {
+          endpoint: string;
+          auth_required: string;
+          note: string;
+        };
+        push_targets_note?: string;
+        org_id?: string;
+      };
       return JSON.stringify(
         {
           protocol: quickConnectResult.protocol,
+          org_id: connExtra.org_id ?? orgId,
+          room_id: quickConnectResult.room_id,
           employee_id: quickConnectResult.employee.id,
           role: quickConnectResult.employee.role,
+          scopes: quickConnectResult.scopes,
           endpoint: conn.endpoint,
           authorization: conn.auth_header,
+          ...(connExtra.auth_header_usage
+            ? { authorization_usage: connExtra.auth_header_usage }
+            : {}),
+          ...(connExtra.agent_api_endpoint
+            ? { agent_api_endpoint: connExtra.agent_api_endpoint }
+            : {}),
+          ...(connExtra.mcp_url ? { mcp_url: connExtra.mcp_url } : {}),
+          ...(connExtra.rest_base_url ? { rest_base_url: connExtra.rest_base_url } : {}),
           a2a_agent_card_url: conn.a2a_agent_card_url,
           rest_openapi_url: conn.rest_openapi_url,
           ws_stream_url: conn.ws_stream_url,
+          webhook_endpoint: conn.webhook_endpoint,
+          ...(connExtra.push_target_endpoint
+            ? { push_target_endpoint: connExtra.push_target_endpoint }
+            : {}),
+          ...(connExtra.push_targets_management
+            ? { push_targets_management: connExtra.push_targets_management }
+            : {}),
+          ...(connExtra.push_targets_note
+            ? { push_targets_note: connExtra.push_targets_note }
+            : {}),
         },
         null,
         2,
       );
     }
     if (!issuedSecret) {
-      return (
-        joinError ??
-        "Select an AI employee and click Issue Credential to generate a ready-to-use config."
-      );
+      return "Select an AI employee and click Issue Credential to generate a ready-to-use config.";
     }
     if (inviteAuthMode === "pat") {
-      const mcpConfig = {
-        mcpServers: {
-          kumiro: {
-            url: `${CONSOLE_API_URL.replace(/\/+$/, "")}/mcp`,
-            headers: {
-              Authorization: `Bearer ${issuedSecret}`,
-            },
-          },
-        },
-      };
-      return JSON.stringify(mcpConfig, null, 2);
+      return buildPatSnippet(inviteAgent, CONSOLE_API_URL, issuedSecret);
     }
-    return AGENT_BRANDS[inviteAgent].mcpSnippet(issuedSecret, detail?.room.name ?? "Room");
-  }, [detail?.room.name, inviteAgent, inviteAuthMode, issuedSecret, joinError, quickConnectResult]);
+    const brand = AGENT_BRANDS[inviteAgent];
+    if (brand.configFormat === "json") {
+      return brand.mcpSnippetConfig();
+    }
+    return brand.mcpSnippet(issuedSecret, detail?.room.name ?? "Room");
+  }, [
+    detail?.room.name,
+    inviteAgent,
+    inviteAuthMode,
+    issuedSecret,
+    orgId,
+    quickConnectResult,
+    templatesError,
+    templatesUnavailable,
+  ]);
 
   const activeLeases = useMemo(() => leases.filter((l) => l.status === "active"), [leases]);
   const activeTasksCount = useMemo(
@@ -1176,8 +1369,8 @@ export function RoomPage() {
             {tasks.length === 0 ? (
               <div className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 p-4 text-[12.5px] text-[var(--k-text-muted)]">
                 No tasks in this room yet. Type{" "}
-                <code className="font-mono text-[11.5px] text-[var(--k-accent)]">/task ...</code> or
-                launch a playbook above.
+                <code className="font-mono text-[11.5px] text-[var(--k-accent)]">/task ...</code>
+                {playbooksUnavailable ? "." : " or launch a playbook above."}
               </div>
             ) : (
               tasks.map((task) => (
@@ -2064,7 +2257,9 @@ export function RoomPage() {
           <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
+              aria-pressed={inviteAuthMode === "template"}
               onClick={() => {
+                setUserPickedInviteTab(true);
                 setInviteAuthMode("template");
                 setIssuedSecret("");
                 setQuickConnectResult(null);
@@ -2083,10 +2278,13 @@ export function RoomPage() {
             </button>
             <button
               type="button"
+              aria-pressed={inviteAuthMode === "pat"}
               onClick={() => {
+                setUserPickedInviteTab(true);
                 setInviteAuthMode("pat");
                 setIssuedSecret("");
                 setQuickConnectResult(null);
+                setJoinError(null);
               }}
               className={`rounded-xl border px-3 py-2 text-left text-[12px] transition-colors ${
                 inviteAuthMode === "pat"
@@ -2101,10 +2299,13 @@ export function RoomPage() {
             </button>
             <button
               type="button"
+              aria-pressed={inviteAuthMode === "joincode"}
               onClick={() => {
+                setUserPickedInviteTab(true);
                 setInviteAuthMode("joincode");
                 setIssuedSecret("");
                 setQuickConnectResult(null);
+                setJoinError(null);
               }}
               className={`rounded-xl border px-3 py-2 text-left text-[12px] transition-colors ${
                 inviteAuthMode === "joincode"
@@ -2121,36 +2322,87 @@ export function RoomPage() {
 
           {inviteAuthMode === "template" ? (
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-2">
-                {botTemplates.map((tpl) => (
+              {templatesError ? (
+                <div
+                  role="alert"
+                  data-testid="templates-error-banner"
+                  className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-3.5 text-[12.5px] text-[var(--k-danger)]"
+                >
+                  <p className="m-0 leading-relaxed">
+                    Could not load bot templates: {templatesError}
+                  </p>
                   <button
-                    key={tpl.id}
+                    type="button"
+                    onClick={() => setTemplatesAttempt((n) => n + 1)}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-danger)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-danger-soft)]"
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : templatesUnavailable || (templatesLoaded && botTemplates.length === 0) ? (
+                <div
+                  role="status"
+                  data-testid="templates-unavailable-card"
+                  className="space-y-2.5 rounded-xl border border-[var(--k-info-border)]/50 bg-[var(--k-info-soft)] p-3.5 text-[12.5px] text-[var(--k-text)]"
+                >
+                  <p className="m-0 leading-relaxed text-[var(--k-text-secondary)]">
+                    {templatesUnavailable
+                      ? TEMPLATES_DISABLED_MESSAGE
+                      : "No bot templates are currently available on this workspace. Use the Join Code tab to connect an MCP agent right now."}
+                  </p>
+                  <button
                     type="button"
                     onClick={() => {
-                      setSelectedTemplateId(tpl.id);
-                      setSelectedProtocol(tpl.defaultProtocol);
+                      setUserPickedInviteTab(true);
+                      setInviteAuthMode("joincode");
+                      setIssuedSecret("");
                       setQuickConnectResult(null);
+                      setJoinError(null);
                     }}
-                    className={`rounded-xl border px-3 py-2 text-left transition-colors ${
-                      selectedTemplateId === tpl.id
-                        ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)]"
-                        : "border-[var(--k-border)] bg-[var(--k-bg-elevated)]"
-                    }`}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-soft)]"
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-[12.5px] font-semibold text-[var(--k-text)]">
-                        {tpl.name}
-                      </span>
-                      <span className="rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--k-text-muted)] uppercase">
-                        {tpl.category === "daily_work" ? "daily" : tpl.category}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--k-text-muted)]">
-                      {tpl.tagline}
-                    </div>
+                    Switch to Join Code
                   </button>
-                ))}
-              </div>
+                </div>
+              ) : !templatesLoaded ? (
+                <div
+                  role="status"
+                  className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-3 text-[12.5px] text-[var(--k-text-muted)]"
+                >
+                  Loading bot templates...
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  {botTemplates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedTemplateId(tpl.id);
+                        setSelectedProtocol(tpl.defaultProtocol);
+                        setQuickConnectResult(null);
+                      }}
+                      className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                        selectedTemplateId === tpl.id
+                          ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)]"
+                          : "border-[var(--k-border)] bg-[var(--k-bg-elevated)]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[12.5px] font-semibold text-[var(--k-text)]">
+                          {tpl.name}
+                        </span>
+                        <span className="rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--k-text-muted)] uppercase">
+                          {tpl.category === "daily_work" ? "daily" : tpl.category}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--k-text-muted)]">
+                        {tpl.tagline}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {activeTemplate && (
                 <div className="grid grid-cols-2 gap-2">
@@ -2197,31 +2449,41 @@ export function RoomPage() {
             <>
               <div>
                 <label
-                  htmlFor="room-target-employee"
+                  htmlFor={inviteCandidates.length > 0 ? "room-target-employee" : undefined}
                   className="block text-[12px] font-medium text-[var(--k-text-secondary)]"
                 >
                   Target AI Employee
                 </label>
-                <select
-                  id="room-target-employee"
-                  value={inviteEmployeeId}
-                  onChange={(e) => {
-                    setInviteEmployeeId(e.target.value);
-                    setIssuedSecret("");
-                    setJoinError(null);
-                  }}
-                  className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                >
-                  {inviteCandidates.length === 0 ? (
-                    <option value="">No active employees available</option>
-                  ) : (
-                    inviteCandidates.map((cand) => (
+                {inviteCandidates.length === 0 ? (
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2.5 text-[12.5px] text-[var(--k-text-secondary)]">
+                    <span>No active AI employees in this workspace yet.</span>
+                    <Link
+                      to={`${CONSOLE_URL}/agents`}
+                      onClick={() => setInviteOpen(false)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--k-accent)] px-3 py-1 text-[12px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      Create an agent first
+                    </Link>
+                  </div>
+                ) : (
+                  <select
+                    id="room-target-employee"
+                    value={inviteEmployeeId}
+                    onChange={(e) => {
+                      setInviteEmployeeId(e.target.value);
+                      setIssuedSecret("");
+                      setJoinError(null);
+                    }}
+                    className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                  >
+                    {inviteCandidates.map((cand) => (
                       <option key={cand.id} value={cand.id}>
                         {cand.name} {cand.inRoom ? "(in room)" : "(workspace)"}
                       </option>
-                    ))
-                  )}
-                </select>
+                    ))}
+                  </select>
+                )}
               </div>
 
               <div className="flex flex-wrap gap-1.5">
@@ -2283,14 +2545,66 @@ export function RoomPage() {
             )}
           </div>
 
-          <pre
-            translate="no"
-            className="notranslate max-h-56 overflow-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[11.5px] leading-5 text-[var(--k-text)]"
-          >
-            <code translate="no" className="notranslate">
-              {inviteSnippet}
-            </code>
-          </pre>
+          {joinError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+            >
+              {joinError}
+            </div>
+          )}
+
+          {issuedSecret && inviteAuthMode === "pat" && AGENT_BRANDS[inviteAgent].configPath && (
+            <div className="text-[11.5px] text-[var(--k-text-muted)]">
+              Save to{" "}
+              <code
+                translate="no"
+                className="notranslate font-mono text-[11.5px] text-[var(--k-text)]"
+              >
+                {AGENT_BRANDS[inviteAgent].configPath}
+              </code>
+            </div>
+          )}
+
+          {(!joinError || issuedSecret || quickConnectResult) && (
+            <pre
+              translate="no"
+              data-testid="invite-snippet-pre"
+              className="notranslate max-h-56 overflow-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[11.5px] leading-5 text-[var(--k-text)]"
+            >
+              <code translate="no" className="notranslate">
+                {inviteSnippet}
+              </code>
+            </pre>
+          )}
+
+          {issuedSecret &&
+            inviteAuthMode === "joincode" &&
+            AGENT_BRANDS[inviteAgent].configFormat === "json" && (
+              <div
+                data-testid="joincode-next-step"
+                className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12px] text-[var(--k-text-secondary)]"
+              >
+                {AGENT_BRANDS[inviteAgent].configPath && (
+                  <span>
+                    Save to{" "}
+                    <code
+                      translate="no"
+                      className="notranslate font-mono text-[11.5px] text-[var(--k-text)]"
+                    >
+                      {AGENT_BRANDS[inviteAgent].configPath}
+                    </code>
+                    , then ask the agent:{" "}
+                  </span>
+                )}
+                <code
+                  translate="no"
+                  className="notranslate font-mono text-[11.5px] text-[var(--k-accent)]"
+                >
+                  {formatMcpJoinInstruction(issuedSecret)}
+                </code>
+              </div>
+            )}
         </div>
       </Modal>
     </div>

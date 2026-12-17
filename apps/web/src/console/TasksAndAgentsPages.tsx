@@ -614,6 +614,18 @@ export function AgentsPage() {
 
   const onlineCount = employees.filter((e) => e.online).length;
   const trippedCount = employees.filter((e) => e.status === "tripped").length;
+  const drawerSummary = drawerEmp ? employees.find((e) => e.id === drawerEmp.id) : undefined;
+  const drawerHasActiveSession = drawerEmp
+    ? sessions.some((s) => s.employee_id === drawerEmp.id)
+    : false;
+  const drawerAvatarStatus: "tripped" | "online" | "offline" =
+    drawerEmp?.status === "tripped"
+      ? "tripped"
+      : drawerEmp?.status === "suspended"
+        ? "offline"
+        : drawerHasActiveSession || drawerSummary?.online
+          ? "online"
+          : "offline";
   const cursorDeepLink = AGENT_BRANDS.cursor.oneClickDeepLink?.();
   const vscodeDeepLink = AGENT_BRANDS.copilot.oneClickDeepLink?.();
 
@@ -848,7 +860,7 @@ export function AgentsPage() {
 
       {/* Agent Sessions & Permissions Drawer */}
       {drawerEmp && (
-        <div className="fixed inset-0 z-[75] flex justify-end">
+        <div data-testid="agent-detail-drawer" className="fixed inset-0 z-[75] flex justify-end">
           <div
             className="fixed inset-0 bg-[var(--k-backdrop)]"
             onClick={() => setDrawerEmp(null)}
@@ -860,7 +872,7 @@ export function AgentsPage() {
                 <AgentBadgeAvatar
                   brandId={resolveAgentBrandId(drawerEmp.display_name)}
                   size={38}
-                  status={drawerEmp.status === "tripped" ? "tripped" : "online"}
+                  status={drawerAvatarStatus}
                 />
                 <div>
                   <h2 className="text-[17px] font-semibold text-[var(--k-text)]">

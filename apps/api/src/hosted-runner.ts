@@ -974,7 +974,30 @@ export async function executeHostedRunnerJob(
     } catch {
       audience = [];
     }
-    if (audience !== null && (!Array.isArray(audience) || !audience.includes(job.employee_id))) {
+    const allowBroadcast =
+      trigger?.data.actor_type === "human" ||
+      (trigger?.data.actor_type === "external_chat" &&
+        trigger?.data.bridge_allow_agent_trigger === true);
+    const allowAll =
+      allowBroadcast &&
+      Array.isArray(audience) &&
+      isUltraFlagEnabled(env, "V11_KNOCK_PAIR_ENABLED") &&
+      audience.includes("@all");
+    const allowHere = allowBroadcast && Array.isArray(audience) && audience.includes("@here");
+    let addressedByBroadcast = allowAll;
+    if (!addressedByBroadcast && allowHere) {
+      // RoomDO records a delivery row only for members that were online|idle and unmuted
+      // when @here was published, so delayed or stale jobs cannot wake excluded runners.
+      const deliveries = await stub.listDeliveries({ ...actor, seq: job.trigger_seq, limit: 200 });
+      addressedByBroadcast =
+        deliveries.decision === "ALLOW" &&
+        deliveries.deliveries.some((d) => d.employeeId === job.employee_id);
+    }
+    if (
+      audience !== null &&
+      !(Array.isArray(audience) && audience.includes(job.employee_id)) &&
+      !addressedByBroadcast
+    ) {
       return { outcome: "skipped" as const, reason: "NOT_ADDRESSED" };
     }
   }

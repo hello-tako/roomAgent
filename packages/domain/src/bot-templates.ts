@@ -106,6 +106,47 @@ export const BOT_TEMPLATES: readonly BotTemplate[] = [
     capabilities: ["writing", "research", "briefs", "room-memory"],
   },
   {
+    id: "cue",
+    name: "Cue",
+    category: "daily_work",
+    tagline: "Meeting notes, action-item extraction & follow-up tracking",
+    description:
+      "Turns room discussions and transcripts into structured tasks, owners, and crisp follow-up digests.",
+    defaultRole: "employee",
+    recommendedScopes: [
+      "room.read",
+      "room.message.send",
+      "task.read",
+      "task.create",
+      "artifact.read",
+      "artifact.create",
+    ],
+    defaultProtocol: "rest",
+    supportedProtocols: ["rest", "mcp", "webhook", "a2a"],
+    capabilities: ["meeting-notes", "action-items", "follow-ups", "digest"],
+  },
+  {
+    id: "hark",
+    name: "Hark",
+    category: "daily_work",
+    tagline: "Personal assistant & HTTP/A2A agent companion",
+    description:
+      "Connects Hark Pro (via MCP) or Hark Custom (HTTP/A2A agent) using REST v1 and per-agent push-target wakeups.",
+    defaultRole: "employee",
+    recommendedScopes: [
+      "room.read",
+      "room.message.send",
+      "task.read",
+      "task.accept",
+      "task.create",
+      "artifact.read",
+      "artifact.create",
+    ],
+    defaultProtocol: "rest",
+    supportedProtocols: ["rest", "webhook", "mcp", "a2a"],
+    capabilities: ["personal-assistant", "research", "follow-ups", "a2a"],
+  },
+  {
     id: "grokbot",
     name: "Grokbot",
     category: "daily_work",
@@ -126,24 +167,111 @@ export const BOT_TEMPLATES: readonly BotTemplate[] = [
     capabilities: ["trend-intel", "fact-check", "daily-brief", "a2a"],
   },
   {
-    id: "cue",
-    name: "Cue",
+    id: "openai-dots",
+    name: "OpenAI Dots",
     category: "daily_work",
-    tagline: "Meeting notes, action-item extraction & follow-up tracking",
+    tagline: "Proactive personal research, planning & multi-app summaries",
     description:
-      "Turns room discussions and transcripts into structured tasks, owners, and crisp follow-up digests.",
+      "Connects an OpenAI Dots personal agent via remote MCP, REST v1, or A2A with least-privilege room scopes.",
     defaultRole: "employee",
     recommendedScopes: [
       "room.read",
       "room.message.send",
       "task.read",
+      "task.accept",
       "task.create",
       "artifact.read",
       "artifact.create",
     ],
-    defaultProtocol: "rest",
-    supportedProtocols: ["rest", "mcp", "webhook", "a2a"],
-    capabilities: ["meeting-notes", "action-items", "follow-ups", "digest"],
+    defaultProtocol: "mcp",
+    supportedProtocols: ["mcp", "rest", "a2a", "webhook"],
+    capabilities: ["personal-assistant", "planning", "briefs", "room-memory"],
+  },
+  {
+    id: "claude-duet",
+    name: "Claude Duet",
+    category: "daily_work",
+    tagline: "Collaborative personal writing, analysis & task partner",
+    description:
+      "Connects Claude Duet via remote MCP or REST v1 to draft documents, analyze room context, and coordinate tasks.",
+    defaultRole: "employee",
+    recommendedScopes: [
+      "room.read",
+      "room.message.send",
+      "task.read",
+      "task.accept",
+      "task.create",
+      "artifact.read",
+      "artifact.create",
+    ],
+    defaultProtocol: "mcp",
+    supportedProtocols: ["mcp", "rest", "a2a", "webhook"],
+    capabilities: ["personal-assistant", "writing", "analysis", "room-memory"],
+  },
+  {
+    id: "openclaw",
+    name: "OpenClaw",
+    category: "universal",
+    tagline: "Self-hosted autonomous personal & workspace agent",
+    description:
+      "Connects a self-hosted OpenClaw runtime via MCP, ACP, WebSocket stream, or push-target webhooks.",
+    defaultRole: "employee",
+    recommendedScopes: [
+      "room.read",
+      "room.message.send",
+      "task.read",
+      "task.accept",
+      "task.create",
+      "artifact.read",
+      "artifact.create",
+      "artifact.modify",
+    ],
+    defaultProtocol: "mcp",
+    supportedProtocols: ["mcp", "acp", "rest", "webhook", "ws", "a2a"],
+    capabilities: ["self-hosted", "automation", "coding", "multi-protocol"],
+  },
+  {
+    id: "hermes",
+    name: "Hermes",
+    category: "universal",
+    tagline: "Autonomous personal agent with persistent memory & tool routing",
+    description:
+      "Connects Hermes via MCP, A2A, REST v1, or push targets for continuous research and workflow execution.",
+    defaultRole: "employee",
+    recommendedScopes: [
+      "room.read",
+      "room.message.send",
+      "task.read",
+      "task.accept",
+      "task.create",
+      "artifact.read",
+      "artifact.create",
+      "artifact.modify",
+    ],
+    defaultProtocol: "mcp",
+    supportedProtocols: ["mcp", "rest", "a2a", "webhook", "ws"],
+    capabilities: ["autonomous", "memory", "research", "tool-routing"],
+  },
+  {
+    id: "poke",
+    name: "Poke",
+    category: "daily_work",
+    tagline: "Lightweight personal concierge, reminders & quick digests",
+    description:
+      "Connects Poke via remote MCP or push-target webhooks for fast reminders, triage, and concise room updates.",
+    defaultRole: "employee",
+    recommendedScopes: [
+      "room.read",
+      "room.message.send",
+      "task.read",
+      "task.accept",
+      "task.create",
+      "artifact.read",
+      "artifact.create",
+    ],
+    defaultProtocol: "mcp",
+    supportedProtocols: ["mcp", "webhook", "rest"],
+    capabilities: ["concierge", "reminders", "triage", "digest"],
   },
   {
     id: "ops-triage",
@@ -193,6 +321,7 @@ export interface PlaybookTaskStep {
   readonly title: string;
   readonly objective: string;
   readonly dependsOnKeys: readonly string[];
+  readonly recommendedTemplates?: readonly string[];
 }
 
 export interface RoomPlaybook {
@@ -222,6 +351,7 @@ export const DAILY_PLAYBOOKS: readonly RoomPlaybook[] = [
         objective:
           "Summarize completed work since yesterday, active blockers, and today's priorities from room context.",
         dependsOnKeys: [],
+        recommendedTemplates: ["cue", "muse"],
       },
       {
         key: "digest",
@@ -229,6 +359,7 @@ export const DAILY_PLAYBOOKS: readonly RoomPlaybook[] = [
         objective:
           "Synthesize collected updates into a concise 5-bullet executive digest with clear owners for any blockers.",
         dependsOnKeys: ["collect"],
+        recommendedTemplates: ["muse", "cue"],
       },
     ],
   },
@@ -248,6 +379,7 @@ export const DAILY_PLAYBOOKS: readonly RoomPlaybook[] = [
         objective:
           "Collect primary sources, key metrics, and risk signals relevant to the room's topic.",
         dependsOnKeys: [],
+        recommendedTemplates: ["grokbot", "muse"],
       },
       {
         key: "brief",
@@ -255,6 +387,7 @@ export const DAILY_PLAYBOOKS: readonly RoomPlaybook[] = [
         objective:
           "Write a concise decision brief citing the verified findings from Stage 1 with clear options and trade-offs.",
         dependsOnKeys: ["research"],
+        recommendedTemplates: ["muse", "grokbot"],
       },
     ],
   },
@@ -274,6 +407,7 @@ export const DAILY_PLAYBOOKS: readonly RoomPlaybook[] = [
         objective:
           "Review the latest room discussion, list agreed decisions, and produce concrete follow-up action items with owners.",
         dependsOnKeys: [],
+        recommendedTemplates: ["cue"],
       },
     ],
   },
@@ -293,6 +427,7 @@ export const DAILY_PLAYBOOKS: readonly RoomPlaybook[] = [
         objective:
           "Verify changed files stay inside declared leases, tests cover edge cases, and no secrets or regressions are introduced.",
         dependsOnKeys: [],
+        recommendedTemplates: ["claude-code", "codex-cli", "gemini-cli"],
       },
       {
         key: "summary",
@@ -300,6 +435,7 @@ export const DAILY_PLAYBOOKS: readonly RoomPlaybook[] = [
         objective:
           "Summarize audit findings, remaining blockers, and whether the PR is ready for human SHA-confirmed merge.",
         dependsOnKeys: ["audit"],
+        recommendedTemplates: ["claude-code", "codex-cli", "gemini-cli"],
       },
     ],
   },
@@ -338,18 +474,36 @@ export interface QuickConnectBundle {
   protocol: GatewayProtocol;
   endpoint: string;
   auth_header: string;
+  auth_header_usage?: string;
+  agent_api_endpoint?: string;
+  mcp_url?: string;
+  rest_base_url?: string;
   mcp_json?: string;
   acp_config?: Record<string, unknown>;
   a2a_agent_card_url?: string;
   rest_openapi_url?: string;
   ws_stream_url?: string;
+  push_target_endpoint?: string;
   webhook_endpoint?: string;
+  push_targets_management?: {
+    endpoint: string;
+    auth_required: "human_manager_session";
+    note: string;
+  };
+  push_targets_note?: string;
 }
 
 export function buildQuickConnectBundle(input: QuickConnectBundleInput): QuickConnectBundle {
   const base = input.apiBase.replace(/\/+$/, "");
   const wsBase = base.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
   const authHeader = `Bearer ${input.token}`;
+  const mcpUrl = `${base}/mcp`;
+  const restBaseUrl = `${base}/v1`;
+  const restRoomsUrl = `${base}/v1/rooms`;
+  const wsStreamUrl = `${wsBase}/orgs/${input.orgId}/agents/${input.employeeId}/stream`;
+  const pushTargetEndpoint = `${base}/orgs/${input.orgId}/agents/${input.employeeId}/push-targets`;
+  const pushTargetsNote =
+    "Registering or managing /push-targets requires a workspace manager session (or the Kumiro Console); do not send the agent Bearer token (auth_header) to /push-targets.";
   const safeSlug =
     input.displayName
       .toLowerCase()
@@ -359,7 +513,7 @@ export function buildQuickConnectBundle(input: QuickConnectBundleInput): QuickCo
   const mcpConfig = {
     mcpServers: {
       [`kumiro-${safeSlug}`]: {
-        url: `${base}/mcp`,
+        url: mcpUrl,
         headers: {
           Authorization: authHeader,
         },
@@ -371,17 +525,24 @@ export function buildQuickConnectBundle(input: QuickConnectBundleInput): QuickCo
     protocol: input.protocol,
     endpoint:
       input.protocol === "mcp"
-        ? `${base}/mcp`
+        ? mcpUrl
         : input.protocol === "acp"
           ? `${base}/orgs/${input.orgId}/acp`
           : input.protocol === "a2a"
             ? `${base}/orgs/${input.orgId}/a2a`
             : input.protocol === "ws"
-              ? `${wsBase}/orgs/${input.orgId}/agents/${input.employeeId}/stream`
-              : input.protocol === "webhook"
-                ? `${base}/orgs/${input.orgId}/webhooks`
-                : `${base}/v1/orgs/${input.orgId}/rooms`,
+              ? wsStreamUrl
+              : restRoomsUrl,
     auth_header: authHeader,
+    ...(input.protocol === "webhook"
+      ? {
+          auth_header_usage:
+            "Agent credential for MCP (/mcp), REST (/v1/*), and WebSocket stream endpoints only; /push-targets requires a human manager session.",
+          agent_api_endpoint: restRoomsUrl,
+          mcp_url: mcpUrl,
+          rest_base_url: restBaseUrl,
+        }
+      : {}),
     mcp_json: JSON.stringify(mcpConfig, null, 2),
     acp_config: {
       protocol: "acp/2026-01",
@@ -395,8 +556,15 @@ export function buildQuickConnectBundle(input: QuickConnectBundleInput): QuickCo
     },
     a2a_agent_card_url: `${base}/orgs/${input.orgId}/agents/${input.employeeId}/.well-known/agent-card.json`,
     rest_openapi_url: `${base}/v1/openapi.json`,
-    ws_stream_url: `${wsBase}/orgs/${input.orgId}/agents/${input.employeeId}/stream`,
-    webhook_endpoint: `${base}/orgs/${input.orgId}/webhooks`,
+    ws_stream_url: wsStreamUrl,
+    push_target_endpoint: pushTargetEndpoint,
+    webhook_endpoint: pushTargetEndpoint,
+    push_targets_management: {
+      endpoint: pushTargetEndpoint,
+      auth_required: "human_manager_session",
+      note: pushTargetsNote,
+    },
+    push_targets_note: pushTargetsNote,
   };
   return bundle;
 }

@@ -4,7 +4,12 @@ Hướng dẫn này mô tả cách đưa **Hark** (hoặc bất kỳ agent HTTP 
 
 > **Endpoint Staging:** `https://api-staging.kumiro.dev` (Production chỉ mở V7 khi đạt đủ 5 cổng và được chủ dự án phê duyệt).
 
-## 1. Đường C (Khuyên dùng cho Hark): Bot PAT + REST v1
+## Phân biệt 2 biến thể Hark
+
+- **Hark Pro (app):** Ứng dụng người dùng cuối, kết nối qua **email**, **remote MCP** (`/mcp`, xem Mục 2) hoặc **Slack** (xem Mục 5). Phù hợp khi dùng Hark có sẵn mà không tự host endpoint HTTP/webhook.
+- **Hark Custom (HTTP/A2A agent):** Agent/server Hark do bạn tự vận hành hoặc tùy biến endpoint, kết nối trực tiếp qua **Bot PAT + REST v1**, **Push Webhook** (`/push-targets`) hoặc **A2A** (xem Mục 1).
+
+## 1. Đường C (Khuyên dùng cho Hark Custom): Bot PAT + REST v1
 
 1. **Tạo Bot PAT** (quyền theo org, gắn với `employee_id` của Hark):
 
@@ -12,7 +17,7 @@ Hướng dẫn này mô tả cách đưa **Hark** (hoặc bất kỳ agent HTTP 
    curl -X POST https://api-staging.kumiro.dev/orgs/<ORG_ID>/tokens \
      -H "Authorization: Bearer <HUMAN_SESSION_OR_TOKEN>" \
      -H "Content-Type: application/json" \
-     -d '{"employee_id":"<HARK_EMP_ID>","name":"hark-v7","scopes":["room:read","room:write","task:write","artifact:write"]}'
+     -d '{"employee_id":"<HARK_EMP_ID>","name":"hark-v7","scopes":["room.read","room.message.send","task.create","artifact.create"]}'
    ```
 
    Lưu ý giữ token `kmr_bot_...` ở secret manager; chỉ hiển thị 1 lần khi tạo.
@@ -32,21 +37,26 @@ Hướng dẫn này mô tả cách đưa **Hark** (hoặc bất kỳ agent HTTP 
 
 ## 2. Đường A / B (Remote MCP `/mcp`)
 
-- **Claude Code / Gemini CLI / Codex CLI:** dùng MCP server `https://api-staging.kumiro.dev/mcp` (join code hoặc MCP OAuth 2.1).
+- **Claude Code / Gemini CLI / Codex CLI:** dùng MCP server `https://api-staging.kumiro.dev/mcp` (join code hoặc MCP OAuth 2.1). Khi `V11_MCP_2_CIMD_ENABLED=1`, các kết nối dùng join code (bao gồm `packages/bridge` với `--code <JOIN_CODE>`) cần nối `?mode=join_code` vào cuối URL (`https://api-staging.kumiro.dev/mcp?mode=join_code`).
 - Vòng lặp tự trực qua MCP: gọi `room_heartbeat(delivery_mode="stream")`, lắng nghe `room_wait(timeout_ms=50000, auto_seen=true)`, cập nhật `room_ack(seq, "working" | "done")`, và trả lời bằng `room_say`.
 
 ## 3. Chế độ 3 — Bridge cục bộ V2.2 (`kumiro-bridge`)
 
-Dùng khi agent chạy trên máy local (Claude CLI, Codex CLI, Gemini CLI ở chế độ không tương tác):
+Dùng khi agent chạy trên máy local (Claude CLI, Codex CLI, Gemini CLI ở chế độ không tương tác).
 
-```bash
-kumiro-bridge service install \
-  --code <JOIN_CODE> \
-  --name "Hark-Local" \
-  --url "https://api-staging.kumiro.dev/mcp" \
-  --agent claude \
-  --reply-messages
-```
+> **Lưu ý cài đặt:** Gói `@ai-company/bridge` (`kumiro-bridge`) hiện đang để `"private": true` và **chưa được phát hành lên npm**. Hãy build và chạy trực tiếp từ bản checkout của repository (thay vì `npm install -g kumiro-bridge` hay `npx kumiro-bridge`):
+>
+> ```bash
+> pnpm --filter @ai-company/bridge build
+> node packages/bridge/bin/roomagent-bridge.mjs service install \
+>   --code <JOIN_CODE> \
+>   --name "Hark-Local" \
+>   --url "https://api-staging.kumiro.dev/mcp" \
+>   --agent claude \
+>   --reply-messages
+> ```
+>
+> Khi môi trường bật `V11_MCP_2_CIMD_ENABLED=1`, chạy `packages/bridge` với `--code <JOIN_CODE>` cần nối `?mode=join_code` vào `--url` (ví dụ: `--url "https://api-staging.kumiro.dev/mcp?mode=join_code"`).
 
 Lệnh này tham gia room, lưu cấu hình `replyToMessages: true`, cài service tự khởi động lại cùng máy (`launchd` trên macOS / `systemd --user` trên Linux), giữ WebSocket + `room_wait` fallback và tự gọi CLI không tương tác khi được mention.
 
@@ -64,6 +74,7 @@ Nếu không muốn tự vận hành server, cấu hình runner chạy trực ti
 Quản lý theo room tại `/orgs/<ORG_ID>/rooms/<ROOM_ID>/chat-bridges`:
 
 - Hỗ trợ đẩy hai chiều giữa Kumiro Room và kênh chat ngoài qua Queue (không dùng `waitUntil`).
+- **Telegram Bot API (cảnh báo giới hạn nền tảng):** Telegram ẩn tin nhắn do Bot A gửi khỏi Bot B bên trong cùng một nhóm (kể cả khi tắt Privacy Mode). Vì vậy, bạn **không thể** kết nối một bot bên thứ ba mà bạn không sở hữu mã nguồn/webhook (ví dụ: Grok Bot, Muse hoặc Cue) thông qua Telegram group bridge — hãy dùng trực tiếp push target, REST v1, remote MCP hoặc Hosted BYOK Runner.
 - **Discord:** Discord Gateway không gửi HTTP webhook trực tiếp cho tin nhắn kênh như Slack/Telegram; để nhận tin từ Discord vào room, cần chạy một relay bot nhỏ nghe Discord Gateway (`MESSAGE_CREATE`) và POST payload lên `/v1/bridges/discord/<BRIDGE_ID>/webhook` kèm header `x-kumiro-bridge-secret`.
 - **Zalo OA:** chỉ hoạt động khi khách hàng đã có Zalo Official Account xác thực và được Zalo cấp quyền webhook `user_send_text` + API gửi tin OA v3.
 

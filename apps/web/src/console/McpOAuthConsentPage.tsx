@@ -1,8 +1,8 @@
 import { AlertTriangle, CheckCircle2, KeyRound, Link2, Loader2 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { allItems, ApiError, listEmployees } from "../api/kumiro";
-import { getHuman, getStoredSession } from "../api/session";
+import { getStoredSession } from "../api/session";
 import { KumiroWordmark } from "../shared/brand";
 import { BRAND_URLS, CONSOLE_URL, V7_UI } from "../shared/constants";
 import { ConvergenceRoomIcon, ProtocolMcpIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
@@ -25,6 +25,31 @@ type ClientLookupState =
       targetRoom: TargetRoomInfo | null;
     }
   | { status: "invalid"; message: string };
+
+type DeviceGrantInfo = {
+  client_id: string;
+  client_name: string;
+  scopes: string[];
+  target_room_id: string | null;
+  target_room_name: string | null;
+  expires_at: string;
+};
+
+type DeviceLookupState =
+  | { status: "idle" }
+  | { status: "loading"; code: string }
+  | { status: "ready"; code: string; info: DeviceGrantInfo }
+  | { status: "error"; code: string; message: string };
+
+async function readJsonSafely<T>(res: Response): Promise<T | null> {
+  try {
+    const text = await res.text();
+    if (!text.trim()) return null;
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
 
 function readCsrfCookie(): string {
   if (typeof document === "undefined" || !document.cookie) return "";
@@ -112,7 +137,7 @@ export function McpOAuthConsentPage() {
     infoRequest
       .then(async (r) => {
         if (!r.ok) return null;
-        return (await r.json()) as {
+        return readJsonSafely<{
           client_name?: unknown;
           oneclick_connect_enabled?: unknown;
           target_room?: {
@@ -120,7 +145,7 @@ export function McpOAuthConsentPage() {
             org_id?: unknown;
             name?: unknown;
           } | null;
-        } | null;
+        }>(r);
       })
       .then((data) => {
         if (!active) return;
@@ -267,17 +292,19 @@ export function McpOAuthConsentPage() {
         );
         return;
       }
-      const json = (await res.json()) as {
+      const json = await readJsonSafely<{
         redirect_url?: string;
         error_description?: string;
         error?: string | { message?: string; code?: string };
-      };
-      if (!res.ok || !json.redirect_url) {
+      }>(res);
+      if (!res.ok || !json?.redirect_url) {
         const fallbackErr =
-          typeof json.error === "string"
+          typeof json?.error === "string"
             ? json.error
-            : json.error?.message || json.error?.code || "Authorization request failed.";
-        setError(json.error_description || fallbackErr);
+            : json?.error?.message ||
+              json?.error?.code ||
+              `Authorization request failed (HTTP ${res.status}).`;
+        setError(json?.error_description || fallbackErr);
         return;
       }
       window.location.assign(json.redirect_url);
@@ -503,26 +530,187 @@ export function McpOAuthConsentPage() {
   );
 }
 
+const MANUAL_EMPLOYEE_OPTION = "__manual__";
+
 export function McpDeviceApprovePage() {
   const [params] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
+  const initialUserCode = (params.get("user_code") ?? "").trim().toUpperCase();
   const [userCode, setUserCode] = useState(params.get("user_code") ?? "");
-  const [employeeId, setEmployeeId] = useState("");
+  const [deviceLookup, setDeviceLookup] = useState<DeviceLookupState>({ status: "idle" });
+  const lookupAbortRef = useRef<AbortController | null>(null);
+  const [employees, setEmployees] = useState<Array<{ id: string; display_name: string }>>([]);
+  const [listStatus, setListStatus] = useState<"loading" | "ready" | "failed">("loading");
+  const [attempt, retry] = useState(0);
+  const [selectedOption, setSelectedOption] = useState("");
+  const [manualEmployeeId, setManualEmployeeId] = useState("");
+  const manualDirtyRef = useRef(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const session = getHuman();
+  const session = getStoredSession();
+  const sessionOrgId = session?.orgId ?? "";
+  const authBearer = session ? session.token : "";
+  const [startedSignedIn] = useState(!!session);
   const returnTarget = `${location.pathname}${location.search}`;
 
   useEffect(() => {
     if (!session) {
-      void navigate(`${CONSOLE_URL}/login?next=${encodeURIComponent(returnTarget)}`, {
+      const reason = startedSignedIn ? "reason=expired&" : "";
+      void navigate(`${CONSOLE_URL}/login?${reason}next=${encodeURIComponent(returnTarget)}`, {
         replace: true,
       });
     }
-  }, [session, navigate, returnTarget]);
+  }, [session, startedSignedIn, navigate, returnTarget]);
+
+  const fetchDeviceInfo = useCallback(
+    async (rawCode: string) => {
+      const normalized = rawCode.trim().toUpperCase();
+      lookupAbortRef.current?.abort();
+      if (!sessionOrgId || !normalized) {
+        setDeviceLookup({ status: "idle" });
+        return;
+      }
+      const controller = new AbortController();
+      lookupAbortRef.current = controller;
+      setDeviceLookup({ status: "loading", code: normalized });
+      try {
+        const res = await fetch(
+          `${API_URL}/oauth/mcp/device/info?user_code=${encodeURIComponent(normalized)}&org_id=${encodeURIComponent(sessionOrgId)}`,
+          {
+            credentials: "include",
+            headers: authBearer ? { authorization: `Bearer ${authBearer}` } : undefined,
+            signal: controller.signal,
+          },
+        );
+        if (controller.signal.aborted) return;
+        if (res.status === 401) {
+          void navigate(
+            `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
+            { replace: true },
+          );
+          return;
+        }
+        const json = await readJsonSafely<
+          Partial<DeviceGrantInfo> & {
+            error_description?: string;
+            error?: string | { message?: string; code?: string };
+          }
+        >(res);
+        if (controller.signal.aborted) return;
+        if (!res.ok) {
+          const fallbackErr =
+            typeof json?.error === "string"
+              ? json.error
+              : json?.error?.message ||
+                json?.error?.code ||
+                `Could not verify device code (HTTP ${res.status}).`;
+          setDeviceLookup({
+            status: "error",
+            code: normalized,
+            message: json?.error_description || fallbackErr,
+          });
+          return;
+        }
+        const clientId = typeof json?.client_id === "string" ? json.client_id.trim() : "";
+        const clientName = typeof json?.client_name === "string" ? json.client_name.trim() : "";
+        if (!clientId && !clientName) {
+          setDeviceLookup({
+            status: "error",
+            code: normalized,
+            message: `Invalid device info response (HTTP ${res.status}).`,
+          });
+          return;
+        }
+        const scopes = Array.isArray(json?.scopes)
+          ? json.scopes.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          : [];
+        const targetRoomId =
+          typeof json?.target_room_id === "string" && json.target_room_id.trim().length > 0
+            ? json.target_room_id.trim()
+            : null;
+        const targetRoomName =
+          typeof json?.target_room_name === "string" && json.target_room_name.trim().length > 0
+            ? json.target_room_name.trim()
+            : null;
+        const expiresAt = typeof json?.expires_at === "string" ? json.expires_at : "";
+        setDeviceLookup({
+          status: "ready",
+          code: normalized,
+          info: {
+            client_id: clientId,
+            client_name: clientName || clientId,
+            scopes,
+            target_room_id: targetRoomId,
+            target_room_name: targetRoomName,
+            expires_at: expiresAt,
+          },
+        });
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setDeviceLookup({
+          status: "error",
+          code: normalized,
+          message: "Network error while verifying device code.",
+        });
+      }
+    },
+    [sessionOrgId, authBearer, navigate, returnTarget],
+  );
+
+  useEffect(() => {
+    if (sessionOrgId && initialUserCode) {
+      void fetchDeviceInfo(initialUserCode);
+    } else {
+      setDeviceLookup({ status: "idle" });
+    }
+    return () => {
+      lookupAbortRef.current?.abort();
+    };
+  }, [sessionOrgId, initialUserCode, fetchDeviceInfo]);
+
+  useEffect(() => {
+    if (!session?.orgId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setListStatus("loading");
+    void allItems((after) => listEmployees(session.orgId, after), signal)
+      .then((loaded) => {
+        if (signal.aborted) return;
+        setEmployees(loaded);
+        setSelectedOption((prev) => {
+          if (manualDirtyRef.current || prev === MANUAL_EMPLOYEE_OPTION) {
+            return MANUAL_EMPLOYEE_OPTION;
+          }
+          if (prev && loaded.some((emp) => emp.id === prev)) {
+            return prev;
+          }
+          return loaded[0]?.id ?? MANUAL_EMPLOYEE_OPTION;
+        });
+        setListStatus("ready");
+      })
+      .catch((err: unknown) => {
+        if (signal.aborted) return;
+        if (err instanceof ApiError && err.status === 401) {
+          void navigate(
+            `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
+            { replace: true },
+          );
+          return;
+        }
+        setEmployees([]);
+        setSelectedOption(MANUAL_EMPLOYEE_OPTION);
+        setListStatus("failed");
+      });
+    return () => controller.abort();
+  }, [session?.orgId, navigate, returnTarget, attempt]);
 
   if (!session) {
     return (
@@ -539,6 +727,17 @@ export function McpDeviceApprovePage() {
     );
   }
 
+  const normalizedUserCode = userCode.trim().toUpperCase();
+  const deviceInfo =
+    deviceLookup.status === "ready" && deviceLookup.code === normalizedUserCode
+      ? deviceLookup.info
+      : null;
+  const useManualInput =
+    selectedOption === MANUAL_EMPLOYEE_OPTION ||
+    (listStatus !== "loading" && employees.length === 0);
+  const activeSelection = selectedOption || employees[0]?.id || "";
+  const resolvedEmployeeId = (useManualInput ? manualEmployeeId : activeSelection).trim();
+
   async function submitDevice(decision: "approve" | "deny") {
     if (!session) {
       void navigate(`${CONSOLE_URL}/login?next=${encodeURIComponent(returnTarget)}`, {
@@ -546,30 +745,55 @@ export function McpDeviceApprovePage() {
       });
       return;
     }
+    if (decision === "approve" && !resolvedEmployeeId) {
+      setError("Select an AI employee or enter an employee ID.");
+      return;
+    }
     setBusy(true);
     setError(null);
     setStatus(null);
     try {
+      const csrfToken = readCsrfCookie();
       const res = await fetch(`${API_URL}/oauth/mcp/device/approve`, {
         method: "POST",
+        credentials: "include",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${session.token}`,
+          ...(session.token ? { authorization: `Bearer ${session.token}` } : {}),
+          ...(csrfToken ? { "x-csrf-token": csrfToken } : {}),
         },
         body: JSON.stringify({
-          user_code: userCode.trim().toUpperCase(),
+          user_code: normalizedUserCode,
           org_id: session.orgId,
-          employee_id: employeeId.trim(),
+          employee_id: resolvedEmployeeId,
           decision,
+          room_id: deviceInfo?.target_room_id ?? undefined,
         }),
       });
-      const json = (await res.json()) as {
+      if (res.status === 401) {
+        void navigate(
+          `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
+          { replace: true },
+        );
+        return;
+      }
+      const json = await readJsonSafely<{
         status?: string;
         error_description?: string;
-        error?: string;
-      };
+        error?: string | { message?: string; code?: string };
+      }>(res);
       if (!res.ok) {
-        setError(json.error_description || json.error || "Could not process device code.");
+        const fallbackErr =
+          typeof json?.error === "string"
+            ? json.error
+            : json?.error?.message ||
+              json?.error?.code ||
+              `Could not process device code (HTTP ${res.status}).`;
+        setError(json?.error_description || fallbackErr);
+        return;
+      }
+      if (!json) {
+        setError(`Unexpected response from server (HTTP ${res.status}).`);
         return;
       }
       setStatus(json.status === "denied" ? "Device request denied." : "Device authorized.");
@@ -615,28 +839,210 @@ export function McpDeviceApprovePage() {
             </div>
 
             <div className="mt-5 space-y-3.5">
-              <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                User Code
-                <span className="relative mt-1.5 block">
-                  <KeyRound className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-accent)]" />
-                  <input
-                    value={userCode}
-                    onChange={(e) => setUserCode(e.target.value)}
-                    placeholder="ABCD-1234"
-                    className="min-h-[46px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2 pr-3.5 pl-10 font-mono text-[15px] font-semibold tracking-wider text-[var(--k-text)] uppercase outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
-                  />
-                </span>
-              </label>
+              <div className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
+                <label htmlFor="device-user-code">User Code</label>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <span className="relative block flex-1">
+                    <KeyRound className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-accent)]" />
+                    <input
+                      id="device-user-code"
+                      value={userCode}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setUserCode(next);
+                        const nextNorm = next.trim().toUpperCase();
+                        if (deviceLookup.status !== "idle" && deviceLookup.code !== nextNorm) {
+                          lookupAbortRef.current?.abort();
+                          setDeviceLookup({ status: "idle" });
+                        }
+                      }}
+                      onBlur={() => {
+                        if (
+                          normalizedUserCode &&
+                          (deviceLookup.status === "idle" ||
+                            deviceLookup.code !== normalizedUserCode)
+                        ) {
+                          void fetchDeviceInfo(normalizedUserCode);
+                        }
+                      }}
+                      placeholder="ABCD-1234"
+                      className="min-h-[46px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2 pr-3.5 pl-10 font-mono text-[15px] font-semibold tracking-wider text-[var(--k-text)] uppercase outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
+                    />
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy || !normalizedUserCode || deviceLookup.status === "loading"}
+                    onClick={() => void fetchDeviceInfo(userCode)}
+                    className="min-h-[46px] shrink-0 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-accent-border)] hover:text-[var(--k-accent)] disabled:opacity-50"
+                  >
+                    {deviceLookup.status === "loading" ? "Checking..." : "Look up"}
+                  </button>
+                </div>
+              </div>
 
-              <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                Employee ID
-                <input
-                  value={employeeId}
-                  onChange={(e) => setEmployeeId(e.target.value)}
-                  placeholder="emp_..."
-                  className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
-                />
-              </label>
+              {deviceLookup.status === "loading" && (
+                <p
+                  role="status"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-text-secondary)]"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--k-accent)]" />
+                  <span>Looking up device request…</span>
+                </p>
+              )}
+
+              {deviceLookup.status === "error" && (
+                <div
+                  role="alert"
+                  data-testid="device-info-error"
+                  className="flex items-start gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{deviceLookup.message}</span>
+                </div>
+              )}
+
+              {deviceInfo && (
+                <div
+                  data-testid="device-info-card"
+                  className="space-y-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5 text-[12.5px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[var(--k-text-secondary)]">
+                      Client:{" "}
+                      <strong
+                        translate="no"
+                        className="notranslate font-semibold text-[var(--k-text)]"
+                      >
+                        {deviceInfo.client_name}
+                      </strong>
+                    </span>
+                    <Badge tone="success">Verified</Badge>
+                  </div>
+
+                  {deviceInfo.target_room_id && (
+                    <div
+                      data-testid="device-target-room-callout"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3 py-2.5 text-[12.5px]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <ConvergenceRoomIcon
+                          size={16}
+                          className="shrink-0 text-[var(--k-accent)]"
+                        />
+                        <span className="truncate font-medium text-[var(--k-text)]">
+                          Target room:{" "}
+                          <strong
+                            translate="no"
+                            className="notranslate font-semibold text-[var(--k-accent)]"
+                          >
+                            {deviceInfo.target_room_name || deviceInfo.target_room_id}
+                          </strong>
+                        </span>
+                      </div>
+                      <Badge tone="accent">Auto-join</Badge>
+                    </div>
+                  )}
+
+                  <div className="border-t border-[var(--k-border)] pt-2.5">
+                    <div className="mb-1.5 flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-[var(--k-text-muted)]">
+                      <ProtocolMcpIcon size={13} className="text-[var(--k-accent)]" />
+                      <span>Requested Scopes</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {deviceInfo.scopes.length > 0 ? (
+                        deviceInfo.scopes.map((scope) => (
+                          <Badge key={scope} tone="accent">
+                            <span translate="no" className="notranslate">
+                              {scope}
+                            </span>
+                          </Badge>
+                        ))
+                      ) : (
+                        <span className="text-[var(--k-text-secondary)]">No scopes requested</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {listStatus === "loading" && employees.length === 0 && (
+                <p
+                  role="status"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-3 text-[13px] text-[var(--k-text-secondary)]"
+                >
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--k-accent)]" />
+                  <span>Loading AI employees…</span>
+                </p>
+              )}
+
+              {listStatus === "ready" && employees.length === 0 && (
+                <p
+                  role="status"
+                  data-testid="device-no-employees-hint"
+                  className="rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-[var(--k-warning)]"
+                >
+                  No AI employees found in this workspace yet.{" "}
+                  <Link to={`${CONSOLE_URL}/agents`} className="font-semibold underline">
+                    Create an agent
+                  </Link>{" "}
+                  first, or enter an existing employee ID below.
+                </p>
+              )}
+
+              {employees.length > 0 && (
+                <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
+                  AI Employee
+                  <select
+                    aria-label="AI Employee"
+                    value={selectedOption || employees[0]!.id}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setSelectedOption(next);
+                      manualDirtyRef.current = next === MANUAL_EMPLOYEE_OPTION;
+                    }}
+                    className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
+                  >
+                    {employees.map((emp) => (
+                      <option key={emp.id} value={emp.id} translate="no" className="notranslate">
+                        {emp.display_name} ({emp.id})
+                      </option>
+                    ))}
+                    <option value={MANUAL_EMPLOYEE_OPTION}>Enter ID manually</option>
+                  </select>
+                </label>
+              )}
+
+              {useManualInput && (
+                <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
+                  Employee ID
+                  <input
+                    value={manualEmployeeId}
+                    onChange={(e) => {
+                      manualDirtyRef.current = true;
+                      setSelectedOption(MANUAL_EMPLOYEE_OPTION);
+                      setManualEmployeeId(e.target.value);
+                    }}
+                    placeholder="emp_..."
+                    className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
+                  />
+                </label>
+              )}
+
+              {listStatus === "failed" && (
+                <p
+                  role="status"
+                  className="flex items-center justify-between gap-2 text-[12px] text-[var(--k-text-muted)]"
+                >
+                  <span>Could not load workspace agents. Enter an employee ID manually.</span>
+                  <button
+                    type="button"
+                    onClick={() => retry((n) => n + 1)}
+                    className="shrink-0 font-semibold text-[var(--k-accent)] underline"
+                  >
+                    Retry
+                  </button>
+                </p>
+              )}
             </div>
 
             {error && (
@@ -670,7 +1076,7 @@ export function McpDeviceApprovePage() {
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || deviceLookup.status === "loading"}
               onClick={() => void submitDevice("approve")}
               className="min-h-[42px] rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
             >
