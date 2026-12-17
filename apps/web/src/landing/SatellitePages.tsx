@@ -3,12 +3,15 @@ import {
   ArrowRight,
   ArrowUpRight,
   Check,
+  CheckCircle2,
   Copy,
   FileText,
+  Loader2,
   Mail,
   Terminal,
+  X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import commerceMd from "../../../../docs/legal/commerce.md?raw";
 import privacyMd from "../../../../docs/legal/privacy.md?raw";
@@ -22,7 +25,7 @@ import {
   type AgentBrandId,
 } from "../shared/agent-logos";
 import { PLANS, formatStorageBytes, formatUsd } from "../../../../packages/domain/src/plans";
-import { CONSOLE_URL, PRICING_NUMBERS, SUPPORT_EMAIL } from "../shared/constants";
+import { BRAND_URLS, CONSOLE_URL, PRICING_NUMBERS, SUPPORT_EMAIL } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import {
   CloudWorktreeIcon,
@@ -94,12 +97,458 @@ function CompareCellValue({
   return <span data-included="false">{cell.label}</span>;
 }
 
+type ContactSalesCopy = {
+  heading: string;
+  body: string;
+  cta: string;
+  modalTitle: string;
+  modalSubtitle: string;
+  close: string;
+  cancel: string;
+  optional: string;
+  nameLabel: string;
+  namePlaceholder: string;
+  emailLabel: string;
+  companyLabel: string;
+  companyPlaceholder: string;
+  teamSizeLabel: string;
+  messageLabel: string;
+  messagePlaceholder: string;
+  submit: string;
+  submitting: string;
+  successTitle: string;
+  successBody: string;
+  referenceLabel: string;
+  done: string;
+  validationError: string;
+  teamSizeError: string;
+  rateLimitError: string;
+  serverError: string;
+  networkError: string;
+};
+
+function ContactSalesModal({
+  open,
+  onClose,
+  copy,
+}: {
+  open: boolean;
+  onClose: () => void;
+  copy: ContactSalesCopy;
+}) {
+  const uid = useId();
+  const titleId = `${uid}-title`;
+  const subtitleId = `${uid}-subtitle`;
+  const nameId = `${uid}-name`;
+  const emailId = `${uid}-email`;
+  const companyId = `${uid}-company`;
+  const teamSizeId = `${uid}-team-size`;
+  const messageId = `${uid}-message`;
+
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  const [contactName, setContactName] = useState("");
+  const [contactEmail, setContactEmail] = useState("");
+  const [company, setCompany] = useState("");
+  const [teamSize, setTeamSize] = useState("");
+  const [message, setMessage] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [submitted, setSubmitted] = useState(false);
+  const [submittedLeadId, setSubmittedLeadId] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const requestClose = useEffectEvent(() => {
+    if (inFlightRef.current || submitting) return;
+    setError(null);
+    setSubmitted(false);
+    setSubmittedLeadId(null);
+    onClose();
+  });
+
+  useEffect(() => {
+    if (!open || typeof window === "undefined" || typeof document === "undefined") return;
+    const previous = document.activeElement as HTMLElement | null;
+    nameInputRef.current?.focus?.();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault?.();
+        requestClose();
+      }
+    };
+    window.addEventListener?.("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener?.("keydown", onKeyDown);
+      previous?.focus?.();
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleClose = () => {
+    if (inFlightRef.current || submitting) return;
+    setError(null);
+    setSubmitted(false);
+    setSubmittedLeadId(null);
+    onClose();
+  };
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (inFlightRef.current || submitting) return;
+
+    const trimmedName = contactName.trim();
+    const trimmedEmail = contactEmail.trim();
+    const trimmedCompany = company.trim();
+    const trimmedTeamSize = teamSize.trim();
+    const trimmedMessage = message.trim();
+
+    if (!trimmedName || !trimmedEmail || !trimmedMessage) {
+      setError(copy.validationError);
+      return;
+    }
+
+    const payload: {
+      contact_name: string;
+      contact_email: string;
+      message: string;
+      company?: string;
+      team_size?: number;
+    } = {
+      contact_name: trimmedName,
+      contact_email: trimmedEmail,
+      message: trimmedMessage,
+    };
+
+    if (trimmedCompany) {
+      payload.company = trimmedCompany;
+    }
+
+    if (trimmedTeamSize) {
+      if (!/^\d+$/.test(trimmedTeamSize)) {
+        setError(copy.teamSizeError);
+        return;
+      }
+      const parsedSize = Number.parseInt(trimmedTeamSize, 10);
+      if (!Number.isSafeInteger(parsedSize) || parsedSize < 1 || parsedSize > 100_000) {
+        setError(copy.teamSizeError);
+        return;
+      }
+      payload.team_size = parsedSize;
+    }
+
+    inFlightRef.current = true;
+    setSubmitting(true);
+    setError(null);
+
+    try {
+      const res = await fetch(`${BRAND_URLS.API_URL}/v1/public/contact-sales`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      type ContactSalesResponse = {
+        ok?: boolean;
+        id?: string;
+        lead_id?: string;
+        error?: { code?: string; message?: string } | string;
+      };
+      let data: ContactSalesResponse | null = null;
+      try {
+        data = (await res.json()) as ContactSalesResponse;
+      } catch {
+        data = null;
+      }
+
+      if (!mountedRef.current) return;
+
+      const serverMessage =
+        typeof data?.error === "string"
+          ? data.error
+          : typeof data?.error?.message === "string"
+            ? data.error.message
+            : null;
+
+      if (!res.ok) {
+        if (res.status === 429) {
+          setError(copy.rateLimitError);
+        } else if (res.status === 400 || res.status === 413) {
+          setError(serverMessage || copy.validationError);
+        } else if (res.status === 403 && serverMessage) {
+          setError(serverMessage);
+        } else {
+          setError(copy.serverError);
+        }
+        return;
+      }
+
+      const leadId =
+        typeof data?.lead_id === "string"
+          ? data.lead_id
+          : typeof data?.id === "string"
+            ? data.id
+            : null;
+      setSubmittedLeadId(leadId);
+      setSubmitted(true);
+      setContactName("");
+      setContactEmail("");
+      setCompany("");
+      setTeamSize("");
+      setMessage("");
+    } catch {
+      if (mountedRef.current) {
+        setError(copy.networkError);
+      }
+    } finally {
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
+    }
+  };
+
+  const labelCls = "block text-[12.5px] font-medium text-[var(--k-text-secondary)]";
+  const inputCls =
+    "mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[14px] text-[var(--k-text)] placeholder:text-[var(--k-text-muted)] transition-colors focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--k-focus-ring)] disabled:opacity-60";
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      aria-describedby={subtitleId}
+      aria-busy={submitting || undefined}
+      data-testid="contact-sales-modal"
+      className="fixed inset-0 z-[80] flex items-center justify-center p-4"
+    >
+      <div
+        aria-hidden="true"
+        data-testid="contact-sales-backdrop"
+        onClick={handleClose}
+        className="fixed inset-0 bg-[var(--k-backdrop)] backdrop-blur-xs"
+      />
+      <div className="relative z-10 max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-6 shadow-[var(--k-shadow-modal)]">
+        <div className="flex items-start justify-between gap-4 border-b border-[var(--k-border-subtle)] pb-4">
+          <div className="min-w-0">
+            <h2
+              id={titleId}
+              className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+            >
+              {copy.modalTitle}
+            </h2>
+            <p
+              id={subtitleId}
+              className="mt-1 text-[13px] leading-relaxed text-[var(--k-text-muted)]"
+            >
+              {copy.modalSubtitle}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="contact-sales-close"
+            aria-label={copy.close}
+            disabled={submitting}
+            onClick={handleClose}
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-transparent text-[var(--k-text-muted)] transition-colors hover:border-[var(--k-border)] hover:bg-[var(--k-bg-elevated)] hover:text-[var(--k-text)] focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)] disabled:opacity-50"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        {submitted ? (
+          <div className="mt-5 space-y-5">
+            <div
+              role="status"
+              data-testid="contact-sales-success"
+              className="flex items-start gap-3 rounded-2xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] p-4 text-[var(--k-success)]"
+            >
+              <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
+                <p className="text-[14px] font-semibold">{copy.successTitle}</p>
+                <p className="mt-1 text-[13px] leading-relaxed text-[var(--k-text-secondary)]">
+                  {copy.successBody}
+                </p>
+                {submittedLeadId && (
+                  <p className="mt-2 font-mono text-[11.5px] break-all text-[var(--k-text-muted)]">
+                    {copy.referenceLabel}: {submittedLeadId}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                data-testid="contact-sales-done"
+                onClick={handleClose}
+                className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-[var(--k-accent)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-hover)]"
+              >
+                {copy.done}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form
+            data-testid="contact-sales-form"
+            onSubmit={(e) => void handleSubmit(e)}
+            className="mt-5 space-y-4"
+          >
+            {error && (
+              <div
+                role="alert"
+                data-testid="contact-sales-error"
+                className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-3 text-[13px] text-[var(--k-danger)]"
+              >
+                {error}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="min-w-0">
+                <label htmlFor={nameId} className={labelCls}>
+                  {copy.nameLabel}
+                </label>
+                <input
+                  ref={nameInputRef}
+                  id={nameId}
+                  name="contact_name"
+                  data-testid="contact-sales-name"
+                  type="text"
+                  required
+                  maxLength={120}
+                  autoComplete="name"
+                  disabled={submitting}
+                  value={contactName}
+                  onChange={(e) => setContactName(e.target.value)}
+                  placeholder={copy.namePlaceholder}
+                  className={inputCls}
+                />
+              </div>
+              <div className="min-w-0">
+                <label htmlFor={emailId} className={labelCls}>
+                  {copy.emailLabel}
+                </label>
+                <input
+                  id={emailId}
+                  name="contact_email"
+                  data-testid="contact-sales-email"
+                  type="email"
+                  required
+                  maxLength={254}
+                  autoComplete="email"
+                  disabled={submitting}
+                  value={contactEmail}
+                  onChange={(e) => setContactEmail(e.target.value)}
+                  placeholder="you@company.example"
+                  className={inputCls}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="min-w-0">
+                <label htmlFor={companyId} className={labelCls}>
+                  {copy.companyLabel}{" "}
+                  <span className="font-normal text-[var(--k-text-muted)]">({copy.optional})</span>
+                </label>
+                <input
+                  id={companyId}
+                  name="company"
+                  data-testid="contact-sales-company"
+                  type="text"
+                  maxLength={120}
+                  autoComplete="organization"
+                  disabled={submitting}
+                  value={company}
+                  onChange={(e) => setCompany(e.target.value)}
+                  placeholder={copy.companyPlaceholder}
+                  className={inputCls}
+                />
+              </div>
+              <div className="min-w-0">
+                <label htmlFor={teamSizeId} className={labelCls}>
+                  {copy.teamSizeLabel}{" "}
+                  <span className="font-normal text-[var(--k-text-muted)]">({copy.optional})</span>
+                </label>
+                <input
+                  id={teamSizeId}
+                  name="team_size"
+                  data-testid="contact-sales-team-size"
+                  type="number"
+                  min={1}
+                  max={100000}
+                  step={1}
+                  inputMode="numeric"
+                  disabled={submitting}
+                  value={teamSize}
+                  onChange={(e) => setTeamSize(e.target.value)}
+                  placeholder="50"
+                  className={inputCls}
+                />
+              </div>
+            </div>
+
+            <div className="min-w-0">
+              <label htmlFor={messageId} className={labelCls}>
+                {copy.messageLabel}
+              </label>
+              <textarea
+                id={messageId}
+                name="message"
+                data-testid="contact-sales-message"
+                required
+                rows={4}
+                maxLength={2000}
+                disabled={submitting}
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                placeholder={copy.messagePlaceholder}
+                className={`${inputCls} min-h-[112px] resize-y`}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                data-testid="contact-sales-cancel"
+                disabled={submitting}
+                onClick={handleClose}
+                className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:bg-[var(--k-surface)] disabled:opacity-50"
+              >
+                {copy.cancel}
+              </button>
+              <button
+                type="submit"
+                data-testid="contact-sales-submit"
+                disabled={submitting}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                <span>{submitting ? copy.submitting : copy.submit}</span>
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /* ---------- /pricing ---------- */
 
 export function PricingPage() {
   const { locale, t } = useI18n();
   const navigate = useNavigate();
   const [yearly, setYearly] = useState(true);
+  const [salesOpen, setSalesOpen] = useState(false);
 
   const freePlan = PLANS.free;
   const proPlan = PLANS.pro;
@@ -171,6 +620,37 @@ export function PricingPage() {
             dodoTitle: "Dodo Payments MoR",
             dodoBody: `Thanh toán toàn cầu bằng ${proPlan.currency}, tuân thủ thuế và hoá đơn tự động do Dodo Payments xử lý.`,
           },
+          enterprise: {
+            heading: "Cần gói Enterprise?",
+            body: "Số lượng seat tùy chỉnh (200+), đánh giá bảo mật, SSO/SCIM và xuất hóa đơn theo năm.",
+            cta: "Liên hệ kinh doanh",
+            modalTitle: "Liên hệ đội ngũ kinh doanh",
+            modalSubtitle:
+              "Chia sẻ nhu cầu về đội ngũ và bảo mật của bạn để chúng tôi phản hồi phương án phù hợp.",
+            close: "Đóng hộp thoại",
+            cancel: "Hủy",
+            optional: "tùy chọn",
+            nameLabel: "Họ và tên",
+            namePlaceholder: "Nguyễn Minh Anh",
+            emailLabel: "Email công việc",
+            companyLabel: "Công ty",
+            companyPlaceholder: "Công ty của bạn",
+            teamSizeLabel: "Quy mô nhóm",
+            messageLabel: "Nội dung",
+            messagePlaceholder: "Số lượng seat dự kiến, yêu cầu SSO/SCIM, bảo mật hoặc hóa đơn...",
+            submit: "Gửi yêu cầu",
+            submitting: "Đang gửi…",
+            successTitle: "Đã nhận yêu cầu của bạn",
+            successBody:
+              "Cảm ơn bạn đã liên hệ. Đội ngũ kinh doanh sẽ phản hồi qua email sớm nhất.",
+            referenceLabel: "Mã tham chiếu",
+            done: "Đóng",
+            validationError: "Vui lòng điền đầy đủ họ tên, email công việc hợp lệ và nội dung.",
+            teamSizeError: "Quy mô nhóm phải là số nguyên dương (1–100.000).",
+            rateLimitError: "Bạn đã gửi quá nhiều yêu cầu. Vui lòng thử lại sau.",
+            serverError: "Không thể gửi yêu cầu lúc này. Vui lòng thử lại sau.",
+            networkError: "Lỗi kết nối mạng. Vui lòng kiểm tra kết nối và thử lại.",
+          } satisfies ContactSalesCopy,
         }
       : locale === "ja"
         ? {
@@ -229,6 +709,39 @@ export function PricingPage() {
               dodoTitle: "Dodo Payments MoR",
               dodoBody: `Dodo Paymentsによるグローバル${proPlan.currency}決済、税務対応、請求書自動発行を提供します。`,
             },
+            enterprise: {
+              heading: "Enterpriseプランが必要ですか？",
+              body: "200席超のカスタム契約、セキュリティ審査、SSO/SCIM、年間請求書払いに対応します。",
+              cta: "営業に問い合わせる",
+              modalTitle: "営業担当へのお問い合わせ",
+              modalSubtitle:
+                "チームの規模やセキュリティ要件をお知らせください。担当者よりご連絡いたします。",
+              close: "ダイアログを閉じる",
+              cancel: "キャンセル",
+              optional: "任意",
+              nameLabel: "氏名",
+              namePlaceholder: "山田 太郎",
+              emailLabel: "仕事用メールアドレス",
+              companyLabel: "会社名",
+              companyPlaceholder: "株式会社サンプル",
+              teamSizeLabel: "チーム規模",
+              messageLabel: "お問い合わせ内容",
+              messagePlaceholder:
+                "想定シート数、SSO/SCIM、セキュリティ審査、請求書払いのご要望など",
+              submit: "送信する",
+              submitting: "送信中…",
+              successTitle: "お問い合わせを受け付けました",
+              successBody:
+                "ご連絡ありがとうございます。営業担当よりメールにて順次ご返信いたします。",
+              referenceLabel: "受付番号",
+              done: "閉じる",
+              validationError:
+                "氏名、有効な仕事用メールアドレス、お問い合わせ内容を入力してください。",
+              teamSizeError: "チーム規模は1〜100,000の正の整数で入力してください。",
+              rateLimitError: "送信回数が上限に達しました。しばらくしてから再度お試しください。",
+              serverError: "現在送信できません。しばらくしてから再度お試しください。",
+              networkError: "ネットワークエラーが発生しました。接続を確認して再度お試しください。",
+            } satisfies ContactSalesCopy,
           }
         : {
             noCard: "No credit card required",
@@ -286,6 +799,38 @@ export function PricingPage() {
               dodoTitle: "Dodo Payments MoR",
               dodoBody: `Global ${proPlan.currency} checkout, tax compliance, and automated invoices handled by Dodo Payments.`,
             },
+            enterprise: {
+              heading: "Need Enterprise?",
+              body: "Custom seat volume (200+), security reviews, SSO/SCIM, and annual invoicing.",
+              cta: "Contact sales",
+              modalTitle: "Contact sales",
+              modalSubtitle:
+                "Tell us about your team and security requirements and we will follow up by email.",
+              close: "Close dialog",
+              cancel: "Cancel",
+              optional: "optional",
+              nameLabel: "Full name",
+              namePlaceholder: "Alex Rivera",
+              emailLabel: "Work email",
+              companyLabel: "Company",
+              companyPlaceholder: "Acme Corp",
+              teamSizeLabel: "Team size",
+              messageLabel: "Message",
+              messagePlaceholder:
+                "Expected seat count, SSO/SCIM, security review, or invoicing needs...",
+              submit: "Send inquiry",
+              submitting: "Sending…",
+              successTitle: "Inquiry received",
+              successBody:
+                "Thanks for reaching out. Our sales team will follow up by email shortly.",
+              referenceLabel: "Reference",
+              done: "Close",
+              validationError: "Please enter your full name, a valid work email, and a message.",
+              teamSizeError: "Team size must be a whole number between 1 and 100,000.",
+              rateLimitError: "Too many submissions. Please wait a bit and try again.",
+              serverError: "Unable to send your inquiry right now. Please try again shortly.",
+              networkError: "Network error. Check your connection and try again.",
+            } satisfies ContactSalesCopy,
           };
 
   const countOrUnlimited = (value: number | null) =>
@@ -670,6 +1215,38 @@ export function PricingPage() {
           })}
         </div>
 
+        {/* Compact Enterprise Contact Sales Strip */}
+        <div
+          data-testid="pricing-enterprise-strip"
+          className="k-specular-card mt-6 flex flex-col items-start justify-between gap-4 rounded-[20px] px-6 py-4 sm:flex-row sm:items-center"
+        >
+          <div className="flex min-w-0 items-start gap-3 sm:items-center">
+            <span
+              aria-hidden="true"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--k-violet-border)] bg-[var(--k-violet-soft)] text-[var(--k-violet)]"
+            >
+              <Mail className="h-4 w-4" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--k-text)]">
+                {copy.enterprise.heading}
+              </p>
+              <p className="mt-0.5 text-[13px] leading-snug text-[var(--k-text-secondary)]">
+                {copy.enterprise.body}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="pricing-contact-sales-btn"
+            onClick={() => setSalesOpen(true)}
+            className="inline-flex min-h-[44px] w-full shrink-0 items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:bg-[var(--k-surface)] sm:w-auto"
+          >
+            <span>{copy.enterprise.cta}</span>
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
         {/* Comparison Matrix Header */}
         <div className="mt-16 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
           <div>
@@ -801,6 +1378,11 @@ export function PricingPage() {
           </div>
         </section>
       </div>
+      <ContactSalesModal
+        open={salesOpen}
+        onClose={() => setSalesOpen(false)}
+        copy={copy.enterprise}
+      />
     </div>
   );
 }
