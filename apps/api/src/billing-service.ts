@@ -23,7 +23,6 @@ import {
   type PlanCode,
 } from "./billing-plans";
 import { resolveEntitlement, usageFor } from "./entitlements";
-import { randomHex } from "./gateway-auth";
 import { configuredOrigin } from "./http-guard";
 import { resolveHttpPrincipal, type HttpCookieContext } from "./http-principal";
 import { isUltraFlagEnabled } from "./ultra-flags";
@@ -39,6 +38,7 @@ export const DODO_HTTP_TIMEOUT_MS = 10_000;
 export const DODO_CUSTOMER_ID_RE = /^cus_[A-Za-z0-9_-]{4,128}$/;
 export const DODO_SUBSCRIPTION_ID_RE = /^sub_[A-Za-z0-9_-]{4,128}$/;
 export const DAY_MS = 86_400_000;
+export const WEBHOOK_LAG_MS = 48 * 3_600_000;
 export const REFUND_WINDOW_DAYS = 14;
 export const GRACE_WINDOW_DAYS = 7;
 
@@ -313,10 +313,23 @@ export function sanitizeExternalHttpUrl(value: unknown): string | null {
   }
 }
 
+const SYNTHETIC_SUB_ID_PREFIXES = [
+  "admin_trial:",
+  "admin_override:",
+  "legacy_v2:",
+  "sub_local_",
+] as const;
+
+export function isSyntheticSubId(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return SYNTHETIC_SUB_ID_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
 export function isRealUpstreamDodoSubId(value: string | null | undefined): value is string {
   if (!value) return false;
   const trimmed = value.trim();
-  if (trimmed.startsWith("legacy_v2:") || trimmed.startsWith("sub_local_")) return false;
+  if (isSyntheticSubId(trimmed)) return false;
   return DODO_SUBSCRIPTION_ID_RE.test(trimmed);
 }
 
@@ -565,9 +578,11 @@ export function normalizeUnifiedStatus(
   const status = (row.status ?? "").trim().toLowerCase();
   const provider = (row.provider_status ?? "").trim().toLowerCase();
 
+  if (status === "disputed") {
+    return "disputed";
+  }
   if (row.entitlement_status === "active") {
     if (status === "trialing" || provider === "trialing") return "trialing";
-    if (status === "disputed") return "disputed";
     return "active";
   }
   if (row.entitlement_status === "grace") {
@@ -601,8 +616,28 @@ export function normalizeRowInterval(
 }
 
 export function normalizeRowSeats(
-  row: Pick<BillingSubscriptionRow, "seats" | "seat_quantity">,
+  row: Pick<BillingSubscriptionRow, "seats" | "seat_quantity"> &
+    Partial<Pick<BillingSubscriptionRow, "plan_tier" | "plan_code">>,
 ): number {
+  const tier =
+    row.plan_tier || row.plan_code
+      ? normalizeRowTier({ plan_tier: row.plan_tier ?? null, plan_code: row.plan_code ?? "free" })
+      : null;
+  if (tier === "free" || tier === "pro" || tier === "team") {
+    const plan = PLANS[tier];
+    if (!plan.seatBased) return plan.minSeats;
+    const qty = Number(row.seat_quantity);
+    const legacy = Number(row.seats);
+    if (Number.isInteger(qty) && qty >= plan.minSeats) return clampSeats(tier, qty);
+    if (Number.isInteger(legacy) && legacy >= plan.minSeats) return clampSeats(tier, legacy);
+    const fallback =
+      Number.isInteger(qty) && qty >= 1
+        ? qty
+        : Number.isInteger(legacy) && legacy >= 1
+          ? legacy
+          : plan.minSeats;
+    return clampSeats(tier, fallback);
+  }
   const sq = Number(row.seat_quantity);
   const s = Number(row.seats);
   const validSq = Number.isInteger(sq) && sq >= 1 ? sq : 1;
@@ -649,11 +684,18 @@ export function isRowCurrentlyEntitled(row: BillingSubscriptionRow, now = new Da
   const status = normalizeUnifiedStatus(row);
   const tier = normalizeRowTier(row);
   if (tier === "free") return false;
+  const refund = (row.refund_status ?? "none").trim().toLowerCase();
+  const dispute = (row.dispute_status ?? "none").trim().toLowerCase();
+  if (refund === "succeeded" || status === "refunded" || dispute === "lost") {
+    return false;
+  }
   const nowMs = now.getTime();
+  const nowIso = now.toISOString();
   if (status === "trialing") {
-    if (row.trial_ends_at) {
-      const endMs = Date.parse(row.trial_ends_at);
-      if (Number.isFinite(endMs) && endMs <= nowMs) return false;
+    const trialAnchor = row.trial_ends_at ?? row.current_period_end;
+    if (trialAnchor) {
+      const endMs = Date.parse(trialAnchor);
+      if (Number.isFinite(endMs) && endMs + WEBHOOK_LAG_MS < nowMs) return false;
     }
     return true;
   }
@@ -662,22 +704,15 @@ export function isRowCurrentlyEntitled(row: BillingSubscriptionRow, now = new Da
       const endMs = Date.parse(row.current_period_end);
       if (Number.isFinite(endMs)) {
         if (row.cancel_at_period_end === 1 && nowMs > endMs) return false;
-        if (nowMs > endMs + 48 * 3_600_000) return false;
+        if (nowMs > endMs + WEBHOOK_LAG_MS) return false;
       }
     }
     return true;
   }
-  if (status === "past_due") {
-    if (row.grace_until) {
-      const graceMs = Date.parse(row.grace_until);
-      if (Number.isFinite(graceMs)) return graceMs > nowMs;
-    }
-    const anchorRaw = row.current_period_end ?? row.trial_ends_at;
-    if (anchorRaw) {
-      const anchorMs = Date.parse(anchorRaw);
-      if (Number.isFinite(anchorMs)) return nowMs <= anchorMs + GRACE_WINDOW_DAYS * DAY_MS;
-    }
-    return false;
+  if (status === "past_due" || (status === "disputed" && row.entitlement_status === "grace")) {
+    if (!row.grace_until) return false;
+    const graceMs = Date.parse(row.grace_until);
+    return Number.isFinite(graceMs) ? graceMs > nowMs : row.grace_until > nowIso;
   }
   return false;
 }
@@ -700,7 +735,12 @@ export async function getPrimarySubscriptionRow(
     if (!isRowCurrentlyEntitled(row, now)) continue;
     const status = normalizeUnifiedStatus(row);
     const tier = normalizeRowTier(row);
-    const statusWeight = status === "active" || status === "trialing" ? 100 : 50;
+    const statusWeight =
+      status === "active" ||
+      status === "trialing" ||
+      (status === "disputed" && row.entitlement_status === "active")
+        ? 100
+        : 50;
     const score = statusWeight + TIER_RANK[tier] * 10 + (normalizeRowSeats(row) > 1 ? 1 : 0);
     if (!bestEntitled || score > bestScore) {
       bestEntitled = row;
@@ -715,7 +755,7 @@ export async function getPrimarySubscriptionRow(
   return rows[0] ?? null;
 }
 
-/** Returns an existing active/trialing/past_due paid subscription blocking new checkout. */
+/** Returns an existing real upstream active/trialing/past_due/disputed paid subscription blocking new checkout. */
 export async function getBlockingPaidSubscription(
   db: D1Database,
   orgId: string,
@@ -723,9 +763,20 @@ export async function getBlockingPaidSubscription(
 ): Promise<BillingSubscriptionRow | null> {
   const rows = await listOrgSubscriptions(db, orgId);
   for (const row of rows) {
+    if (isSyntheticSubId(row.dodo_subscription_id)) continue;
+    if (!isRealUpstreamDodoSubId(row.dodo_subscription_id)) continue;
     const status = normalizeUnifiedStatus(row);
-    if (status !== "trialing" && status !== "active" && status !== "past_due") continue;
+    const dispute = (row.dispute_status ?? "none").trim().toLowerCase();
+    if (
+      status !== "trialing" &&
+      status !== "active" &&
+      status !== "past_due" &&
+      status !== "disputed"
+    ) {
+      continue;
+    }
     if (normalizeRowTier(row) === "free") continue;
+    if (status === "disputed" && dispute === "opened") return row;
     if (isRowCurrentlyEntitled(row, now)) return row;
   }
   return null;
@@ -747,19 +798,6 @@ export async function getLatestOrgCustomerId(
     .first<{ dodo_customer_id: string | null }>();
   if (subRow?.dodo_customer_id && DODO_CUSTOMER_ID_RE.test(subRow.dodo_customer_id.trim())) {
     return subRow.dodo_customer_id.trim();
-  }
-  const custRow = await db
-    .prepare(
-      `SELECT bc.dodo_customer_id
-       FROM organizations o
-       JOIN billing_customers bc ON bc.user_id = o.created_by_user_id
-       WHERE o.id = ?
-       LIMIT 1`,
-    )
-    .bind(orgId)
-    .first<{ dodo_customer_id: string | null }>();
-  if (custRow?.dodo_customer_id && DODO_CUSTOMER_ID_RE.test(custRow.dodo_customer_id.trim())) {
-    return custRow.dodo_customer_id.trim();
   }
   return null;
 }
@@ -1278,11 +1316,14 @@ export async function getOrgBillingSummary(
           `SELECT COUNT(*) AS n FROM rooms WHERE org_id = ? AND status = 'active'`,
         ).bind(orgId),
         env.DB.prepare(
-          `SELECT COUNT(DISTINCT employee_id) AS n FROM runtime_sessions WHERE org_id = ? AND revoked_at IS NULL AND expires_at > ?`,
-        ).bind(orgId, nowIso),
-        env.DB.prepare(
-          `SELECT COUNT(*) AS n FROM employees WHERE org_id = ? AND status = 'active'`,
-        ).bind(orgId),
+          `SELECT COUNT(*) AS n FROM (
+             SELECT id AS employee_id FROM employees
+             WHERE org_id = ? AND status = 'active'
+             UNION
+             SELECT employee_id FROM runtime_sessions
+             WHERE org_id = ? AND revoked_at IS NULL AND expires_at > ?
+           )`,
+        ).bind(orgId, orgId, nowIso),
         env.DB.prepare(`SELECT COUNT(*) AS n FROM org_repos WHERE org_id = ?`).bind(orgId),
         env.DB.prepare(
           `SELECT COALESCE(SUM(size), 0) AS bytes FROM artifact_versions WHERE org_id = ?`,
@@ -1311,7 +1352,9 @@ export async function getOrgBillingSummary(
       env.DB.prepare(
         `SELECT id FROM w7_billing_invoices
          WHERE org_id = ? AND status = 'paid' AND dodo_payment_id IS NOT NULL
-           AND refund_status = 'none' AND COALESCE(total_cents, amount_cents) > refunded_cents
+           AND refund_status IN ('none', 'failed')
+           AND dispute_status NOT IN ('opened', 'lost')
+           AND COALESCE(total_cents, amount_cents) > refunded_cents
          ORDER BY created_at ASC
          LIMIT 1`,
       )
@@ -1333,7 +1376,13 @@ export async function getOrgBillingSummary(
   const effectiveInterval: BillingInterval =
     sub && entitled ? normalizeRowInterval(sub) : "monthly";
   const effectiveSeats =
-    sub && entitled && effectiveDomainTier === "team" ? normalizeRowSeats(sub) : 1;
+    sub && entitled
+      ? effectiveExtTier === "team"
+        ? Math.max(PLANS.team.minSeats, normalizeRowSeats(sub))
+        : effectiveDomainTier === "team"
+          ? normalizeRowSeats(sub)
+          : 1
+      : 1;
   const effectivePlanCode: PlanCode = entitled
     ? toDbPlanCode(effectiveExtTier, effectiveInterval)
     : "free";
@@ -1343,10 +1392,15 @@ export async function getOrgBillingSummary(
   const firstPaidMs = history.firstPaidAt ? Date.parse(history.firstPaidAt) : Number.NaN;
   const withinRefundWindow =
     Number.isFinite(firstPaidMs) && now.getTime() - firstPaidMs <= REFUND_WINDOW_DAYS * DAY_MS;
+  const subRefundStatus = (sub?.refund_status || "none").toLowerCase();
+  const subDisputeStatus = (sub?.dispute_status || "none").toLowerCase();
   const refundEligible = Boolean(
     withinRefundWindow &&
     !history.hasPriorRefund &&
-    (!sub || (sub.refund_status || "none") === "none") &&
+    (subRefundStatus === "none" || subRefundStatus === "failed") &&
+    rawStatus !== "disputed" &&
+    subDisputeStatus !== "opened" &&
+    subDisputeStatus !== "lost" &&
     refundableInv,
   );
   const portalAvailable = Boolean(customerId && DODO_CUSTOMER_ID_RE.test(customerId));
@@ -1407,11 +1461,11 @@ export async function getOrgBillingSummary(
         reset_at: usage.reset_at,
         rooms: readN(0),
         rooms_limit: effectiveLimits.maxActiveRooms,
-        agents: Math.max(readN(1), readN(2)),
+        agents: readN(1),
         agents_limit: effectiveLimits.maxActiveAgents,
-        repos: readN(3),
+        repos: readN(2),
         repos_limit: effectiveLimits.maxRepos,
-        storage_bytes: readN(4, "bytes") + readN(5, "bytes"),
+        storage_bytes: readN(3, "bytes") + readN(4, "bytes"),
         storage_bytes_limit: effectiveLimits.maxStorageBytes,
         seats_used: seatsInUse.activeMembers + seatsInUse.pendingInvites,
         seats_limit: effectiveSeats,
@@ -1506,7 +1560,7 @@ export async function createCheckoutSession(
         ),
       };
     }
-    idempotencyKey = `chk_${input.orgId.slice(-8)}_${randomHex(12)}`;
+    idempotencyKey = `auto:${crypto.randomUUID()}`;
   }
 
   const tier = parseExtendedTier(input.rawPlan);
@@ -1670,22 +1724,22 @@ export async function createCheckoutSession(
   }
 
   const nowIso = now.toISOString();
-  if (hasCallerKey) {
-    try {
-      await env.DB.prepare(
-        `INSERT INTO billing_checkout_requests
-           (user_id, org_id, idempotency_key, plan_code, seats, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
-      )
-        .bind(input.actorUserId, input.orgId, idempotencyKey, dbPlanCode, seatCount, nowIso, nowIso)
-        .run();
-    } catch {
-      const winner = await env.DB.prepare(selectSql)
-        .bind(input.actorUserId, idempotencyKey)
-        .first<CheckoutRequestRow>();
-      if (!winner) throw new Error("billing idempotency insert failed");
-      return buildReplay(winner);
-    }
+  try {
+    await env.DB.prepare(
+      `INSERT INTO billing_checkout_requests
+         (user_id, org_id, idempotency_key, plan_code, seats, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+    )
+      .bind(input.actorUserId, input.orgId, idempotencyKey, dbPlanCode, seatCount, nowIso, nowIso)
+      .run();
+  } catch {
+    const winner = hasCallerKey
+      ? await env.DB.prepare(selectSql)
+          .bind(input.actorUserId, idempotencyKey)
+          .first<CheckoutRequestRow>()
+      : null;
+    if (!winner) throw new Error("billing idempotency insert failed");
+    return buildReplay(winner);
   }
 
   const ownerContact = await resolveOrgOwnerContact(env.DB, input.orgId);
@@ -1729,7 +1783,7 @@ export async function createCheckoutSession(
   });
 
   if (!dodoRes.ok) {
-    if (hasCallerKey) await deletePendingCheckout(env.DB, input.actorUserId, idempotencyKey);
+    await deletePendingCheckout(env.DB, input.actorUserId, idempotencyKey);
     if (dodoRes.unconfigured) {
       return {
         status: 503,
@@ -1766,7 +1820,7 @@ export async function createCheckoutSession(
         : null;
 
   if (!isDodoHostedUrl(checkoutUrl)) {
-    if (hasCallerKey) await deletePendingCheckout(env.DB, input.actorUserId, idempotencyKey);
+    await deletePendingCheckout(env.DB, input.actorUserId, idempotencyKey);
     console.warn(
       JSON.stringify({
         event: "billing.checkout_invalid_url",
@@ -1779,15 +1833,13 @@ export async function createCheckoutSession(
     };
   }
 
-  if (hasCallerKey) {
-    await env.DB.prepare(
-      `UPDATE billing_checkout_requests
-       SET status = 'created', checkout_url = ?, provider_checkout_id = ?, error_code = NULL, updated_at = ?
-       WHERE user_id = ? AND idempotency_key = ?`,
-    )
-      .bind(checkoutUrl, sessionId, new Date().toISOString(), input.actorUserId, idempotencyKey)
-      .run();
-  }
+  await env.DB.prepare(
+    `UPDATE billing_checkout_requests
+     SET status = 'created', checkout_url = ?, provider_checkout_id = ?, error_code = NULL, updated_at = ?
+     WHERE user_id = ? AND idempotency_key = ?`,
+  )
+    .bind(checkoutUrl, sessionId, new Date().toISOString(), input.actorUserId, idempotencyKey)
+    .run();
 
   await recordSensitiveAuditIfEnabled(env, {
     orgId: input.orgId,
@@ -2004,27 +2056,25 @@ export async function changeSubscriptionPlan(
       ? clampSeats(targetTier, requestedSeats)
       : requestedSeats;
 
-  if (bounds.seatBased) {
-    const seatsInUse = await countOrgSeatsInUse(env.DB, input.orgId, now);
-    const minRequired = Math.max(
-      bounds.minSeats,
-      seatsInUse.activeMembers + seatsInUse.pendingInvites,
-    );
-    if (seatCount < minRequired) {
-      return {
-        status: 409,
-        body: billingErrorBody(
-          requestId,
-          "SEATS_IN_USE",
-          `Cannot set seats below ${minRequired} while members or pending invites occupy them.`,
-          {
-            active_members: seatsInUse.activeMembers,
-            pending_invites: seatsInUse.pendingInvites,
-            min_seats: bounds.minSeats,
-          },
-        ),
-      };
-    }
+  const targetSeatCap = bounds.seatBased ? seatCount : bounds.maxSeats;
+  const seatsInUse = await countOrgSeatsInUse(env.DB, input.orgId, now);
+  const occupiedSeats = seatsInUse.activeMembers + seatsInUse.pendingInvites;
+  const minRequired = Math.max(bounds.minSeats, occupiedSeats);
+  if (targetSeatCap < minRequired) {
+    return {
+      status: 409,
+      body: billingErrorBody(
+        requestId,
+        "SEATS_IN_USE",
+        `Cannot set seats below ${minRequired} while ${occupiedSeats} members or pending invites occupy them.`,
+        {
+          active_members: seatsInUse.activeMembers,
+          pending_invites: seatsInUse.pendingInvites,
+          min_seats: bounds.minSeats,
+          max_seats: bounds.maxSeats,
+        },
+      ),
+    };
   }
 
   if (!requireDodoConfig(e)) {
@@ -2163,6 +2213,16 @@ export async function updateSubscriptionSeats(
     return {
       status: 503,
       body: billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),
+    };
+  }
+  if (await isOrgAbuseLocked(env.DB, input.orgId)) {
+    return {
+      status: 403,
+      body: billingErrorBody(
+        requestId,
+        "ORG_ABUSE_LOCKED",
+        "Organization billing is locked for abuse.",
+      ),
     };
   }
 
@@ -2643,13 +2703,24 @@ export async function refundSubscription(
 
   const subStatus = normalizeUnifiedStatus(sub);
   const subRefundStatus = (sub.refund_status || "none").toLowerCase();
+  const subDisputeStatus = (sub.dispute_status || "none").toLowerCase();
+  if (subStatus === "disputed" || subDisputeStatus === "opened" || subDisputeStatus === "lost") {
+    return {
+      status: 409,
+      body: billingErrorBody(
+        requestId,
+        "DISPUTE_ACTIVE",
+        "Refund cannot be initiated while a dispute is open or lost.",
+      ),
+    };
+  }
   if (subStatus === "refunded" || subRefundStatus === "succeeded") {
     return {
       status: 409,
       body: billingErrorBody(requestId, "ALREADY_REFUNDED", "Subscription was already refunded."),
     };
   }
-  if (subRefundStatus !== "none") {
+  if (subRefundStatus !== "none" && subRefundStatus !== "failed") {
     return {
       status: 409,
       body: billingErrorBody(
@@ -2709,9 +2780,39 @@ export async function refundSubscription(
         ),
       };
     }
+    const invDisputeStatus = (targetInvoice.dispute_status || "none").toLowerCase();
+    if (
+      targetInvoice.status === "disputed" ||
+      invDisputeStatus === "opened" ||
+      invDisputeStatus === "lost"
+    ) {
+      return {
+        status: 409,
+        body: billingErrorBody(
+          requestId,
+          "DISPUTE_ACTIVE",
+          "Refund cannot be initiated while a dispute is open or lost.",
+        ),
+      };
+    }
+    const invRefundStatus = (targetInvoice.refund_status || "none").toLowerCase();
+    if (
+      invRefundStatus !== "none" &&
+      invRefundStatus !== "failed" &&
+      invRefundStatus !== "succeeded"
+    ) {
+      return {
+        status: 409,
+        body: billingErrorBody(
+          requestId,
+          "REFUND_IN_PROGRESS",
+          `Refund cannot be initiated while invoice refund_status is '${invRefundStatus}'.`,
+        ),
+      };
+    }
     if (
       targetInvoice.status === "refunded" ||
-      targetInvoice.refund_status === "succeeded" ||
+      invRefundStatus === "succeeded" ||
       Number(targetInvoice.refunded_cents) >=
         Number(targetInvoice.total_cents ?? targetInvoice.amount_cents)
     ) {
@@ -2741,10 +2842,29 @@ export async function refundSubscription(
       };
     }
   } else {
+    const disputedInv = await env.DB.prepare(
+      `SELECT id FROM w7_billing_invoices
+       WHERE org_id = ? AND (status = 'disputed' OR dispute_status IN ('opened', 'lost'))
+       LIMIT 1`,
+    )
+      .bind(input.orgId)
+      .first<{ id: string }>();
+    if (disputedInv) {
+      return {
+        status: 409,
+        body: billingErrorBody(
+          requestId,
+          "DISPUTE_ACTIVE",
+          "Refund cannot be initiated while a dispute is open or lost.",
+        ),
+      };
+    }
     targetInvoice = await env.DB.prepare(
       `SELECT * FROM w7_billing_invoices
        WHERE org_id = ? AND status = 'paid' AND dodo_payment_id IS NOT NULL
-         AND refund_status = 'none' AND COALESCE(total_cents, amount_cents) > refunded_cents
+         AND refund_status IN ('none', 'failed')
+         AND dispute_status NOT IN ('opened', 'lost')
+         AND COALESCE(total_cents, amount_cents) > refunded_cents
        ORDER BY created_at ASC
        LIMIT 1`,
     )
@@ -2801,10 +2921,13 @@ export async function refundSubscription(
     };
   }
 
+  const previousInvoiceRefundStatus = (targetInvoice.refund_status || "none").toLowerCase();
   const claimed = await env.DB.prepare(
     `UPDATE w7_billing_invoices
      SET refund_status = 'pending', updated_at = ?
-     WHERE id = ? AND org_id = ? AND status = 'paid' AND refund_status = 'none'
+     WHERE id = ? AND org_id = ? AND status = 'paid'
+       AND refund_status IN ('none', 'failed')
+       AND dispute_status NOT IN ('opened', 'lost')
        AND COALESCE(total_cents, amount_cents) > refunded_cents`,
   )
     .bind(nowIso, targetInvoice.id, input.orgId)
@@ -2838,10 +2961,15 @@ export async function refundSubscription(
   if (!dodoRefund.ok) {
     await env.DB.prepare(
       `UPDATE w7_billing_invoices
-       SET refund_status = 'none', updated_at = ?
+       SET refund_status = ?, updated_at = ?
        WHERE id = ? AND org_id = ? AND refund_status = 'pending'`,
     )
-      .bind(new Date().toISOString(), targetInvoice.id, input.orgId)
+      .bind(
+        previousInvoiceRefundStatus === "failed" ? "failed" : "none",
+        new Date().toISOString(),
+        targetInvoice.id,
+        input.orgId,
+      )
       .run()
       .catch(() => {});
     return {
@@ -2859,8 +2987,12 @@ export async function refundSubscription(
   const settledIso = new Date().toISOString();
   const refundReason = input.reason?.trim() || "14_day_refund";
 
-  // Persist refunded state atomically BEFORE calling cancel on Dodo so a cancel failure
-  // never leaves a refunded customer in `status = 'active'`.
+  const shouldCancelUpstream =
+    isRealUpstreamDodoSubId(sub.dodo_subscription_id) &&
+    (subStatus !== "canceled" || sub.cancel_at_period_end === 1);
+
+  // Persist refunded state AND dodo_cancel_pending = 1 atomically BEFORE calling cancel on Dodo
+  // so an isolate crash or cancel failure never leaves a refunded customer active or uncancelled.
   await env.DB.batch([
     env.DB.prepare(
       `UPDATE w7_billing_invoices
@@ -2877,20 +3009,24 @@ export async function refundSubscription(
            provider_status = 'refunded',
            entitlement_status = 'revoked',
            refund_status = 'succeeded',
+           dodo_cancel_pending = ?,
            cancel_at_period_end = 0,
            grace_until = NULL,
            pending_plan_change_json = NULL,
            last_event_at = ?,
            updated_at = ?
        WHERE dodo_subscription_id = ? AND org_id = ?`,
-    ).bind(settledIso, settledIso, sub.dodo_subscription_id, input.orgId),
+    ).bind(
+      shouldCancelUpstream ? 1 : 0,
+      settledIso,
+      settledIso,
+      sub.dodo_subscription_id,
+      input.orgId,
+    ),
   ]);
   notifyBillingStateMutated(env.DB, input.orgId);
 
-  let dodoCancelPending = false;
-  const shouldCancelUpstream =
-    isRealUpstreamDodoSubId(sub.dodo_subscription_id) &&
-    (subStatus !== "canceled" || sub.cancel_at_period_end === 1);
+  let dodoCancelPending = shouldCancelUpstream;
   if (shouldCancelUpstream) {
     const cancelRes = await cancelDodoSubscriptionImmediate(
       e,
@@ -2901,13 +3037,6 @@ export async function refundSubscription(
     );
     if (!cancelRes.ok) {
       dodoCancelPending = true;
-      await env.DB.prepare(
-        `UPDATE billing_subscriptions
-         SET dodo_cancel_pending = 1, updated_at = ?
-         WHERE dodo_subscription_id = ? AND org_id = ?`,
-      )
-        .bind(new Date().toISOString(), sub.dodo_subscription_id, input.orgId)
-        .run();
       await enqueueDomainQueueMessage(env, {
         kind: "v12_dodo_cancel_retry",
         org_id: input.orgId,
@@ -2923,6 +3052,7 @@ export async function refundSubscription(
         }),
       );
     } else {
+      dodoCancelPending = false;
       await env.DB.prepare(
         `UPDATE billing_subscriptions
          SET dodo_cancel_pending = 0, updated_at = ?

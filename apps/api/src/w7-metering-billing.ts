@@ -17,6 +17,7 @@ import {
   getOrgBillingHistory,
   getPrimarySubscriptionRow,
   isRealUpstreamDodoSubId,
+  isSyntheticSubId,
   normalizeInvoiceForApi,
   normalizeRowInterval,
   normalizeRowSeats,
@@ -563,6 +564,7 @@ async function resolveW7Actor(
     cookieHeader: c.req.header("cookie"),
     method: c.req.method,
     csrfHeader: c.req.header("x-csrf-token"),
+    request: c.req.raw,
   };
   let auth = await resolveHttpPrincipal(
     c.env,
@@ -571,6 +573,7 @@ async function resolveW7Actor(
     c.req.header("x-employee-id"),
     scopes[0]!,
     cookieCtx,
+    c.req.raw,
   );
   if (auth.decision !== "ALLOW" && auth.reason === "NO_SCOPE" && scopes.length > 1) {
     for (let i = 1; i < scopes.length; i += 1) {
@@ -581,6 +584,7 @@ async function resolveW7Actor(
         c.req.header("x-employee-id"),
         scopes[i]!,
         cookieCtx,
+        c.req.raw,
       );
       if (next.decision === "ALLOW") {
         auth = next;
@@ -720,7 +724,10 @@ function resolveEffectivePlanState(
   }
   const nowIso = now.toISOString();
   const seats = Math.max(1, Number(sub.seat_quantity) || 1);
-  if (sub.status === "active") {
+  if (
+    sub.status === "active" ||
+    (sub.status === "disputed" && (sub.dispute_status || "none").toLowerCase() !== "lost")
+  ) {
     if (sub.current_period_end) {
       const periodEndMs = Date.parse(sub.current_period_end);
       if (Number.isFinite(periodEndMs)) {
@@ -1574,19 +1581,28 @@ export function registerW7MeteringBillingRoutes(
     const refundDeadlineMs = effectiveRefundDeadlineMs(subscription);
     const hasUnrefundedPaidInvoice = rawInvoices.some((inv) => {
       const total = Number(inv.total_cents ?? inv.amount_cents);
+      const invRefund = (inv.refund_status || "none").toLowerCase();
+      const invDispute = (inv.dispute_status || "none").toLowerCase();
       return (
         inv.status === "paid" &&
         total > Number(inv.refunded_cents ?? 0) &&
         Boolean(inv.dodo_payment_id) &&
-        (inv.refund_status || "none") === "none"
+        (invRefund === "none" || invRefund === "failed") &&
+        invDispute !== "opened" &&
+        invDispute !== "lost"
       );
     });
+    const subRefundStatus = (subscription.refund_status || "none").toLowerCase();
+    const subDisputeStatus = (subscription.dispute_status || "none").toLowerCase();
     const refundEligible =
       refundDeadlineMs !== null &&
       now.getTime() <= refundDeadlineMs &&
       Boolean(subscription.paid_started_at) &&
-      (subscription.refund_status || "none") === "none" &&
+      (subRefundStatus === "none" || subRefundStatus === "failed") &&
       subscription.status !== "refunded" &&
+      subscription.status !== "disputed" &&
+      subDisputeStatus !== "opened" &&
+      subDisputeStatus !== "lost" &&
       hasUnrefundedPaidInvoice;
 
     const dodoHost = dodoApiBase(w7Env) ?? DODO_API_BASES.test;
@@ -1718,7 +1734,11 @@ export function registerW7MeteringBillingRoutes(
     const dodoHost = dodoApiBase(w7Env) ?? DODO_API_BASES.test;
 
     if (planCode === "free") {
-      if (!existingBlocking || !isRealUpstreamDodoSubId(existingBlocking.dodo_subscription_id)) {
+      if (
+        !existingBlocking ||
+        isSyntheticSubId(existingBlocking.dodo_subscription_id) ||
+        !isRealUpstreamDodoSubId(existingBlocking.dodo_subscription_id)
+      ) {
         return c.json({
           status: "free",
           checkout_url: null,
@@ -1762,7 +1782,9 @@ export function registerW7MeteringBillingRoutes(
         : (parsed.data.seat_quantity ?? existingV2?.seat_quantity ?? spec.min_seats);
 
     const hasActiveUpstream = Boolean(
-      existingBlocking && isRealUpstreamDodoSubId(existingBlocking.dodo_subscription_id),
+      existingBlocking &&
+      !isSyntheticSubId(existingBlocking.dodo_subscription_id) &&
+      isRealUpstreamDodoSubId(existingBlocking.dodo_subscription_id),
     );
     if (hasActiveUpstream) {
       const outcome = await changeSubscriptionPlan(c.env, c.get("requestId"), {

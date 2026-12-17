@@ -1,4 +1,4 @@
-import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
+import { flagOn, isId, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import {
   cancelDodoSubscriptionImmediate,
@@ -9,7 +9,7 @@ import {
 } from "./billing-service";
 import { isGatewayBearerToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { configuredOrigin } from "./http-guard";
-import { resolveHttpPrincipal } from "./http-principal";
+import { isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -93,6 +93,7 @@ export async function executeOrgDeletion(
       | "ARTIFACTS"
       | "DOMAIN_EVENTS"
       | "ENV"
+      | "BILLING_ENABLED"
       | "DODO_API_BASE"
       | "DODO_PAYMENTS_API_BASE"
       | "DODO_PAYMENTS_API_KEY"
@@ -169,11 +170,57 @@ export async function executeOrgDeletion(
     .bind(orgId)
     .all<{ dodo_subscription_id: string }>();
 
+  const realActiveSubIds = (activeSubsRes.results ?? [])
+    .map((row) => row.dodo_subscription_id)
+    .filter((subId) => isRealUpstreamDodoSubId(subId));
   const hasDodoApiKey = Boolean(env?.DODO_PAYMENTS_API_KEY?.trim());
-  if (hasDodoApiKey) {
-    for (const row of activeSubsRes.results ?? []) {
-      const subId = row.dodo_subscription_id;
-      if (!isRealUpstreamDodoSubId(subId)) continue;
+  const mustCancelUpstream = flagOn(env?.BILLING_ENABLED) || isDeployedEnv(env?.ENV);
+
+  if (realActiveSubIds.length > 0 && !hasDodoApiKey && mustCancelUpstream) {
+    const placeholders = realActiveSubIds.map(() => "?").join(", ");
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE organizations
+           SET deletion_status = 'deletion_retry_pending', updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(nowIso, orgId),
+      db
+        .prepare(
+          `UPDATE billing_subscriptions
+           SET dodo_cancel_pending = 1, updated_at = ?
+           WHERE org_id = ? AND dodo_subscription_id IN (${placeholders})`,
+        )
+        .bind(nowIso, orgId, ...realActiveSubIds),
+    ]);
+    for (const subId of realActiveSubIds) {
+      await enqueueDomainQueueMessage(env, {
+        kind: "v12_dodo_cancel_retry",
+        org_id: orgId,
+        dodo_subscription_id: subId,
+      });
+    }
+    console.warn(
+      JSON.stringify({
+        event: "org_deletion.dodo_cancel_unconfigured",
+        org_id: orgId,
+        subscription_count: realActiveSubIds.length,
+      }),
+    );
+    return {
+      ok: false,
+      status: 503,
+      code: "DODO_CANCEL_FAILED",
+      deletion_status: "deletion_retry_pending",
+      message:
+        "Billing provider API key is missing; cannot cancel active billing subscription before deleting organization.",
+    };
+  }
+
+  if (hasDodoApiKey && realActiveSubIds.length > 0) {
+    const failedSubIds: string[] = [];
+    for (const subId of realActiveSubIds) {
       const cancelRes = await cancelDodoSubscriptionImmediate(
         env,
         orgId,
@@ -181,27 +228,7 @@ export async function executeOrgDeletion(
         `org-delete-cancel:${orgId}:${subId}`,
       );
       if (!cancelRes.ok) {
-        await db.batch([
-          db
-            .prepare(
-              `UPDATE organizations
-               SET deletion_status = 'deletion_retry_pending', updated_at = ?
-               WHERE id = ?`,
-            )
-            .bind(nowIso, orgId),
-          db
-            .prepare(
-              `UPDATE billing_subscriptions
-               SET dodo_cancel_pending = 1, updated_at = ?
-               WHERE org_id = ?`,
-            )
-            .bind(nowIso, orgId),
-        ]);
-        await enqueueDomainQueueMessage(env, {
-          kind: "v12_dodo_cancel_retry",
-          org_id: orgId,
-          dodo_subscription_id: subId,
-        });
+        failedSubIds.push(subId);
         console.warn(
           JSON.stringify({
             event: "org_deletion.dodo_cancel_failed",
@@ -210,14 +237,7 @@ export async function executeOrgDeletion(
             status: cancelRes.status,
           }),
         );
-        return {
-          ok: false,
-          status: 503,
-          code: "DODO_CANCEL_FAILED",
-          deletion_status: "deletion_retry_pending",
-          message:
-            "Could not cancel active billing subscription before deleting organization; deletion deferred for retry.",
-        };
+        continue;
       }
       await db
         .prepare(
@@ -227,6 +247,40 @@ export async function executeOrgDeletion(
         )
         .bind(nowIso, subId, orgId)
         .run();
+    }
+    if (failedSubIds.length > 0) {
+      const placeholders = failedSubIds.map(() => "?").join(", ");
+      await db.batch([
+        db
+          .prepare(
+            `UPDATE organizations
+             SET deletion_status = 'deletion_retry_pending', updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(nowIso, orgId),
+        db
+          .prepare(
+            `UPDATE billing_subscriptions
+             SET dodo_cancel_pending = 1, updated_at = ?
+             WHERE org_id = ? AND dodo_subscription_id IN (${placeholders})`,
+          )
+          .bind(nowIso, orgId, ...failedSubIds),
+      ]);
+      for (const subId of failedSubIds) {
+        await enqueueDomainQueueMessage(env, {
+          kind: "v12_dodo_cancel_retry",
+          org_id: orgId,
+          dodo_subscription_id: subId,
+        });
+      }
+      return {
+        ok: false,
+        status: 503,
+        code: "DODO_CANCEL_FAILED",
+        deletion_status: "deletion_retry_pending",
+        message:
+          "Could not cancel active billing subscription before deleting organization; deletion deferred for retry.",
+      };
     }
   }
 
@@ -901,7 +955,9 @@ async function requireOrgOwner(
         cookieHeader: c.req.header("cookie"),
         method: c.req.method,
         csrfHeader: c.req.header("x-csrf-token"),
+        request: c.req.raw,
       },
+      c.req.raw,
     );
     if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
       const status: ErrorStatus =

@@ -270,6 +270,12 @@ CREATE INDEX IF NOT EXISTS idx_billing_subs_status_grace
 CREATE INDEX IF NOT EXISTS idx_billing_subs_cancel_pending
   ON billing_subscriptions(dodo_cancel_pending);
 
+-- Backfill trial_used_at on pre-existing v1-only billing_subscriptions rows that had a trial (BE-L5).
+UPDATE billing_subscriptions
+SET trial_used_at = COALESCE(trial_used_at, created_at, updated_at)
+WHERE trial_used_at IS NULL
+  AND (lower(provider_status) = 'trialing' OR trial_ends_at IS NOT NULL);
+
 -- 2. organizations: anti-trial-abuse, referral attribution, and org deletion retry tracking.
 ALTER TABLE organizations ADD COLUMN trial_used_at TEXT;
 ALTER TABLE organizations ADD COLUMN referred_by_code TEXT;
@@ -289,6 +295,21 @@ WHERE trial_used_at IS NULL
     FROM w7_billing_subscriptions_v2 v2
     WHERE v2.org_id = organizations.id
       AND v2.trial_started_at IS NOT NULL
+  );
+
+UPDATE organizations
+SET trial_used_at = (
+  SELECT MIN(COALESCE(bs.trial_used_at, bs.created_at, bs.updated_at))
+  FROM billing_subscriptions bs
+  WHERE bs.org_id = organizations.id
+    AND (lower(bs.provider_status) = 'trialing' OR bs.trial_ends_at IS NOT NULL)
+)
+WHERE trial_used_at IS NULL
+  AND EXISTS (
+    SELECT 1
+    FROM billing_subscriptions bs
+    WHERE bs.org_id = organizations.id
+      AND (lower(bs.provider_status) = 'trialing' OR bs.trial_ends_at IS NOT NULL)
   );
 
 -- 3. human_users: anti-trial-abuse and latest accepted legal versions.
@@ -312,6 +333,23 @@ WHERE trial_used_at IS NULL
     JOIN organizations o ON o.id = v2.org_id
     WHERE o.created_by_user_id = human_users.id
       AND v2.trial_started_at IS NOT NULL
+  );
+
+UPDATE human_users
+SET trial_used_at = (
+  SELECT MIN(COALESCE(bs.trial_used_at, bs.created_at, bs.updated_at))
+  FROM billing_subscriptions bs
+  LEFT JOIN organizations o ON o.id = bs.org_id
+  WHERE (bs.user_id = human_users.id OR o.created_by_user_id = human_users.id)
+    AND (lower(bs.provider_status) = 'trialing' OR bs.trial_ends_at IS NOT NULL)
+)
+WHERE trial_used_at IS NULL
+  AND EXISTS (
+    SELECT 1
+    FROM billing_subscriptions bs
+    LEFT JOIN organizations o ON o.id = bs.org_id
+    WHERE (bs.user_id = human_users.id OR o.created_by_user_id = human_users.id)
+      AND (lower(bs.provider_status) = 'trialing' OR bs.trial_ends_at IS NOT NULL)
   );
 
 -- 4. user_legal_consents: immutable acceptance log per user/org.
@@ -342,7 +380,7 @@ CREATE TABLE w7_billing_invoices_v12_new (
   billing_interval TEXT NOT NULL CHECK (billing_interval IN ('monthly', 'yearly')),
   seat_quantity INTEGER NOT NULL CHECK (seat_quantity >= 1),
   amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
-  currency TEXT NOT NULL DEFAULT 'USD' CHECK (currency = 'USD'),
+  currency TEXT NOT NULL DEFAULT 'USD' CHECK (length(currency) = 3 AND currency = upper(currency)),
   status TEXT NOT NULL CHECK (status IN (
     'pending', 'processing', 'trialing', 'paid', 'failed', 'payment_failed',
     'dunning', 'refunded', 'partially_refunded', 'cancelled', 'canceled', 'disputed'

@@ -1,4 +1,4 @@
-import { flagOn, isId, sha256Hex, type BillingInterval } from "@ai-company/domain";
+import { PLANS, flagOn, isId, sha256Hex, type BillingInterval } from "@ai-company/domain";
 import type { Context } from "hono";
 import { TEAM_MAX_SEATS, TEAM_MIN_SEATS } from "./billing-plans";
 import {
@@ -12,7 +12,9 @@ import {
   getOrgBillingHistory,
   getPrimarySubscriptionRow,
   getSubscriptionByDodoId,
+  isRealUpstreamDodoSubId,
   isRowCurrentlyEntitled,
+  isSyntheticSubId,
   listOrgSubscriptions,
   normalizeRowInterval,
   normalizeRowSeats,
@@ -34,15 +36,19 @@ import {
 } from "./billing-service";
 import { graceUntil } from "./entitlements";
 import { randomHex } from "./gateway-auth";
+import { configuredOrigin } from "./http-guard";
+import { limitedBody } from "./platform-control";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { resolveW7HumanRole } from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
 
-const MAX_WEBHOOK_BODY = 128_000;
+const MAX_WEBHOOK_BODY = 256 * 1024;
+const STALE_WEBHOOK_CLAIM_MS = 5 * 60_000;
 const WEBHOOK_TOLERANCE_SECONDS = 300;
 const EVENT_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
 
 export const SUBSCRIPTION_EVENTS = new Set([
   "subscription.created",
@@ -238,12 +244,97 @@ function eventProcessedStatement(
     .bind(eventId, type, digest, nowIso, nowIso, errorCode);
 }
 
-async function releaseWebhookClaim(db: D1Database, eventId: string): Promise<void> {
-  await db
-    .prepare(`DELETE FROM billing_webhook_events WHERE dodo_event_id = ?`)
-    .bind(eventId)
-    .run()
-    .catch(() => {});
+export function formatMinorUnits(minorUnits: number, currency = "USD"): string {
+  const code = ISO_CURRENCY_RE.test(currency) ? currency : "USD";
+  const safeMinor = Number.isFinite(minorUnits) ? minorUnits : 0;
+  try {
+    const fmt = new Intl.NumberFormat("en-US", { style: "currency", currency: code });
+    const digits = fmt.resolvedOptions().maximumFractionDigits ?? 2;
+    const major = safeMinor / 10 ** digits;
+    return fmt.format(Object.is(major, -0) ? 0 : major);
+  } catch {
+    const major = (safeMinor / 100).toFixed(2);
+    return code === "USD" ? `$${major}` : `${code} ${major}`;
+  }
+}
+
+function planDisplayName(tier: ExtendedPlanTier, planCode: string): string {
+  if (tier === "free" || tier === "pro" || tier === "team") {
+    return PLANS[tier].name;
+  }
+  if (tier === "business") return "Business";
+  if (tier === "enterprise") return "Enterprise";
+  return planCode;
+}
+
+function normalizedIsoSql(column: string): string {
+  return `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ${column}), ${column})`;
+}
+
+/**
+ * Equal-timestamp tie-breaker rank (BE-H3):
+ * - pending / pristine free = 0 (never blocks same-second activation)
+ * - trialing = 1
+ * - active / past_due / dunning / disputed = 2 (allows active <-> past_due/on_hold recovery at same second)
+ * - canceled / refunded = 3 (terminal)
+ */
+function subscriptionStatusRankSql(alias: string): string {
+  return `(CASE
+    WHEN ${alias}.status IN ('canceled', 'cancelled', 'refunded') THEN 3
+    WHEN ${alias}.status = 'pending' THEN 0
+    WHEN ${alias}.status IN ('past_due', 'dunning', 'active', 'disputed') THEN 2
+    WHEN ${alias}.status = 'trialing' THEN 1
+    WHEN ${alias}.entitlement_status = 'revoked' AND ${alias}.status != 'free' THEN 3
+    WHEN ${alias}.entitlement_status = 'grace' THEN 2
+    WHEN ${alias}.entitlement_status = 'active' AND lower(${alias}.provider_status) = 'trialing' THEN 1
+    WHEN ${alias}.entitlement_status = 'active' THEN 2
+    ELSE 0
+  END)`;
+}
+
+function supersedeAdminSyntheticSubsStmt(
+  db: D1Database,
+  orgId: string,
+  realSubId: string,
+  nowIso: string,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE billing_subscriptions
+       SET status = 'canceled',
+           provider_status = 'superseded',
+           entitlement_status = 'revoked',
+           cancel_at_period_end = 0,
+           grace_until = NULL,
+           updated_at = ?
+       WHERE org_id = ?
+         AND (dodo_subscription_id LIKE 'admin_trial:%' OR dodo_subscription_id LIKE 'admin_override:%')
+         AND dodo_subscription_id != ?
+         AND (status != 'canceled' OR provider_status != 'superseded' OR entitlement_status != 'revoked')
+         AND EXISTS (
+           SELECT 1 FROM billing_subscriptions cur
+           WHERE cur.dodo_subscription_id = ?
+             AND cur.org_id = ?
+             AND cur.status IN ('active', 'trialing')
+         )`,
+    )
+    .bind(nowIso, orgId, realSubId, realSubId, orgId);
+}
+
+async function releaseWebhookClaim(
+  db: D1Database,
+  eventId: string,
+  receivedAt?: string,
+): Promise<void> {
+  const stmt = receivedAt
+    ? db
+        .prepare(
+          `DELETE FROM billing_webhook_events
+           WHERE dodo_event_id = ? AND status = 'received' AND received_at = ?`,
+        )
+        .bind(eventId, receivedAt)
+    : db.prepare(`DELETE FROM billing_webhook_events WHERE dodo_event_id = ?`).bind(eventId);
+  await stmt.run().catch(() => {});
 }
 
 async function markWebhookProcessed(
@@ -301,6 +392,9 @@ function extractInvoiceFields(
   const seatQuantity =
     metaSeats && metaSeats >= 1 ? Math.min(metaSeats, TEAM_MAX_SEATS) : fallbackSeats;
 
+  const rawCurrency = str(data.currency, 8)?.toUpperCase() ?? "";
+  const currency = ISO_CURRENCY_RE.test(rawCurrency) ? rawCurrency : "USD";
+
   return {
     paymentId,
     explicitInvoiceId,
@@ -308,7 +402,7 @@ function extractInvoiceFields(
     totalCents,
     taxCents,
     subtotalCents,
-    currency: "USD" as const,
+    currency,
     receiptUrl,
     invoicePdfUrl,
     lineItemsJson,
@@ -354,6 +448,7 @@ async function upsertInvoiceByPayment(
     subtotalCents: number;
     taxCents: number;
     totalCents: number;
+    currency: string;
     status: "paid" | "payment_failed" | "processing" | "cancelled";
     reason: string;
     trialEndsAt: string | null;
@@ -363,16 +458,37 @@ async function upsertInvoiceByPayment(
     lineItemsJson: string | null;
     nowIso: string;
   },
-): Promise<{ ok: true; invoiceId: string } | { ok: false; code: "ORG_INVOICE_MISMATCH" }> {
+): Promise<
+  | { ok: true; invoiceId: string; preservedPaid: boolean }
+  | { ok: false; code: "ORG_INVOICE_MISMATCH" }
+> {
   const existing = await findInvoiceStrictly(db, input.paymentId, input.dodoInvoiceId);
   if (existing) {
     if (existing.org_id !== input.orgId) {
       return { ok: false, code: "ORG_INVOICE_MISMATCH" };
     }
-    const nextStatus =
-      existing.status === "refunded" || existing.refund_status === "succeeded"
-        ? existing.status
-        : input.status;
+    const existingTerminalProtected =
+      existing.status === "refunded" ||
+      existing.status === "partially_refunded" ||
+      existing.status === "disputed" ||
+      existing.refund_status === "succeeded";
+    const isDowngradeFromPaid =
+      existing.status === "paid" &&
+      (input.status === "processing" ||
+        input.status === "payment_failed" ||
+        input.status === "cancelled");
+    const preserveExisting = existingTerminalProtected || isDowngradeFromPaid;
+    const nextStatus = preserveExisting ? existing.status : input.status;
+    const nextAmountCents = preserveExisting ? existing.amount_cents : input.totalCents;
+    const nextSubtotalCents = preserveExisting
+      ? (existing.subtotal_cents ?? input.subtotalCents)
+      : input.subtotalCents;
+    const nextTaxCents = preserveExisting ? (existing.tax_cents ?? input.taxCents) : input.taxCents;
+    const nextTotalCents = preserveExisting
+      ? (existing.total_cents ?? input.totalCents)
+      : input.totalCents;
+    const nextCurrency = preserveExisting ? existing.currency || input.currency : input.currency;
+    const nextReason = preserveExisting ? existing.reason : input.reason;
     const nextInvoiceId =
       existing.dodo_invoice_id ??
       (input.dodoInvoiceId && input.dodoInvoiceId !== existing.dodo_invoice_id
@@ -390,6 +506,7 @@ async function upsertInvoiceByPayment(
              subtotal_cents = ?,
              tax_cents = ?,
              total_cents = ?,
+             currency = ?,
              status = ?,
              reason = ?,
              receipt_url = COALESCE(?, receipt_url),
@@ -405,12 +522,13 @@ async function upsertInvoiceByPayment(
         input.planCode,
         input.billingInterval,
         input.seatQuantity,
-        input.totalCents,
-        input.subtotalCents,
-        input.taxCents,
-        input.totalCents,
+        nextAmountCents,
+        nextSubtotalCents,
+        nextTaxCents,
+        nextTotalCents,
+        nextCurrency,
         nextStatus,
-        input.reason,
+        nextReason,
         input.receiptUrl,
         input.invoicePdfUrl,
         input.lineItemsJson,
@@ -420,7 +538,7 @@ async function upsertInvoiceByPayment(
         input.orgId,
       )
       .run();
-    return { ok: true, invoiceId: existing.id };
+    return { ok: true, invoiceId: existing.id, preservedPaid: preserveExisting };
   }
 
   const id = `inv_${randomHex(12)}`;
@@ -431,7 +549,7 @@ async function upsertInvoiceByPayment(
          amount_cents, subtotal_cents, tax_cents, total_cents, currency, status, reason,
          trial_ends_at, refundable_until, refunded_cents, refund_status, dispute_status,
          receipt_url, invoice_pdf_url, line_items_json, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, 0, 'none', 'none', ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'none', 'none', ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -445,6 +563,7 @@ async function upsertInvoiceByPayment(
       input.subtotalCents,
       input.taxCents,
       input.totalCents,
+      input.currency,
       input.status,
       input.reason,
       input.trialEndsAt,
@@ -456,7 +575,7 @@ async function upsertInvoiceByPayment(
       input.nowIso,
     )
     .run();
-  return { ok: true, invoiceId: id };
+  return { ok: true, invoiceId: id, preservedPaid: false };
 }
 
 function isStaleEvent(existing: BillingSubscriptionRow | null, eventAt: string): boolean {
@@ -484,8 +603,8 @@ export async function handleDodoWebhook(
     return c.json(billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."), 503);
   }
 
-  const raw = await c.req.text();
-  if (raw.length > MAX_WEBHOOK_BODY) {
+  const raw = await limitedBody(c.req.raw, MAX_WEBHOOK_BODY);
+  if (raw === null) {
     return c.json(
       billingErrorBody(requestId, "PAYLOAD_TOO_LARGE", "Webhook payload is too large."),
       413,
@@ -508,7 +627,9 @@ export async function handleDodoWebhook(
   }
 
   const digest = await sha256Hex(raw);
-  const receivedAt = new Date().toISOString();
+  const claimNowMs = Date.now();
+  const receivedAt = new Date(claimNowMs).toISOString();
+  const staleCutoff = new Date(claimNowMs - STALE_WEBHOOK_CLAIM_MS).toISOString();
   const claimed = await c.env.DB.prepare(
     `INSERT INTO billing_webhook_events (dodo_event_id, event_type, payload_sha256, received_at, status)
      VALUES (?, 'unknown', ?, ?, 'received')
@@ -517,9 +638,11 @@ export async function handleDodoWebhook(
        received_at = excluded.received_at,
        status = 'received',
        error_code = NULL
-     WHERE billing_webhook_events.status = 'failed'`,
+     WHERE billing_webhook_events.status = 'failed'
+        OR (billing_webhook_events.status = 'received'
+            AND ${normalizedIsoSql("billing_webhook_events.received_at")} < ?)`,
   )
-    .bind(eventId, digest, receivedAt)
+    .bind(eventId, digest, receivedAt, staleCutoff)
     .run();
 
   if ((claimed.meta.changes ?? 0) === 0) {
@@ -533,14 +656,14 @@ export async function handleDodoWebhook(
     try {
       parsed = JSON.parse(raw);
     } catch {
-      await releaseWebhookClaim(c.env.DB, eventId);
+      await releaseWebhookClaim(c.env.DB, eventId, receivedAt);
       return c.json(
         billingErrorBody(requestId, "MALFORMED_PAYLOAD", "Webhook payload is invalid JSON."),
         400,
       );
     }
     if (!isRecord(parsed)) {
-      await releaseWebhookClaim(c.env.DB, eventId);
+      await releaseWebhookClaim(c.env.DB, eventId, receivedAt);
       return c.json(
         billingErrorBody(requestId, "MALFORMED_PAYLOAD", "Webhook payload must be a JSON object."),
         400,
@@ -559,7 +682,7 @@ export async function handleDodoWebhook(
     );
   } catch (error) {
     // Delete the idempotency claim on unexpected/D1 errors so Dodo can safely retry.
-    await releaseWebhookClaim(c.env.DB, eventId);
+    await releaseWebhookClaim(c.env.DB, eventId, receivedAt);
     console.error(
       JSON.stringify({
         event: "billing.webhook_error",
@@ -575,7 +698,7 @@ export async function handleDodoWebhook(
   }
 
   if (outcome.releaseClaim) {
-    await releaseWebhookClaim(c.env.DB, eventId);
+    await releaseWebhookClaim(c.env.DB, eventId, receivedAt);
   }
   if (outcome.error) {
     console.warn(
@@ -833,12 +956,30 @@ async function handleSubscriptionEvent(ctx: {
     );
   }
 
-  const verifiedUser = await resolveAndVerifyOrgUser(env, orgId, metadata.user_id, reject);
-  if (!verifiedUser.ok) return verifiedUser.outcome;
-  const userId = existingBySubId?.user_id ?? verifiedUser.userId;
-  const ownerUserId = verifiedUser.ownerUserId;
+  // BE-H5: Only enforce resolveAndVerifyOrgUser when creating/binding a previously unknown
+  // subscription or changing org binding; lifecycle updates on an already-verified subscription
+  // must keep succeeding even if the original checkout actor later left or lost billing role.
+  let userId: string;
+  let ownerUserId: string;
+  if (existingBySubId && existingBySubId.org_id === orgId) {
+    const org = await env.DB.prepare(
+      `SELECT created_by_user_id FROM organizations WHERE id = ? LIMIT 1`,
+    )
+      .bind(orgId)
+      .first<{ created_by_user_id: string }>();
+    if (!org) {
+      return reject("UNKNOWN_ORG", "Organization was not found.", 422);
+    }
+    userId = existingBySubId.user_id;
+    ownerUserId = org.created_by_user_id;
+  } else {
+    const verifiedUser = await resolveAndVerifyOrgUser(env, orgId, metadata.user_id, reject);
+    if (!verifiedUser.ok) return verifiedUser.outcome;
+    userId = existingBySubId?.user_id ?? verifiedUser.userId;
+    ownerUserId = verifiedUser.ownerUserId;
+  }
 
-  // Prevent a different active/past_due subscription from hijacking an org's locked subscription.
+  // Prevent a different active/past_due/disputed subscription from hijacking an org's locked subscription.
   const canLockOrg =
     type === "subscription.created" ||
     type === "subscription.active" ||
@@ -849,9 +990,12 @@ async function handleSubscriptionEvent(ctx: {
     const orgSubs = await listOrgSubscriptions(env.DB, orgId);
     const conflict = orgSubs.find((row) => {
       if (row.dodo_subscription_id === subId) return false;
-      if (row.dodo_subscription_id.startsWith("legacy_v2:")) return false;
+      if (isSyntheticSubId(row.dodo_subscription_id)) return false;
       const st = normalizeUnifiedStatus(row);
-      return (st === "active" || st === "past_due") && isRowCurrentlyEntitled(row, now);
+      return (
+        (st === "active" || st === "past_due" || st === "disputed") &&
+        isRowCurrentlyEntitled(row, now)
+      );
     });
     if (conflict) {
       return reject(
@@ -933,7 +1077,8 @@ async function handleSubscriptionEvent(ctx: {
     getOrgBillingHistory(env.DB, orgId),
     env.DB.prepare(
       `SELECT MIN(created_at) AS first_paid FROM w7_billing_invoices
-       WHERE org_id = ? AND status IN ('paid', 'partially_refunded', 'disputed', 'refunded')`,
+       WHERE org_id = ? AND status IN ('paid', 'partially_refunded', 'disputed', 'refunded')
+         AND COALESCE(total_cents, amount_cents) > 0`,
     )
       .bind(orgId)
       .first<{ first_paid: string | null }>(),
@@ -1169,11 +1314,13 @@ async function handleSubscriptionEvent(ctx: {
        pending_plan_change_json = excluded.pending_plan_change_json,
        referred_by_code = COALESCE(billing_subscriptions.referred_by_code, excluded.referred_by_code)
      WHERE billing_subscriptions.org_id IS excluded.org_id
+       AND billing_subscriptions.status != 'refunded'
+       AND lower(COALESCE(billing_subscriptions.refund_status, 'none')) != 'succeeded'
+       AND lower(COALESCE(billing_subscriptions.dispute_status, 'none')) != 'lost'
        AND (billing_subscriptions.last_event_at IS NULL
-            OR excluded.last_event_at > billing_subscriptions.last_event_at
-            OR (excluded.last_event_at = billing_subscriptions.last_event_at
-                AND (CASE excluded.entitlement_status WHEN 'revoked' THEN 3 WHEN 'grace' THEN 2 ELSE 1 END)
-                  >= (CASE billing_subscriptions.entitlement_status WHEN 'revoked' THEN 3 WHEN 'grace' THEN 2 ELSE 1 END)))`,
+            OR excluded.last_event_at > ${normalizedIsoSql("billing_subscriptions.last_event_at")}
+            OR (excluded.last_event_at = ${normalizedIsoSql("billing_subscriptions.last_event_at")}
+                AND ${subscriptionStatusRankSql("excluded")} >= ${subscriptionStatusRankSql("billing_subscriptions")}))`,
   ).bind(
     subId,
     userId,
@@ -1211,12 +1358,27 @@ async function handleSubscriptionEvent(ctx: {
   if (markTrialUsed) {
     batchStmts.push(
       env.DB.prepare(
-        `UPDATE organizations SET trial_used_at = COALESCE(trial_used_at, ?) WHERE id = ?`,
-      ).bind(nowIso, orgId),
+        `UPDATE organizations
+         SET trial_used_at = COALESCE(trial_used_at, ?)
+         WHERE id = ?
+           AND EXISTS (
+             SELECT 1 FROM billing_subscriptions cur
+             WHERE cur.dodo_subscription_id = ? AND cur.org_id = ? AND cur.status = 'trialing'
+           )`,
+      ).bind(nowIso, orgId, subId, orgId),
       env.DB.prepare(
-        `UPDATE human_users SET trial_used_at = COALESCE(trial_used_at, ?) WHERE id = ?`,
-      ).bind(nowIso, ownerUserId),
+        `UPDATE human_users
+         SET trial_used_at = COALESCE(trial_used_at, ?)
+         WHERE id = ?
+           AND EXISTS (
+             SELECT 1 FROM billing_subscriptions cur
+             WHERE cur.dodo_subscription_id = ? AND cur.org_id = ? AND cur.status = 'trialing'
+           )`,
+      ).bind(nowIso, ownerUserId, subId, orgId),
     );
+  }
+  if (isRealUpstreamDodoSubId(subId) && (nextStatus === "active" || nextStatus === "trialing")) {
+    batchStmts.push(supersedeAdminSyntheticSubsStmt(env.DB, orgId, subId, nowIso));
   }
 
   const results = await env.DB.batch(batchStmts);
@@ -1343,6 +1505,7 @@ async function handlePaymentEvent(ctx: {
   const firstPaidAnchor = history.firstPaidAt ?? sub?.first_paid_at ?? nowIso;
   const refundableUntil =
     type === "payment.succeeded" &&
+    invFields.totalCents > 0 &&
     !history.hasPriorRefund &&
     Number.isFinite(Date.parse(firstPaidAnchor))
       ? new Date(Date.parse(firstPaidAnchor) + REFUND_WINDOW_DAYS * DAY_MS).toISOString()
@@ -1367,6 +1530,7 @@ async function handlePaymentEvent(ctx: {
     subtotalCents: invFields.subtotalCents,
     taxCents: invFields.taxCents,
     totalCents: invFields.totalCents,
+    currency: invFields.currency,
     status: targetInvoiceStatus,
     reason: type.replace(".", "_"),
     trialEndsAt: sub?.trial_ends_at ?? null,
@@ -1388,68 +1552,139 @@ async function handlePaymentEvent(ctx: {
 
   const matchesSub = sub && (!subId || sub.dodo_subscription_id === subId);
   const subStatus = matchesSub ? normalizeUnifiedStatus(sub) : null;
-  const isTerminalStale =
-    matchesSub &&
-    (subStatus === "canceled" || subStatus === "refunded") &&
-    isStaleEvent(sub, eventAt);
+  const subRefundStatus = matchesSub ? (sub.refund_status || "none").toLowerCase() : "none";
+  const subDisputeStatus = matchesSub ? (sub.dispute_status || "none").toLowerCase() : "none";
+  const isSubTerminalLocked =
+    subStatus === "refunded" || subRefundStatus === "succeeded" || subDisputeStatus === "lost";
+  let isStale = Boolean(matchesSub && isStaleEvent(sub, eventAt));
+  const webOrigin = (configuredOrigin(env) ?? "https://console.kumiro.dev").replace(/\/+$/, "");
 
   if (type === "payment.succeeded") {
-    if (matchesSub && !isTerminalStale) {
-      const shouldActivate =
-        subStatus === "trialing" || subStatus === "past_due" || subStatus === "pending";
-      recoveredFromDunning = subStatus === "past_due";
-      nextSubStatus = shouldActivate ? "active" : subStatus;
-      const nextPeriodEnd =
-        parseIsoTimestamp(data.next_billing_date) ??
-        parseIsoTimestamp(data.current_period_end) ??
-        sub.current_period_end;
-      if (shouldActivate) {
-        await env.DB.prepare(
-          `UPDATE billing_subscriptions
-           SET status = 'active',
-               provider_status = 'active',
-               entitlement_status = 'active',
-               first_paid_at = COALESCE(first_paid_at, ?),
-               grace_until = NULL,
-               dunning_attempt = 0,
-               next_retry_at = NULL,
-               current_period_end = COALESCE(?, current_period_end),
-               dodo_customer_id = COALESCE(?, dodo_customer_id),
-               last_event_at = ?,
-               updated_at = ?
-           WHERE dodo_subscription_id = ? AND org_id = ?`,
-        )
-          .bind(nowIso, nextPeriodEnd, customerId, eventAt, nowIso, sub.dodo_subscription_id, orgId)
-          .run();
+    if (matchesSub && !isStale && !isSubTerminalLocked) {
+      if (invFields.totalCents > 0) {
+        const shouldActivate =
+          subStatus === "trialing" || subStatus === "past_due" || subStatus === "pending";
+        if (shouldActivate) {
+          const nextPeriodEnd =
+            parseIsoTimestamp(data.next_billing_date) ??
+            parseIsoTimestamp(data.current_period_end) ??
+            sub.current_period_end;
+          const upd = await env.DB.prepare(
+            `UPDATE billing_subscriptions
+             SET status = 'active',
+                 provider_status = 'active',
+                 entitlement_status = 'active',
+                 first_paid_at = COALESCE(first_paid_at, ?),
+                 grace_until = NULL,
+                 dunning_attempt = 0,
+                 next_retry_at = NULL,
+                 current_period_end = COALESCE(?, current_period_end),
+                 dodo_customer_id = COALESCE(?, dodo_customer_id),
+                 last_event_at = ?,
+                 updated_at = ?
+             WHERE dodo_subscription_id = ? AND org_id = ?
+               AND status != 'refunded'
+               AND lower(COALESCE(refund_status, 'none')) != 'succeeded'
+               AND lower(COALESCE(dispute_status, 'none')) != 'lost'
+               AND (last_event_at IS NULL OR ${normalizedIsoSql("last_event_at")} <= ?)`,
+          )
+            .bind(
+              nowIso,
+              nextPeriodEnd,
+              customerId,
+              eventAt,
+              nowIso,
+              sub.dodo_subscription_id,
+              orgId,
+              eventAt,
+            )
+            .run();
+          if ((upd.meta.changes ?? 0) > 0) {
+            recoveredFromDunning = subStatus === "past_due";
+            nextSubStatus = "active";
+            if (isRealUpstreamDodoSubId(sub.dodo_subscription_id)) {
+              await supersedeAdminSyntheticSubsStmt(
+                env.DB,
+                orgId,
+                sub.dodo_subscription_id,
+                nowIso,
+              ).run();
+            }
+            notifyBillingStateMutated(env.DB, orgId);
+          } else {
+            isStale = true;
+            nextSubStatus = subStatus;
+          }
+        } else if (subStatus !== "canceled") {
+          const upd = await env.DB.prepare(
+            `UPDATE billing_subscriptions
+             SET first_paid_at = COALESCE(first_paid_at, ?),
+                 dodo_customer_id = COALESCE(?, dodo_customer_id),
+                 last_event_at = ?,
+                 updated_at = ?
+             WHERE dodo_subscription_id = ? AND org_id = ?
+               AND status != 'refunded'
+               AND lower(COALESCE(refund_status, 'none')) != 'succeeded'
+               AND lower(COALESCE(dispute_status, 'none')) != 'lost'
+               AND (last_event_at IS NULL OR ${normalizedIsoSql("last_event_at")} <= ?)`,
+          )
+            .bind(nowIso, customerId, eventAt, nowIso, sub.dodo_subscription_id, orgId, eventAt)
+            .run();
+          nextSubStatus = subStatus;
+          if ((upd.meta.changes ?? 0) > 0) {
+            notifyBillingStateMutated(env.DB, orgId);
+          } else {
+            isStale = true;
+          }
+        } else {
+          nextSubStatus = subStatus;
+          if (customerId) {
+            await env.DB.prepare(
+              `UPDATE billing_subscriptions
+               SET dodo_customer_id = COALESCE(?, dodo_customer_id), updated_at = ?
+               WHERE dodo_subscription_id = ? AND org_id = ?`,
+            )
+              .bind(customerId, nowIso, sub.dodo_subscription_id, orgId)
+              .run();
+          }
+        }
       } else {
-        await env.DB.prepare(
-          `UPDATE billing_subscriptions
-           SET first_paid_at = COALESCE(first_paid_at, ?),
-               dodo_customer_id = COALESCE(?, dodo_customer_id),
-               updated_at = ?
-           WHERE dodo_subscription_id = ? AND org_id = ?`,
-        )
-          .bind(nowIso, customerId, nowIso, sub.dodo_subscription_id, orgId)
-          .run();
+        // $0 trial authorization: keep trialing/pending status untouched and do NOT stamp first_paid_at.
+        nextSubStatus = subStatus;
+        if (customerId) {
+          await env.DB.prepare(
+            `UPDATE billing_subscriptions
+             SET dodo_customer_id = COALESCE(?, dodo_customer_id), updated_at = ?
+             WHERE dodo_subscription_id = ? AND org_id = ?`,
+          )
+            .bind(customerId, nowIso, sub.dodo_subscription_id, orgId)
+            .run();
+        }
       }
-      notifyBillingStateMutated(env.DB, orgId);
+    } else if (matchesSub) {
+      nextSubStatus = subStatus;
     }
 
-    // Promote referral attribution to 'paid' if a referral row exists for this org.
-    await env.DB.prepare(
-      `UPDATE w7_referral_attributions
-       SET stage = 'paid', updated_at = ?
-       WHERE referred_org_id = ? AND stage != 'paid'`,
-    )
-      .bind(nowIso, orgId)
-      .run()
-      .catch(() => {});
+    if (invFields.totalCents > 0) {
+      // Promote referral attribution to 'paid' if a referral row exists for this org.
+      await env.DB.prepare(
+        `UPDATE w7_referral_attributions
+         SET stage = 'paid', updated_at = ?
+         WHERE referred_org_id = ? AND stage != 'paid'`,
+      )
+        .bind(nowIso, orgId)
+        .run()
+        .catch(() => {});
+    }
 
-    await markWebhookProcessed(env.DB, eventId, type, digest, null);
+    await markWebhookProcessed(env.DB, eventId, type, digest, isStale ? "STALE_EVENT" : null);
 
     const ownerContact = await resolveOrgOwnerContact(env.DB, orgId);
     const toEmail = ownerContact.email ?? extractCustomerEmail(data);
     if (toEmail) {
+      const invoiceDate = /^\d{4}-\d{2}-\d{2}/.test(eventAt)
+        ? eventAt.slice(0, 10)
+        : nowIso.slice(0, 10);
       await enqueueDomainQueueMessage(env, {
         kind: "v12_system_email",
         org_id: orgId,
@@ -1463,7 +1698,12 @@ async function handlePaymentEvent(ctx: {
           total_cents: invFields.totalCents,
           tax_cents: invFields.taxCents,
           subtotal_cents: invFields.subtotalCents,
-          currency: "USD",
+          currency: invFields.currency,
+          amount_display: formatMinorUnits(invFields.totalCents, invFields.currency),
+          tax_display: formatMinorUnits(invFields.taxCents, invFields.currency),
+          subtotal_display: formatMinorUnits(invFields.subtotalCents, invFields.currency),
+          invoice_date: invoiceDate,
+          plan_name: planDisplayName(fallbackTier, invoicePlanCode),
           receipt_url: invFields.receiptUrl,
           invoice_pdf_url: invFields.invoicePdfUrl,
           plan_code: invoicePlanCode,
@@ -1471,21 +1711,47 @@ async function handlePaymentEvent(ctx: {
       });
     }
   } else if (type === "payment.failed") {
-    if (matchesSub && !isTerminalStale) {
-      nextDunningAttempt = Number(sub.dunning_attempt ?? 0) + 1;
-      const retryHours = Math.min(72, 24 * nextDunningAttempt);
-      nextRetryAt =
+    const knownFirstPaidAt = sub?.first_paid_at ?? history.firstPaidAt ?? null;
+    const isExcludedStatus =
+      subStatus === null ||
+      subStatus === "free" ||
+      subStatus === "pending" ||
+      subStatus === "canceled" ||
+      subStatus === "refunded" ||
+      subStatus === "disputed";
+    const everPaidOrActive = Boolean(
+      matchesSub &&
+      (knownFirstPaidAt ||
+        subStatus === "active" ||
+        subStatus === "trialing" ||
+        subStatus === "past_due" ||
+        sub.entitlement_status === "active" ||
+        sub.entitlement_status === "grace"),
+    );
+    const canTransitionToPastDue = Boolean(
+      matchesSub &&
+      !isStale &&
+      !isSubTerminalLocked &&
+      !upserted.preservedPaid &&
+      !isExcludedStatus &&
+      normalizeRowTier(sub) !== "free" &&
+      everPaidOrActive,
+    );
+    let transitionedToPastDue = false;
+    if (canTransitionToPastDue && sub) {
+      const candidateAttempt = Number(sub.dunning_attempt ?? 0) + 1;
+      const retryHours = Math.min(72, 24 * candidateAttempt);
+      const candidateRetryAt =
         parseIsoTimestamp(data.next_retry_at) ??
         new Date(now.getTime() + retryHours * 3_600_000).toISOString();
-      nextGraceUntil = sub.grace_until ?? graceUntil(now);
+      const candidateGraceUntil = sub.grace_until ?? graceUntil(now);
       const fallbackPeriodEnd =
         sub.current_period_end ??
         parseIsoTimestamp(data.current_period_end) ??
         sub.trial_ends_at ??
         nowIso;
-      nextSubStatus = "past_due";
 
-      await env.DB.prepare(
+      const upd = await env.DB.prepare(
         `UPDATE billing_subscriptions
          SET status = 'past_due',
              provider_status = 'past_due',
@@ -1495,45 +1761,68 @@ async function handlePaymentEvent(ctx: {
              grace_until = COALESCE(grace_until, ?),
              current_period_end = COALESCE(current_period_end, ?),
              dodo_customer_id = COALESCE(?, dodo_customer_id),
+             last_event_at = ?,
              updated_at = ?
-         WHERE dodo_subscription_id = ? AND org_id = ?`,
+         WHERE dodo_subscription_id = ? AND org_id = ?
+           AND status IN ('active', 'trialing', 'past_due', 'dunning')
+           AND lower(COALESCE(refund_status, 'none')) != 'succeeded'
+           AND lower(COALESCE(dispute_status, 'none')) != 'lost'
+           AND (last_event_at IS NULL OR ${normalizedIsoSql("last_event_at")} <= ?)`,
       )
         .bind(
-          nextDunningAttempt,
-          nextRetryAt,
-          nextGraceUntil,
+          candidateAttempt,
+          candidateRetryAt,
+          candidateGraceUntil,
           fallbackPeriodEnd,
           customerId,
+          eventAt,
           nowIso,
           sub.dodo_subscription_id,
           orgId,
+          eventAt,
         )
         .run();
-      notifyBillingStateMutated(env.DB, orgId);
+      if ((upd.meta.changes ?? 0) > 0) {
+        transitionedToPastDue = true;
+        nextDunningAttempt = candidateAttempt;
+        nextRetryAt = candidateRetryAt;
+        nextGraceUntil = candidateGraceUntil;
+        nextSubStatus = "past_due";
+        notifyBillingStateMutated(env.DB, orgId);
+      } else {
+        isStale = true;
+        nextSubStatus = subStatus;
+      }
+    } else {
+      nextSubStatus = subStatus;
     }
 
-    await markWebhookProcessed(env.DB, eventId, type, digest, null);
+    await markWebhookProcessed(env.DB, eventId, type, digest, isStale ? "STALE_EVENT" : null);
 
-    const ownerContact = await resolveOrgOwnerContact(env.DB, orgId);
-    const toEmail = ownerContact.email ?? extractCustomerEmail(data);
-    if (toEmail) {
-      await enqueueDomainQueueMessage(env, {
-        kind: "v12_system_email",
-        org_id: orgId,
-        template_code: "payment_failed_dunning",
-        to_email: toEmail,
-        locale: parseLocale(metadata.locale),
-        idempotency_key: `payment_failed_dunning:${orgId}:${invFields.paymentId ?? eventId}`,
-        vars: {
-          invoice_id: upserted.invoiceId,
-          payment_id: invFields.paymentId,
-          total_cents: invFields.totalCents,
-          currency: "USD",
-          dunning_attempt: nextDunningAttempt,
-          grace_until: nextGraceUntil,
-          next_retry_at: nextRetryAt,
-        },
-      });
+    if (transitionedToPastDue) {
+      const ownerContact = await resolveOrgOwnerContact(env.DB, orgId);
+      const toEmail = ownerContact.email ?? extractCustomerEmail(data);
+      if (toEmail) {
+        await enqueueDomainQueueMessage(env, {
+          kind: "v12_system_email",
+          org_id: orgId,
+          template_code: "payment_failed_dunning",
+          to_email: toEmail,
+          locale: parseLocale(metadata.locale),
+          idempotency_key: `payment_failed_dunning:${orgId}:${invFields.paymentId ?? eventId}`,
+          vars: {
+            invoice_id: upserted.invoiceId,
+            payment_id: invFields.paymentId,
+            total_cents: invFields.totalCents,
+            currency: invFields.currency,
+            attempt: nextDunningAttempt,
+            dunning_attempt: nextDunningAttempt,
+            grace_until: nextGraceUntil,
+            next_retry_at: nextRetryAt,
+            billing_url: `${webOrigin}/app/billing`,
+          },
+        });
+      }
     }
   } else {
     // payment.processing / payment.cancelled
@@ -1553,6 +1842,7 @@ async function handlePaymentEvent(ctx: {
       dodo_payment_id: invFields.paymentId,
       total_cents: invFields.totalCents,
       tax_cents: invFields.taxCents,
+      currency: invFields.currency,
       status: targetInvoiceStatus,
     },
   });
@@ -1567,8 +1857,9 @@ async function handlePaymentEvent(ctx: {
         type === "payment.succeeded"
           ? (nextSubStatus ?? "paid")
           : type === "payment.failed"
-            ? (nextSubStatus ?? "past_due")
+            ? (nextSubStatus ?? targetInvoiceStatus)
             : targetInvoiceStatus,
+      ...(isStale ? { stale: true } : {}),
       ...(type === "payment.succeeded" ? { recovered_from_dunning: recoveredFromDunning } : {}),
       ...(type === "payment.failed"
         ? {
@@ -1618,25 +1909,32 @@ async function handleRefundEvent(ctx: {
       nonNegInt(data.refund_amount) ??
       nonNegInt(data.total_amount) ??
       invoiceTotal;
+    const existingRefunded = Math.max(0, Number(invoice.refunded_cents ?? 0));
     const nextRefundedCents =
-      invoiceTotal > 0
-        ? Math.min(invoiceTotal, Math.max(Number(invoice.refunded_cents ?? 0), refundAmount))
-        : 0;
+      invoiceTotal > 0 ? Math.min(invoiceTotal, existingRefunded + refundAmount) : 0;
     const nextInvoiceStatus = nextRefundedCents >= invoiceTotal ? "refunded" : "partially_refunded";
+    const nextInvoiceRefundStatus = nextInvoiceStatus === "refunded" ? "succeeded" : "partial";
 
     const stmts: D1PreparedStatement[] = [
       env.DB.prepare(
         `UPDATE w7_billing_invoices
          SET refunded_cents = ?,
-             refund_status = 'succeeded',
+             refund_status = ?,
              status = ?,
              updated_at = ?
          WHERE id = ? AND org_id = ?`,
-      ).bind(nextRefundedCents, nextInvoiceStatus, nowIso, invoice.id, invoice.org_id),
+      ).bind(
+        nextRefundedCents,
+        nextInvoiceRefundStatus,
+        nextInvoiceStatus,
+        nowIso,
+        invoice.id,
+        invoice.org_id,
+      ),
       eventProcessedStatement(env.DB, eventId, type, digest, null),
     ];
 
-    if (subId) {
+    if (subId && nextInvoiceStatus === "refunded") {
       stmts.push(
         env.DB.prepare(
           `UPDATE billing_subscriptions
@@ -1651,27 +1949,6 @@ async function handleRefundEvent(ctx: {
                updated_at = ?
            WHERE dodo_subscription_id = ? AND org_id = ?`,
         ).bind(eventAt, nowIso, subId, invoice.org_id),
-      );
-    } else {
-      stmts.push(
-        env.DB.prepare(
-          `UPDATE billing_subscriptions
-           SET status = 'refunded',
-               provider_status = 'refunded',
-               entitlement_status = 'revoked',
-               refund_status = 'succeeded',
-               cancel_at_period_end = 0,
-               grace_until = NULL,
-               pending_plan_change_json = NULL,
-               last_event_at = ?,
-               updated_at = ?
-           WHERE dodo_subscription_id = (
-             SELECT dodo_subscription_id FROM billing_subscriptions
-             WHERE org_id = ?
-             ORDER BY updated_at DESC
-             LIMIT 1
-           )`,
-        ).bind(eventAt, nowIso, invoice.org_id),
       );
     }
 
@@ -1698,7 +1975,7 @@ async function handleRefundEvent(ctx: {
       body: {
         ok: true,
         event_type: type,
-        status: "refunded",
+        status: nextInvoiceStatus,
         invoice_id: invoice.id,
         refunded_cents: nextRefundedCents,
       },
@@ -1715,7 +1992,7 @@ async function handleRefundEvent(ctx: {
       env.DB.prepare(
         `UPDATE w7_billing_invoices
          SET refund_status = 'failed', updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND refund_status != 'succeeded'`,
       ).bind(nowIso, invoice.id),
     );
   }
@@ -1724,21 +2001,8 @@ async function handleRefundEvent(ctx: {
       env.DB.prepare(
         `UPDATE billing_subscriptions
          SET refund_status = 'failed', updated_at = ?
-         WHERE dodo_subscription_id = ? AND org_id = ?`,
+         WHERE dodo_subscription_id = ? AND org_id = ? AND refund_status != 'succeeded'`,
       ).bind(nowIso, subId, resolvedOrgId),
-    );
-  } else if (resolvedOrgId) {
-    stmts.push(
-      env.DB.prepare(
-        `UPDATE billing_subscriptions
-         SET refund_status = 'failed', updated_at = ?
-         WHERE dodo_subscription_id = (
-           SELECT dodo_subscription_id FROM billing_subscriptions
-           WHERE org_id = ?
-           ORDER BY updated_at DESC
-           LIMIT 1
-         )`,
-      ).bind(nowIso, resolvedOrgId),
     );
   }
 
@@ -1850,7 +2114,9 @@ async function handleDisputeEvent(ctx: {
                status = 'disputed',
                provider_status = 'disputed',
                updated_at = ?
-           WHERE dodo_subscription_id = ? AND org_id = ?`,
+           WHERE dodo_subscription_id = ? AND org_id = ?
+             AND status != 'refunded'
+             AND lower(COALESCE(dispute_status, 'none')) != 'lost'`,
         ).bind(nowIso, targetSub.dodo_subscription_id, orgId),
       );
     } else if (disputeStatus === "won" || disputeStatus === "cancelled") {
@@ -1862,7 +2128,9 @@ async function handleDisputeEvent(ctx: {
                provider_status = CASE WHEN status = 'disputed' THEN 'active' ELSE provider_status END,
                entitlement_status = CASE WHEN status = 'disputed' THEN 'active' ELSE entitlement_status END,
                updated_at = ?
-           WHERE dodo_subscription_id = ? AND org_id = ?`,
+           WHERE dodo_subscription_id = ? AND org_id = ?
+             AND status != 'refunded'
+             AND lower(COALESCE(dispute_status, 'none')) != 'lost'`,
         ).bind(disputeStatus, nowIso, targetSub.dodo_subscription_id, orgId),
       );
     } else {

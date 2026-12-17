@@ -190,12 +190,11 @@ function resolveRowStatus(row: SubscriptionRow, now: Date): EntitlementStatus | 
     effective = provider === "trialing" ? "trialing" : "active";
   } else if (unified === "past_due" || unified === "dunning") {
     effective = "grace";
-  } else if (
-    unified === "canceled" ||
-    unified === "cancelled" ||
-    unified === "disputed" ||
-    unified === "pending"
-  ) {
+  } else if (unified === "disputed") {
+    // 02_COMMERCIAL_AND_BILLING_SPEC.md:128: dispute.opened keeps entitlements active until dispute.lost.
+    if (legacy === "revoked") return null;
+    effective = legacy === "grace" ? "grace" : provider === "trialing" ? "trialing" : "active";
+  } else if (unified === "canceled" || unified === "cancelled" || unified === "pending") {
     if (
       (unified === "canceled" || unified === "cancelled") &&
       row.cancel_at_period_end === 1 &&
@@ -254,7 +253,7 @@ export async function resolveEntitlement(
      WHERE org_id = ?
        AND (
          entitlement_status IN ('active', 'grace')
-         OR status IN ('trialing', 'active', 'past_due', 'dunning')
+         OR status IN ('trialing', 'active', 'past_due', 'dunning', 'disputed')
          OR (status IN ('canceled', 'cancelled') AND cancel_at_period_end = 1)
        )`,
   )

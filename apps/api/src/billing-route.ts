@@ -16,6 +16,7 @@ import {
   type BillingEnv,
 } from "./billing-service";
 import { handleDodoWebhook } from "./billing-webhook";
+import { limitedBody } from "./platform-control";
 import { isUltraFlagEnabled } from "./ultra-flags";
 
 export { DODO_API_BASES, dodoApiBase } from "./billing-service";
@@ -31,6 +32,7 @@ type App = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
 
 const BILLING_MANAGERS = ["owner", "admin", "billing"] as const;
+const MAX_BILLING_JSON_BODY = 32 * 1024;
 
 export function registerBillingRoutes(app: App): void {
   app.get("/billing/plans", (c) => plans(c));
@@ -62,20 +64,36 @@ function reqAuth(c: Ctx) {
   };
 }
 
-async function readJson(c: Ctx, allowEmpty = false): Promise<Record<string, unknown> | null> {
-  const length = c.req.header("content-length");
-  if (length && (!/^\d+$/.test(length) || Number(length) > 16_384)) return null;
-  const raw = await c.req.text();
-  if (!raw.trim()) return allowEmpty ? {} : null;
-  if (raw.length > 16_384) return null;
+type ReadJsonResult =
+  { ok: true; data: Record<string, unknown> } | { ok: false; tooLarge: boolean };
+
+async function readJson(c: Ctx, allowEmpty = false): Promise<ReadJsonResult> {
+  const raw = await limitedBody(c.req.raw, MAX_BILLING_JSON_BODY);
+  if (raw === null) return { ok: false, tooLarge: true };
+  if (!raw.trim()) return allowEmpty ? { ok: true, data: {} } : { ok: false, tooLarge: false };
   try {
     const value: unknown = JSON.parse(raw);
     return value && typeof value === "object" && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : null;
+      ? { ok: true, data: value as Record<string, unknown> }
+      : { ok: false, tooLarge: false };
   } catch {
-    return null;
+    return { ok: false, tooLarge: false };
   }
+}
+
+function invalidBodyResponse(
+  c: Ctx,
+  requestId: string,
+  tooLarge: boolean,
+  message = "Invalid JSON body.",
+): Response {
+  if (tooLarge) {
+    return c.json(
+      billingErrorBody(requestId, "PAYLOAD_TOO_LARGE", "Request body is too large."),
+      413,
+    );
+  }
+  return c.json(billingErrorBody(requestId, "INVALID_INPUT", message), 400);
 }
 
 async function plans(c: Ctx): Promise<Response> {
@@ -84,10 +102,11 @@ async function plans(c: Ctx): Promise<Response> {
 
 async function checkout(c: Ctx, orgScoped: boolean): Promise<Response> {
   const requestId = reqId(c);
-  const body = await readJson(c);
-  if (!body) {
-    return c.json(billingErrorBody(requestId, "INVALID_INPUT", "Checkout body is invalid."), 400);
+  const parsedBody = await readJson(c);
+  if (!parsedBody.ok) {
+    return invalidBodyResponse(c, requestId, parsedBody.tooLarge, "Checkout body is invalid.");
   }
+  const body = parsedBody.data;
   const orgId = orgScoped
     ? (c.req.param("orgId") ?? "")
     : typeof body.org_id === "string"
@@ -152,10 +171,11 @@ async function changePlan(c: Ctx): Promise<Response> {
   );
   if (!auth.ok) return c.json(auth.outcome.body, auth.outcome.status);
 
-  const body = await readJson(c);
-  if (!body) {
-    return c.json(billingErrorBody(requestId, "INVALID_INPUT", "Invalid JSON body."), 400);
+  const parsedBody = await readJson(c);
+  if (!parsedBody.ok) {
+    return invalidBodyResponse(c, requestId, parsedBody.tooLarge);
   }
+  const body = parsedBody.data;
   const outcome = await changeSubscriptionPlan(c.env, requestId, {
     orgId,
     actorUserId: auth.actor.userId,
@@ -182,10 +202,11 @@ async function seats(c: Ctx): Promise<Response> {
   );
   if (!auth.ok) return c.json(auth.outcome.body, auth.outcome.status);
 
-  const body = await readJson(c);
-  if (!body) {
-    return c.json(billingErrorBody(requestId, "INVALID_INPUT", "Invalid JSON body."), 400);
+  const parsedBody = await readJson(c);
+  if (!parsedBody.ok) {
+    return invalidBodyResponse(c, requestId, parsedBody.tooLarge);
   }
+  const body = parsedBody.data;
   const outcome = await updateSubscriptionSeats(c.env, requestId, {
     orgId,
     actorUserId: auth.actor.userId,
@@ -209,10 +230,11 @@ async function cancel(c: Ctx): Promise<Response> {
   );
   if (!auth.ok) return c.json(auth.outcome.body, auth.outcome.status);
 
-  const body = await readJson(c, true);
-  if (!body) {
-    return c.json(billingErrorBody(requestId, "INVALID_INPUT", "Invalid JSON body."), 400);
+  const parsedBody = await readJson(c, true);
+  if (!parsedBody.ok) {
+    return invalidBodyResponse(c, requestId, parsedBody.tooLarge);
   }
+  const body = parsedBody.data;
   const outcome = await cancelSubscription(c.env, requestId, {
     orgId,
     actorUserId: auth.actor.userId,
@@ -261,10 +283,11 @@ async function refund(c: Ctx): Promise<Response> {
   );
   if (!auth.ok) return c.json(auth.outcome.body, auth.outcome.status);
 
-  const body = await readJson(c, true);
-  if (!body) {
-    return c.json(billingErrorBody(requestId, "INVALID_INPUT", "Invalid JSON body."), 400);
+  const parsedBody = await readJson(c, true);
+  if (!parsedBody.ok) {
+    return invalidBodyResponse(c, requestId, parsedBody.tooLarge);
   }
+  const body = parsedBody.data;
   const outcome = await refundSubscription(c.env, requestId, {
     orgId,
     actorUserId: auth.actor.userId,

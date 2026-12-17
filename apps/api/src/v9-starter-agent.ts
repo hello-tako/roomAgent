@@ -1,6 +1,7 @@
 import { FoundationStore } from "@ai-company/db";
 import { isId, redactSecrets } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import { resolveEntitlement } from "./entitlements";
 import { resolveHttpPrincipal } from "./http-principal";
 import { makeG2Id } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
@@ -18,8 +19,6 @@ export const STARTER_AGENT_DISPLAY_NAME = "Kumiro Starter Agent";
 export const STARTER_AGENT_ROLE_CODE = "assistant";
 const PRO_MONTHLY_RUN_CAP = 1_000;
 const TEAM_MONTHLY_RUN_CAP_PER_SEAT = 5_000;
-const DAY_MS = 86_400_000;
-const GRACE_DAYS = 7;
 
 export type CloudWorktreePlanTier = "free" | "pro" | "team";
 
@@ -41,12 +40,6 @@ interface StarterBindingRow {
   created_at: string;
   updated_at: string;
 }
-
-const TIER_RANK: Record<CloudWorktreePlanTier, number> = {
-  free: 0,
-  pro: 1,
-  team: 2,
-};
 
 async function checkOrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
   const exportedFn = (
@@ -70,118 +63,13 @@ async function resolveOrgTierAndSeats(
   orgId: string,
   now = new Date(),
 ): Promise<{ planTier: CloudWorktreePlanTier; seats: number }> {
-  const nowMs = now.getTime();
-  const nowIso = now.toISOString();
-  let bestTier: CloudWorktreePlanTier = "free";
-  let bestSeats = 1;
-
-  const v2Row = await db
-    .prepare(
-      `SELECT plan_code, status, seat_quantity, trial_ends_at, current_period_end, cancel_at_period_end
-       FROM w7_billing_subscriptions_v2
-       WHERE org_id = ?
-       LIMIT 1`,
-    )
-    .bind(orgId)
-    .first<{
-      plan_code: string;
-      status: string;
-      seat_quantity: number | null;
-      trial_ends_at: string | null;
-      current_period_end: string | null;
-      cancel_at_period_end: number | null;
-    }>()
-    .catch(() => null);
-
-  if (v2Row && v2Row.plan_code !== "free") {
-    const tier: CloudWorktreePlanTier | null =
-      v2Row.plan_code === "pro"
-        ? "pro"
-        : v2Row.plan_code === "team" ||
-            v2Row.plan_code === "business" ||
-            v2Row.plan_code === "enterprise"
-          ? "team"
-          : null;
-    if (tier) {
-      let valid = false;
-      if (v2Row.status === "trialing") {
-        if (!v2Row.trial_ends_at) {
-          valid = true;
-        } else {
-          const trialEndMs = Date.parse(v2Row.trial_ends_at);
-          valid = Number.isFinite(trialEndMs) ? trialEndMs > nowMs : v2Row.trial_ends_at > nowIso;
-        }
-      } else if (v2Row.status === "active") {
-        if (!v2Row.current_period_end) {
-          valid = true;
-        } else {
-          const periodEndMs = Date.parse(v2Row.current_period_end);
-          if (!Number.isFinite(periodEndMs)) {
-            valid = true;
-          } else if (v2Row.cancel_at_period_end === 1) {
-            valid = nowMs <= periodEndMs;
-          } else {
-            valid = nowMs <= periodEndMs + GRACE_DAYS * DAY_MS;
-          }
-        }
-      }
-      if (valid) {
-        bestTier = tier;
-        bestSeats = tier === "team" ? Math.max(1, Number(v2Row.seat_quantity) || 1) : 1;
-      }
-    }
+  const entitlement = await resolveEntitlement({ DB: db }, orgId, now).catch(() => null);
+  if (!entitlement || entitlement.tier === "free") {
+    return { planTier: "free", seats: 1 };
   }
-
-  const v1Rows = await db
-    .prepare(
-      `SELECT plan_code, provider_status, entitlement_status, seats, current_period_end
-       FROM billing_subscriptions
-       WHERE org_id = ? AND entitlement_status = 'active'`,
-    )
-    .bind(orgId)
-    .all<{
-      plan_code: string;
-      provider_status: string;
-      entitlement_status: string;
-      seats: number | null;
-      current_period_end: string | null;
-    }>()
-    .catch(() => ({
-      results: [] as Array<{
-        plan_code: string;
-        provider_status: string;
-        entitlement_status: string;
-        seats: number | null;
-        current_period_end: string | null;
-      }>,
-    }));
-
-  for (const row of v1Rows.results ?? []) {
-    const code = (row.plan_code ?? "").toLowerCase();
-    const tier: CloudWorktreePlanTier | null = code.startsWith("team")
-      ? "team"
-      : code.startsWith("pro")
-        ? "pro"
-        : null;
-    if (!tier) continue;
-    const provStatus = (row.provider_status ?? "").toLowerCase();
-    if (provStatus === "cancelled" || provStatus === "revoked" || provStatus === "expired") {
-      continue;
-    }
-    if (row.current_period_end) {
-      const endMs = Date.parse(row.current_period_end);
-      if (Number.isFinite(endMs) && endMs + 48 * 3_600_000 < nowMs) {
-        continue;
-      }
-    }
-    const seats = tier === "team" ? Math.max(1, Number(row.seats) || 1) : 1;
-    if (TIER_RANK[tier] > TIER_RANK[bestTier] || (tier === bestTier && seats > bestSeats)) {
-      bestTier = tier;
-      bestSeats = seats;
-    }
-  }
-
-  return { planTier: bestTier, seats: bestSeats };
+  const planTier: CloudWorktreePlanTier = entitlement.tier === "team" ? "team" : "pro";
+  const seats = planTier === "team" ? Math.max(1, Number(entitlement.seats) || 1) : 1;
+  return { planTier, seats };
 }
 
 /**
