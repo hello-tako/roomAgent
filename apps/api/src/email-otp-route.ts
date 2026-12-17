@@ -8,16 +8,17 @@
 import type { Context, Hono } from "hono";
 import { createId, isId } from "@ai-company/domain";
 import { flagOn } from "./billing-plans";
+import { SYSTEM_EMAIL_LOCALES, renderOtpEmail, type SystemEmailLocale } from "./email-templates";
+import { resolveEmailTransport, type EmailBindings, type EmailTransport } from "./email-transport";
 import { isDeployedEnv } from "./http-principal";
 import { bumped, digest, limitedBody } from "./platform-control";
 
-type OtpBindings = Env & {
-  ENV?: string;
-  EMAIL_OTP_ENABLED?: string;
-  EMAIL_OTP_HMAC_SECRET?: string;
-  EMAIL_OTP_WEBHOOK_URL?: string;
-  EMAIL_OTP_WEBHOOK_TOKEN?: string;
-};
+type OtpBindings = Env &
+  EmailBindings & {
+    EMAIL_OTP_HMAC_SECRET?: string;
+    EMAIL_OTP_WEBHOOK_URL?: string;
+    EMAIL_OTP_WEBHOOK_TOKEN?: string;
+  };
 
 type Vars = { Bindings: OtpBindings; Variables: { requestId: string } };
 type App = Hono<Vars>;
@@ -173,6 +174,75 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
+type OtpDeliveryChannel =
+  | { ok: true; kind: "test_hook" }
+  | { ok: true; kind: "transport"; transport: EmailTransport }
+  | { ok: true; kind: "legacy_webhook"; webhookUrl: string }
+  | { ok: false; response: Response };
+
+async function resolveOtpDeliveryChannel(
+  c: Ctx,
+  options?: { skipDns?: boolean },
+): Promise<OtpDeliveryChannel> {
+  const deployed = isDeployedEnv(c.env.ENV);
+  const hasTestHook = Boolean(testDeliveryHook && !deployed);
+  const webhookUrl = c.env.EMAIL_OTP_WEBHOOK_URL?.trim() ?? "";
+
+  if (webhookUrl) {
+    let parsedWebhook: URL;
+    try {
+      parsedWebhook = new URL(webhookUrl);
+    } catch {
+      return {
+        ok: false,
+        response: otpError(
+          c,
+          "OTP_DELIVERY_NOT_CONFIGURED",
+          "Email OTP delivery URL is invalid.",
+          503,
+        ),
+      };
+    }
+    const allowedProtocol = deployed
+      ? parsedWebhook.protocol === "https:"
+      : parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:";
+    if (!allowedProtocol) {
+      return {
+        ok: false,
+        response: otpError(
+          c,
+          "OTP_DELIVERY_NOT_CONFIGURED",
+          "Email OTP delivery URL must use HTTPS.",
+          503,
+        ),
+      };
+    }
+  }
+
+  if (hasTestHook && !webhookUrl) {
+    return { ok: true, kind: "test_hook" };
+  }
+
+  const resolved = await resolveEmailTransport(c.env, { skipDns: options?.skipDns });
+  if (resolved.ok) {
+    return { ok: true, kind: "transport", transport: resolved.transport };
+  }
+
+  if (webhookUrl) {
+    return { ok: true, kind: "legacy_webhook", webhookUrl };
+  }
+
+  return {
+    ok: false,
+    response: otpError(
+      c,
+      deployed ? "EMAIL_PROVIDER_UNCONFIGURED" : "OTP_DELIVERY_NOT_CONFIGURED",
+      "Email OTP delivery is not configured.",
+      503,
+    ),
+  };
+}
+
 export function registerEmailOtpRoutes(app: App): void {
   app.post("/auth/email-otp/request", async (c) => {
     if (!flagOn(c.env.EMAIL_OTP_ENABLED)) {
@@ -184,41 +254,8 @@ export function registerEmailOtpRoutes(app: App): void {
     if (!secret) {
       return otpError(c, "OTP_NOT_CONFIGURED", "Email OTP secret is not configured.", 503);
     }
-    const webhookUrl = c.env.EMAIL_OTP_WEBHOOK_URL?.trim() ?? "";
-    const deployed = isDeployedEnv(c.env.ENV);
-    const hasTestHook = Boolean(testDeliveryHook && !deployed);
-    if (!webhookUrl && !hasTestHook) {
-      return otpError(
-        c,
-        "OTP_DELIVERY_NOT_CONFIGURED",
-        "Email OTP delivery is not configured.",
-        503,
-      );
-    }
-    if (webhookUrl) {
-      let parsedWebhook: URL;
-      try {
-        parsedWebhook = new URL(webhookUrl);
-      } catch {
-        return otpError(
-          c,
-          "OTP_DELIVERY_NOT_CONFIGURED",
-          "Email OTP delivery URL is invalid.",
-          503,
-        );
-      }
-      const allowedProtocol = deployed
-        ? parsedWebhook.protocol === "https:"
-        : parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:";
-      if (!allowedProtocol) {
-        return otpError(
-          c,
-          "OTP_DELIVERY_NOT_CONFIGURED",
-          "Email OTP delivery URL must use HTTPS.",
-          503,
-        );
-      }
-    }
+    const delivery = await resolveOtpDeliveryChannel(c);
+    if (!delivery.ok) return delivery.response;
     const ipDig = await digest(`otp:ip:${clientIp(c)}`);
     if (await bumped(c.env.DB, `otp:req:ip:${ipDig}`, 10)) {
       c.header("retry-after", "60");
@@ -230,6 +267,12 @@ export function registerEmailOtpRoutes(app: App): void {
       return otpError(c, "INVALID_INPUT", "A valid email address is required.", 400);
     }
     const purpose = body?.purpose === "invite_accept" ? "invite_accept" : "login";
+    const rawLocale = typeof body?.locale === "string" ? body.locale.trim().toLowerCase() : "en";
+    const locale: SystemEmailLocale = (SYSTEM_EMAIL_LOCALES as readonly string[]).includes(
+      rawLocale,
+    )
+      ? (rawLocale as SystemEmailLocale)
+      : "en";
 
     const emailDig = await digest(`otp:email:${rawEmail}`);
     if (await bumped(c.env.DB, `otp:req:email:${emailDig}`, 5)) {
@@ -265,7 +308,51 @@ export function registerEmailOtpRoutes(app: App): void {
       ),
     ]);
 
-    if (webhookUrl) {
+    const failOtpDelivery = async (failureDetail: string): Promise<Response> => {
+      await c.env.DB.prepare(`UPDATE email_otp_challenges SET consumed_at = ? WHERE id = ?`)
+        .bind(new Date().toISOString(), challengeId)
+        .run()
+        .catch((cleanupErr) => {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              scope: "email_otp_delivery_cleanup",
+              challenge_id: challengeId,
+              detail: cleanupErr instanceof Error ? cleanupErr.message.slice(0, 120) : "unknown",
+            }),
+          );
+        });
+      console.error(
+        JSON.stringify({
+          level: "error",
+          scope: "email_otp_delivery_failed",
+          challenge_id: challengeId,
+          detail: failureDetail,
+        }),
+      );
+      return otpError(
+        c,
+        "OTP_DELIVERY_FAILED",
+        "Failed to deliver verification code. Please try again.",
+        503,
+      );
+    };
+
+    if (delivery.kind === "test_hook" && testDeliveryHook) {
+      testDeliveryHook({ challengeId, email: rawEmail, code, expiresAt, purpose });
+    } else if (delivery.kind === "transport") {
+      const rendered = renderOtpEmail({ code, expiresAt, purpose, locale });
+      const outcome = await delivery.transport.send({
+        to: rawEmail,
+        subject: rendered.subject,
+        html: rendered.html,
+        text: rendered.text,
+        idempotencyKey: `otp:${challengeId}`,
+      });
+      if (!outcome.ok) {
+        return failOtpDelivery(`${delivery.transport.provider}:${outcome.code}`);
+      }
+    } else if (delivery.kind === "legacy_webhook") {
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (c.env.EMAIL_OTP_WEBHOOK_TOKEN) {
         headers.authorization = `Bearer ${c.env.EMAIL_OTP_WEBHOOK_TOKEN}`;
@@ -275,7 +362,7 @@ export function registerEmailOtpRoutes(app: App): void {
       let delivered = false;
       let failureDetail = "unknown";
       try {
-        const res = await fetch(webhookUrl, {
+        const res = await fetch(delivery.webhookUrl, {
           method: "POST",
           headers,
           signal: controller.signal,
@@ -288,46 +375,19 @@ export function registerEmailOtpRoutes(app: App): void {
         });
         delivered = res.ok;
         if (!res.ok) failureDetail = `HTTP_${res.status}`;
+        await res.body?.cancel().catch(() => {});
       } catch (err) {
         failureDetail = err instanceof Error ? err.message.slice(0, 120) : "network_error";
       } finally {
         clearTimeout(timer);
       }
       if (!delivered) {
-        await c.env.DB.prepare(`UPDATE email_otp_challenges SET consumed_at = ? WHERE id = ?`)
-          .bind(new Date().toISOString(), challengeId)
-          .run()
-          .catch((cleanupErr) => {
-            console.error(
-              JSON.stringify({
-                level: "error",
-                scope: "email_otp_delivery_cleanup",
-                challenge_id: challengeId,
-                detail: cleanupErr instanceof Error ? cleanupErr.message.slice(0, 120) : "unknown",
-              }),
-            );
-          });
-        console.error(
-          JSON.stringify({
-            level: "error",
-            scope: "email_otp_delivery_failed",
-            challenge_id: challengeId,
-            detail: failureDetail,
-          }),
-        );
-        return otpError(
-          c,
-          "OTP_DELIVERY_FAILED",
-          "Failed to deliver verification code. Please try again.",
-          503,
-        );
+        return failOtpDelivery(failureDetail);
       }
-    } else if (hasTestHook && testDeliveryHook) {
-      testDeliveryHook({ challengeId, email: rawEmail, code, expiresAt, purpose });
     } else {
       return otpError(
         c,
-        "OTP_DELIVERY_NOT_CONFIGURED",
+        isDeployedEnv(c.env.ENV) ? "EMAIL_PROVIDER_UNCONFIGURED" : "OTP_DELIVERY_NOT_CONFIGURED",
         "Email OTP delivery is not configured.",
         503,
       );
@@ -354,41 +414,9 @@ export function registerEmailOtpRoutes(app: App): void {
     if (!secret) {
       return otpError(c, "OTP_NOT_CONFIGURED", "Email OTP secret is not configured.", 503);
     }
-    const webhookUrl = c.env.EMAIL_OTP_WEBHOOK_URL?.trim() ?? "";
     const deployed = isDeployedEnv(c.env.ENV);
-    const hasTestHook = Boolean(testDeliveryHook && !deployed);
-    if (!webhookUrl && !hasTestHook) {
-      return otpError(
-        c,
-        "OTP_DELIVERY_NOT_CONFIGURED",
-        "Email OTP delivery is not configured.",
-        503,
-      );
-    }
-    if (webhookUrl) {
-      let parsedWebhook: URL;
-      try {
-        parsedWebhook = new URL(webhookUrl);
-      } catch {
-        return otpError(
-          c,
-          "OTP_DELIVERY_NOT_CONFIGURED",
-          "Email OTP delivery URL is invalid.",
-          503,
-        );
-      }
-      const allowedProtocol = deployed
-        ? parsedWebhook.protocol === "https:"
-        : parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:";
-      if (!allowedProtocol) {
-        return otpError(
-          c,
-          "OTP_DELIVERY_NOT_CONFIGURED",
-          "Email OTP delivery URL must use HTTPS.",
-          503,
-        );
-      }
-    }
+    const delivery = await resolveOtpDeliveryChannel(c, { skipDns: true });
+    if (!delivery.ok) return delivery.response;
     const ipDig = await digest(`otp:ip:${clientIp(c)}`);
     if (await bumped(c.env.DB, `otp:verify:ip:${ipDig}`, 30)) {
       c.header("retry-after", "60");

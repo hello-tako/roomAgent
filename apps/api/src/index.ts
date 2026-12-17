@@ -10,7 +10,7 @@ import {
   recordHealth,
 } from "./platform-control";
 import { sweepRecovery } from "./recovery";
-import { sha256Hex, isId } from "@ai-company/domain";
+import { flagOn, sha256Hex, isId } from "@ai-company/domain";
 import { Hono, type Context, type Next } from "hono";
 import { registerArtifactRoutes } from "./artifacts-route";
 import { registerGovernanceRoutes } from "./governance-route";
@@ -94,7 +94,14 @@ import {
   registerW7TeamEnterpriseGrowthRoutes,
   runDueW7ScheduledAuditExports,
 } from "./w7-team-enterprise-growth";
-import { registerW8StatusEmailRoutes } from "./w8-status-emails";
+import {
+  registerW8StatusEmailRoutes,
+  sweepDodoCancelPending,
+  sweepExpiredGraceSubscriptions,
+  sweepPaymentFailedDunningEmails,
+  sweepPlanHistoryRetention,
+  sweepTrialExpiringEmails,
+} from "./w8-status-emails";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -1333,6 +1340,43 @@ export default {
     if (isUltraFlagEnabled(env, "V10_COMPLIANCE_SIEM_WATCHDOG_ENABLED")) {
       ctx.waitUntil(flushActiveSiemSinks(env).catch(() => {}));
       ctx.waitUntil(runPeriodicWatchdogScans(env).catch(() => {}));
+    }
+    const logCronError = (scope: string, err: unknown) =>
+      console.error(
+        JSON.stringify({
+          level: "error",
+          scope,
+          error: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
+        }),
+      );
+    const billingEnabled = flagOn((env as { BILLING_ENABLED?: unknown }).BILLING_ENABLED);
+    const emailsEnabled = isUltraFlagEnabled(env, "W8_SYSTEM_EMAILS_ENABLED");
+    if (billingEnabled && emailsEnabled) {
+      ctx.waitUntil(
+        sweepTrialExpiringEmails(env, event.scheduledTime).catch((err) =>
+          logCronError("v12_trial_expiring_emails", err),
+        ),
+      );
+      ctx.waitUntil(
+        sweepPaymentFailedDunningEmails(env, event.scheduledTime).catch((err) =>
+          logCronError("v12_dunning_emails", err),
+        ),
+      );
+    }
+    if (billingEnabled) {
+      ctx.waitUntil(
+        sweepExpiredGraceSubscriptions(env, event.scheduledTime).catch((err) =>
+          logCronError("v12_grace_expiry_downgrade", err),
+        ),
+      );
+      ctx.waitUntil(
+        sweepPlanHistoryRetention(env, event.scheduledTime).catch((err) =>
+          logCronError("v12_history_retention", err),
+        ),
+      );
+      ctx.waitUntil(
+        sweepDodoCancelPending(env).catch((err) => logCronError("v12_dodo_cancel_pending", err)),
+      );
     }
   },
   fetch: app.fetch.bind(app),

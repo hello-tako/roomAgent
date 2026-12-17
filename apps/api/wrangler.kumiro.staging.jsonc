@@ -106,6 +106,7 @@
     },
   ],
   "r2_buckets": [{ "binding": "ARTIFACTS", "bucket_name": "kumiro-artifacts" }],
+  "send_email": [{ "name": "EMAIL" }],
   "analytics_engine_datasets": [
     {
       "binding": "METRICS",

@@ -69,6 +69,7 @@
       "bucket_name": "kumiro-prod-artifacts",
     },
   ],
+  "send_email": [{ "name": "EMAIL" }],
   "analytics_engine_datasets": [
     {
       "binding": "METRICS",

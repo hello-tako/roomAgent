@@ -1,40 +1,66 @@
-import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
+import { PLANS, flagOn, isId, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import changelogEntriesJson from "../../../docs/changelog/entries.json";
-import { themes, tokens } from "../../../packages/brand/src/tokens";
+import {
+  SYSTEM_EMAIL_LOCALES,
+  SYSTEM_EMAIL_TEMPLATES,
+  TRANSACTIONAL_EMAIL_TEMPLATES,
+  escapeHtml,
+  renderSystemEmailTemplate,
+  renderTransactionalEmail,
+  sanitizeHeaderInput,
+  sanitizeSafeActionUrl,
+  type RenderEmailOptions,
+  type RenderedSystemEmail,
+  type SanitizeActionUrlOptions,
+  type SystemEmailLocale,
+  type SystemEmailTemplateCode,
+  type TransactionalEmailTemplateCode,
+} from "./email-templates";
+import {
+  resolveEmailFromDomain,
+  resolveEmailTransport,
+  validateEnabledEmailTransport,
+  type EmailBindings,
+  type EmailProvider,
+  type EmailTransport,
+} from "./email-transport";
 import { randomHex } from "./gateway-auth";
-import { resolveHttpPrincipal } from "./http-principal";
+import { isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
+import { bumped } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { registerV9DpopMerkleAdmin2Routes } from "./v9-dpop-merkle-admin2";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { consumeRateLimit } from "./w1-rate-limit";
 import { resolveW7HumanRole } from "./w7-team-enterprise-growth";
-import { fetchWithTimeout, resolveAndAssertSafeWebhookUrl } from "./webhooks-route";
 
-type W8Bindings = Env & {
-  SYSTEM_EMAIL_DELIVERY_MODE?: string;
-  SYSTEM_EMAIL_WEBHOOK_URL?: string;
-  SYSTEM_EMAIL_WEBHOOK_TOKEN?: string;
-  SYSTEM_EMAIL_FROM_DOMAIN?: string;
+export {
+  SYSTEM_EMAIL_LOCALES,
+  SYSTEM_EMAIL_TEMPLATES,
+  TRANSACTIONAL_EMAIL_TEMPLATES,
+  escapeHtml,
+  renderSystemEmailTemplate,
+  renderTransactionalEmail,
+  sanitizeSafeActionUrl,
+  type RenderEmailOptions,
+  type RenderedSystemEmail,
+  type SanitizeActionUrlOptions,
+  type SystemEmailLocale,
+  type SystemEmailTemplateCode,
+  type TransactionalEmailTemplateCode,
 };
+
+type W8Bindings = Env &
+  EmailBindings & {
+    BILLING_ENABLED?: string;
+    WEB_ORIGIN?: string;
+  };
 
 type EnvVars = { Bindings: W8Bindings; Variables: { requestId: string } };
 export type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
-
-export const SYSTEM_EMAIL_TEMPLATES = [
-  "welcome",
-  "trial_expiring",
-  "invoice",
-  "member_invite",
-  "budget_alert",
-] as const;
-export type SystemEmailTemplateCode = (typeof SYSTEM_EMAIL_TEMPLATES)[number];
-
-export const SYSTEM_EMAIL_LOCALES = ["en", "vi", "ja"] as const;
-export type SystemEmailLocale = (typeof SYSTEM_EMAIL_LOCALES)[number];
 
 export const STATUS_COMPONENT_STATES = [
   "operational",
@@ -54,18 +80,19 @@ export type IncidentState = (typeof INCIDENT_STATES)[number];
 export const CHANGELOG_CATEGORIES = ["feature", "improvement", "reliability", "docs"] as const;
 export type ChangelogCategory = (typeof CHANGELOG_CATEGORIES)[number];
 
-export interface RenderedSystemEmail {
-  subject: string;
-  text: string;
-  html: string;
-}
-
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const INTERNAL_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{1,200}$/;
 const COMPONENT_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const INCIDENT_ID_RE = /^[A-Za-z0-9_-]{3,80}$/;
-const DOMAIN_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const EMAIL_CLAIM_LEASE_MS = 120_000;
+const ORG_EMAIL_HOURLY_LIMIT = 60;
+const ADMIN_SENDABLE_TEMPLATES = new Set<SystemEmailTemplateCode>([
+  "welcome",
+  "member_invite",
+  "budget_alert",
+]);
+const INVOICE_BLOCKED_TEMPLATES = new Set<SystemEmailTemplateCode>(["invoice", "invoice_receipt"]);
 
 const TEMPLATE_SET = new Set<string>(SYSTEM_EMAIL_TEMPLATES);
 const LOCALE_SET = new Set<string>(SYSTEM_EMAIL_LOCALES);
@@ -135,13 +162,34 @@ interface ChangelogRow {
   published_at: string;
 }
 
+type OutboxDeliveryMode =
+  | "pending"
+  | "dry_run"
+  | "sent"
+  | "cloudflare"
+  | "cloudflare_sent"
+  | "resend"
+  | "resend_sent"
+  | "webhook_dispatched"
+  | "disabled_off"
+  | "failed";
+
+const SENT_DELIVERY_MODES = new Set<OutboxDeliveryMode>([
+  "sent",
+  "cloudflare",
+  "cloudflare_sent",
+  "resend",
+  "resend_sent",
+  "webhook_dispatched",
+]);
+
 interface OutboxRow {
   id: string;
   org_id: string;
   template_code: SystemEmailTemplateCode;
   locale: SystemEmailLocale;
   recipient_hash: string;
-  delivery_mode: "dry_run" | "webhook_dispatched" | "disabled_off" | "failed";
+  delivery_mode: OutboxDeliveryMode;
   provider_name: string;
   from_domain: string;
   subject: string;
@@ -150,6 +198,7 @@ interface OutboxRow {
   idempotency_key: string;
   error_code: string | null;
   created_at: string;
+  claimed_at: string | null;
 }
 
 const DEFAULT_CORE_COMPONENTS: ReadonlyArray<{
@@ -316,316 +365,892 @@ function worseStatus(a: StatusComponentState, b: StatusComponentState): StatusCo
   return STATUS_SEVERITY_RANK[a] >= STATUS_SEVERITY_RANK[b] ? a : b;
 }
 
-function sanitizeHeaderInput(value: unknown, fallback = "", maxLen = 240): string {
-  const raw = typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
-  let cleaned = "";
-  for (const ch of raw.replace(/[\r\n]+/g, " ")) {
-    const code = ch.charCodeAt(0);
-    if (code >= 32 && code !== 127) {
-      cleaned += ch;
-    }
-  }
-  cleaned = cleaned.trim();
-  const resolved = cleaned.length > 0 ? cleaned : fallback;
-  return resolved.slice(0, maxLen);
+function sentDeliveryModeForProvider(provider: EmailProvider): OutboxDeliveryMode {
+  if (provider === "cloudflare") return "cloudflare_sent";
+  if (provider === "resend") return "resend_sent";
+  return "webhook_dispatched";
 }
 
-function sanitizeSafeActionUrl(value: unknown, fallback = "https://kumiro.dev"): string {
-  const cleaned = sanitizeHeaderInput(value, fallback, 1024);
+function providerNameForProvider(provider: EmailProvider): string {
+  if (provider === "webhook") return "webhook_bridge";
+  return provider;
+}
+
+const OUTBOX_SELECT_COLS = `id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+  from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at, claimed_at`;
+
+async function findOrgOutboxByIdempotency(
+  db: D1Database,
+  orgId: string,
+  idempotencyKey: string,
+): Promise<OutboxRow | null> {
+  const viaIndex = await db
+    .prepare(
+      `SELECT o.id, o.org_id, o.template_code, o.locale, o.recipient_hash, o.delivery_mode,
+              o.provider_name, o.from_domain, o.subject, o.body_text, o.body_html,
+              o.idempotency_key, o.error_code, o.created_at, o.claimed_at
+       FROM w8_email_idempotency i
+       JOIN w8_system_email_outbox o ON o.id = i.outbox_id AND o.org_id = i.org_id
+       WHERE i.org_id = ? AND i.idempotency_key = ?
+       LIMIT 1`,
+    )
+    .bind(orgId, idempotencyKey)
+    .first<OutboxRow>();
+  if (viaIndex) return viaIndex;
+  return db
+    .prepare(
+      `SELECT ${OUTBOX_SELECT_COLS}
+       FROM w8_system_email_outbox
+       WHERE org_id = ? AND idempotency_key = ?
+       LIMIT 1`,
+    )
+    .bind(orgId, idempotencyKey)
+    .first<OutboxRow>();
+}
+
+function isLeaseActive(claimedAt: string | null, staleBeforeIso: string): boolean {
+  return claimedAt !== null && claimedAt >= staleBeforeIso;
+}
+
+export interface TransactionalEmailQueueJob {
+  kind: "v12_system_email";
+  org_id: string;
+  to_email: string;
+  template_code: SystemEmailTemplateCode;
+  locale: SystemEmailLocale;
+  variables?: Record<string, unknown>;
+  idempotency_key: string;
+  outbox_id?: string;
+  reply_to?: string;
+}
+
+export function isTransactionalEmailQueueJob(value: unknown): value is TransactionalEmailQueueJob {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    rec.kind === "v12_system_email" &&
+    typeof rec.org_id === "string" &&
+    typeof rec.to_email === "string" &&
+    typeof rec.template_code === "string" &&
+    typeof rec.idempotency_key === "string"
+  );
+}
+
+export interface EnqueueTransactionalEmailInput {
+  orgId: string;
+  toEmail: string;
+  templateCode: SystemEmailTemplateCode;
+  locale?: SystemEmailLocale;
+  variables?: Record<string, unknown>;
+  idempotencyKey: string;
+  replyTo?: string;
+  orgName?: string;
+  nowMs?: number;
+}
+
+export type EnqueueTransactionalEmailResult =
+  | { ok: true; enqueued: boolean; deduplicated: boolean; outboxId: string }
+  | { ok: false; code: string; status: number; message: string };
+
+/**
+ * Records a `'pending'` outbox entry scoped by `(org_id, idempotency_key)` and enqueues
+ * a `v12_system_email` job onto `env.DOMAIN_EVENTS`. Stores only `recipient_hash` in D1.
+ */
+export async function enqueueTransactionalEmail(
+  env: W8Bindings,
+  payload: EnqueueTransactionalEmailInput,
+): Promise<EnqueueTransactionalEmailResult> {
+  if (!isUltraFlagEnabled(env, "W8_SYSTEM_EMAILS_ENABLED")) {
+    return { ok: false, code: "FEATURE_DISABLED", status: 404, message: "System emails disabled." };
+  }
+  const orgId = typeof payload.orgId === "string" ? payload.orgId.trim() : "";
+  const toEmail = typeof payload.toEmail === "string" ? payload.toEmail.trim() : "";
+  const idempotencyKey =
+    typeof payload.idempotencyKey === "string" ? payload.idempotencyKey.trim() : "";
+  const locale: SystemEmailLocale =
+    payload.locale && LOCALE_SET.has(payload.locale) ? payload.locale : "en";
+
+  if (
+    !orgId ||
+    !toEmail ||
+    toEmail.length > 254 ||
+    /[\r\n\0]/.test(toEmail) ||
+    !EMAIL_RE.test(toEmail)
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      status: 400,
+      message: "Valid orgId and toEmail required.",
+    };
+  }
+  if (!TEMPLATE_SET.has(payload.templateCode)) {
+    return { ok: false, code: "INVALID_INPUT", status: 400, message: "Unsupported template_code." };
+  }
+  if (!INTERNAL_IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
+    return { ok: false, code: "INVALID_INPUT", status: 400, message: "Invalid idempotency_key." };
+  }
+
+  const existing = await findOrgOutboxByIdempotency(env.DB, orgId, idempotencyKey);
+  if (existing) {
+    return { ok: true, enqueued: false, deduplicated: true, outboxId: existing.id };
+  }
+
+  let orgName = payload.orgName?.trim() || "";
+  if (!orgName) {
+    const orgRow = await env.DB.prepare(`SELECT name FROM organizations WHERE id = ? LIMIT 1`)
+      .bind(orgId)
+      .first<{ name: string }>();
+    orgName = orgRow?.name || "Kumiro Workspace";
+  }
+
+  const deployed = isDeployedEnv(env.ENV);
+  const rendered = renderSystemEmailTemplate(
+    payload.templateCode,
+    locale,
+    { ...(payload.variables ?? {}), org_name: orgName },
+    { deployed },
+  );
+  const recipientHash = await sha256Hex(toEmail.toLowerCase());
+  const fromDomain = resolveEmailFromDomain(env);
+  const rawMode =
+    typeof env.SYSTEM_EMAIL_DELIVERY_MODE === "string"
+      ? env.SYSTEM_EMAIL_DELIVERY_MODE.trim().toLowerCase()
+      : "";
+  const initialProvider =
+    rawMode === "resend" ? "resend" : rawMode === "webhook" ? "webhook_bridge" : "cloudflare";
+  const nowIso = new Date(payload.nowMs ?? Date.now()).toISOString();
+  const emailId = `eml_${randomHex(16)}`;
+
+  const [insertRes] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO w8_system_email_outbox (
+         id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+         from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at, claimed_at
+       ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, NULL, ?, NULL)
+       ON CONFLICT(org_id, idempotency_key) DO NOTHING`,
+    ).bind(
+      emailId,
+      orgId,
+      payload.templateCode,
+      locale,
+      recipientHash,
+      initialProvider,
+      fromDomain,
+      rendered.subject,
+      rendered.text,
+      rendered.html,
+      idempotencyKey,
+      nowIso,
+    ),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO w8_email_idempotency (org_id, idempotency_key, outbox_id, created_at)
+       SELECT org_id, idempotency_key, id, created_at
+       FROM w8_system_email_outbox
+       WHERE org_id = ? AND idempotency_key = ?`,
+    ).bind(orgId, idempotencyKey),
+  ]);
+
+  if ((insertRes?.meta?.changes ?? 0) === 0) {
+    const raced = await findOrgOutboxByIdempotency(env.DB, orgId, idempotencyKey);
+    return { ok: true, enqueued: false, deduplicated: true, outboxId: raced?.id ?? emailId };
+  }
+
+  const job: TransactionalEmailQueueJob = {
+    kind: "v12_system_email",
+    org_id: orgId,
+    to_email: toEmail,
+    template_code: payload.templateCode,
+    locale,
+    ...(payload.variables ? { variables: payload.variables } : {}),
+    idempotency_key: idempotencyKey,
+    outbox_id: emailId,
+    ...(payload.replyTo ? { reply_to: payload.replyTo } : {}),
+  };
+
   try {
-    const parsed = new URL(cleaned);
-    if (parsed.username || parsed.password) {
-      return fallback;
+    if (!env.DOMAIN_EVENTS || typeof env.DOMAIN_EVENTS.send !== "function") {
+      throw new Error("DOMAIN_EVENTS_UNAVAILABLE");
     }
-    const host = parsed.hostname.toLowerCase();
-    if (parsed.protocol === "http:" && (host === "127.0.0.1" || host === "localhost")) {
-      return parsed.toString();
-    }
-    if (
-      parsed.protocol === "https:" &&
-      (host === "kumiro.dev" ||
-        host.endsWith(".kumiro.dev") ||
-        host === "kumiro.example" ||
-        host.endsWith(".kumiro.example"))
-    ) {
-      return parsed.toString();
-    }
+    await env.DOMAIN_EVENTS.send(job);
+    return { ok: true, enqueued: true, deduplicated: false, outboxId: emailId };
   } catch {
-    // Fallback to safe Kumiro origin on invalid URL.
+    await env.DB.batch([
+      env.DB.prepare(
+        `DELETE FROM w8_email_idempotency
+         WHERE org_id = ? AND idempotency_key = ? AND outbox_id = ?`,
+      ).bind(orgId, idempotencyKey, emailId),
+      env.DB.prepare(
+        `DELETE FROM w8_system_email_outbox
+         WHERE id = ? AND org_id = ? AND delivery_mode = 'pending' AND claimed_at IS NULL`,
+      ).bind(emailId, orgId),
+    ]).catch(() => {});
+    return {
+      ok: false,
+      code: "QUEUE_ENQUEUE_FAILED",
+      status: 503,
+      message: "Failed to enqueue transactional email job.",
+    };
   }
-  return fallback;
 }
 
-/** Escapes HTML special characters (&, <, >, ", ') for safe transactional email rendering. */
-export function escapeHtml(value: unknown): string {
-  const str = typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
-  return str
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+export type ProcessTransactionalEmailResult =
+  | {
+      ok: true;
+      status: "sent" | "deduplicated";
+      outboxId: string;
+      provider?: EmailProvider;
+      messageId?: string;
+    }
+  | {
+      ok: false;
+      retryable: boolean;
+      code: string;
+      status: number;
+      message: string;
+      outboxId?: string;
+    };
+
+/**
+ * Processes a `v12_system_email` queue job using an atomic `'pending'` + `claimed_at`
+ * 2-minute lease so crashed queue workers can be retried cleanly without duplicate sends.
+ */
+export async function processTransactionalEmailJob(
+  env: W8Bindings,
+  payload: TransactionalEmailQueueJob,
+  options?: { fetcher?: typeof fetch; nowMs?: number },
+): Promise<ProcessTransactionalEmailResult> {
+  const orgId = typeof payload.org_id === "string" ? payload.org_id.trim() : "";
+  const toEmail = typeof payload.to_email === "string" ? payload.to_email.trim() : "";
+  const idempotencyKey =
+    typeof payload.idempotency_key === "string" ? payload.idempotency_key.trim() : "";
+  const locale: SystemEmailLocale =
+    typeof payload.locale === "string" && LOCALE_SET.has(payload.locale) ? payload.locale : "en";
+
+  if (
+    !orgId ||
+    !toEmail ||
+    toEmail.length > 254 ||
+    /[\r\n\0]/.test(toEmail) ||
+    !EMAIL_RE.test(toEmail) ||
+    !TEMPLATE_SET.has(payload.template_code) ||
+    !INTERNAL_IDEMPOTENCY_KEY_RE.test(idempotencyKey)
+  ) {
+    return {
+      ok: false,
+      retryable: false,
+      code: "INVALID_EMAIL_JOB",
+      status: 400,
+      message: "Invalid transactional email queue payload.",
+    };
+  }
+
+  const resolved = await resolveEmailTransport(env, { fetcher: options?.fetcher });
+  if (!resolved.ok) {
+    if (payload.outbox_id) {
+      await env.DB.prepare(
+        `UPDATE w8_system_email_outbox
+         SET error_code = ?
+         WHERE id = ? AND org_id = ? AND delivery_mode = 'pending'`,
+      )
+        .bind(resolved.code, payload.outbox_id, orgId)
+        .run()
+        .catch(() => {});
+    }
+    return {
+      ok: false,
+      retryable: resolved.status === 503,
+      code: resolved.code,
+      status: resolved.status,
+      message: resolved.message,
+      ...(payload.outbox_id ? { outboxId: payload.outbox_id } : {}),
+    };
+  }
+
+  const transport: EmailTransport = resolved.transport;
+  const providerName = providerNameForProvider(transport.provider);
+  const nowMs = options?.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const staleBeforeIso = new Date(nowMs - EMAIL_CLAIM_LEASE_MS).toISOString();
+  const recipientHash = await sha256Hex(toEmail.toLowerCase());
+
+  let existing: OutboxRow | null = null;
+  if (typeof payload.outbox_id === "string" && payload.outbox_id.trim()) {
+    existing = await env.DB.prepare(
+      `SELECT ${OUTBOX_SELECT_COLS} FROM w8_system_email_outbox WHERE id = ? AND org_id = ? LIMIT 1`,
+    )
+      .bind(payload.outbox_id.trim(), orgId)
+      .first<OutboxRow>();
+  }
+  if (!existing) {
+    existing = await findOrgOutboxByIdempotency(env.DB, orgId, idempotencyKey);
+  }
+
+  let outboxId: string;
+  let subject: string;
+  let text: string;
+  let html: string;
+
+  if (!existing) {
+    const orgRow = await env.DB.prepare(`SELECT name FROM organizations WHERE id = ? LIMIT 1`)
+      .bind(orgId)
+      .first<{ name: string }>();
+    const orgName = orgRow?.name || "Kumiro Workspace";
+    const rendered = renderSystemEmailTemplate(
+      payload.template_code,
+      locale,
+      { ...(payload.variables ?? {}), org_name: orgName },
+      { deployed: isDeployedEnv(env.ENV) },
+    );
+    const candidateId = `eml_${randomHex(16)}`;
+    const [insertRes] = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO w8_system_email_outbox (
+           id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+           from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at, claimed_at
+         ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+         ON CONFLICT(org_id, idempotency_key) DO NOTHING`,
+      ).bind(
+        candidateId,
+        orgId,
+        payload.template_code,
+        locale,
+        recipientHash,
+        providerName,
+        transport.fromDomain,
+        rendered.subject,
+        rendered.text,
+        rendered.html,
+        idempotencyKey,
+        nowIso,
+        nowIso,
+      ),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO w8_email_idempotency (org_id, idempotency_key, outbox_id, created_at)
+         SELECT org_id, idempotency_key, id, created_at
+         FROM w8_system_email_outbox
+         WHERE org_id = ? AND idempotency_key = ?`,
+      ).bind(orgId, idempotencyKey),
+    ]);
+    if ((insertRes?.meta?.changes ?? 0) === 1) {
+      outboxId = candidateId;
+      subject = rendered.subject;
+      text = rendered.text;
+      html = rendered.html;
+    } else {
+      existing = await findOrgOutboxByIdempotency(env.DB, orgId, idempotencyKey);
+      if (!existing) {
+        return {
+          ok: false,
+          retryable: true,
+          code: "EMAIL_OUTBOX_ERROR",
+          status: 503,
+          message: "Failed to claim transactional email outbox row.",
+        };
+      }
+      outboxId = existing.id;
+      subject = existing.subject;
+      text = existing.body_text;
+      html = existing.body_html;
+    }
+  } else {
+    outboxId = existing.id;
+    subject = existing.subject;
+    text = existing.body_text;
+    html = existing.body_html;
+  }
+
+  if (existing) {
+    if (SENT_DELIVERY_MODES.has(existing.delivery_mode)) {
+      return { ok: true, status: "deduplicated", outboxId: existing.id };
+    }
+    if (existing.delivery_mode === "failed") {
+      const reclaim = await env.DB.prepare(
+        `UPDATE w8_system_email_outbox
+         SET delivery_mode = 'pending', claimed_at = ?, provider_name = ?, error_code = NULL
+         WHERE id = ? AND org_id = ? AND delivery_mode = 'failed'`,
+      )
+        .bind(nowIso, providerName, existing.id, orgId)
+        .run();
+      if ((reclaim.meta?.changes ?? 0) === 0) {
+        return {
+          ok: false,
+          retryable: true,
+          code: "EMAIL_CLAIM_IN_PROGRESS",
+          status: 409,
+          message: "Email delivery retry is currently in progress.",
+          outboxId: existing.id,
+        };
+      }
+    } else {
+      const claim = await env.DB.prepare(
+        `UPDATE w8_system_email_outbox
+         SET claimed_at = ?, provider_name = ?, error_code = NULL
+         WHERE id = ? AND org_id = ? AND delivery_mode = 'pending'
+           AND (claimed_at IS NULL OR claimed_at < ?)`,
+      )
+        .bind(nowIso, providerName, existing.id, orgId, staleBeforeIso)
+        .run();
+      if ((claim.meta?.changes ?? 0) === 0) {
+        const latest = await env.DB.prepare(
+          `SELECT delivery_mode FROM w8_system_email_outbox WHERE id = ? AND org_id = ? LIMIT 1`,
+        )
+          .bind(existing.id, orgId)
+          .first<{ delivery_mode: OutboxDeliveryMode }>();
+        if (latest && SENT_DELIVERY_MODES.has(latest.delivery_mode)) {
+          return { ok: true, status: "deduplicated", outboxId: existing.id };
+        }
+        return {
+          ok: false,
+          retryable: true,
+          code: "EMAIL_CLAIM_IN_PROGRESS",
+          status: 409,
+          message: "Email delivery is currently leased by another worker.",
+          outboxId: existing.id,
+        };
+      }
+    }
+  }
+
+  const outcome = await transport.send({
+    to: toEmail,
+    ...(payload.reply_to ? { replyTo: payload.reply_to } : {}),
+    subject,
+    html,
+    text,
+    idempotencyKey,
+  });
+
+  if (outcome.ok) {
+    const sentMode = sentDeliveryModeForProvider(outcome.provider);
+    await env.DB.prepare(
+      `UPDATE w8_system_email_outbox
+       SET delivery_mode = ?, provider_name = ?, from_domain = ?, error_code = NULL, claimed_at = NULL
+       WHERE id = ? AND org_id = ?`,
+    )
+      .bind(
+        sentMode,
+        providerNameForProvider(outcome.provider),
+        transport.fromDomain,
+        outboxId,
+        orgId,
+      )
+      .run();
+    return {
+      ok: true,
+      status: "sent",
+      outboxId,
+      provider: outcome.provider,
+      messageId: outcome.messageId,
+    };
+  }
+
+  if (outcome.retryable) {
+    await env.DB.prepare(
+      `UPDATE w8_system_email_outbox
+       SET delivery_mode = 'pending', claimed_at = NULL, error_code = ?
+       WHERE id = ? AND org_id = ?`,
+    )
+      .bind(outcome.code, outboxId, orgId)
+      .run();
+  } else {
+    await env.DB.prepare(
+      `UPDATE w8_system_email_outbox
+       SET delivery_mode = 'failed', claimed_at = NULL, error_code = ?
+       WHERE id = ? AND org_id = ?`,
+    )
+      .bind(outcome.code, outboxId, orgId)
+      .run();
+  }
+
+  return {
+    ok: false,
+    retryable: outcome.retryable,
+    code: outcome.code,
+    status: outcome.status,
+    message: outcome.message,
+    outboxId,
+  };
 }
 
-function renderEmailLink(href: string, label: string): string {
-  return `<a href="${escapeHtml(href)}" style="display:inline-block;padding:11px 20px;border-radius:${tokens.radius};background:${themes.light.accent};color:${themes.light.accentFg};font-size:14px;font-weight:600;text-decoration:none;">${escapeHtml(label)}</a>`;
+/** Marks an exhausted `v12_system_email` job as permanently failed once routed to DLQ. */
+export async function markTransactionalEmailDeadLetter(
+  env: W8Bindings,
+  payload: TransactionalEmailQueueJob,
+): Promise<void> {
+  const orgId = payload.org_id?.trim();
+  const idempotencyKey = payload.idempotency_key?.trim();
+  if (!orgId || !idempotencyKey) return;
+  await env.DB.prepare(
+    `UPDATE w8_system_email_outbox
+     SET delivery_mode = 'failed',
+         claimed_at = NULL,
+         error_code = COALESCE(error_code, 'QUEUE_MAX_RETRIES')
+     WHERE org_id = ? AND idempotency_key = ? AND delivery_mode = 'pending'`,
+  )
+    .bind(orgId, idempotencyKey)
+    .run();
 }
 
-function wrapHtmlEmail(
-  locale: SystemEmailLocale,
-  title: string,
-  bodyHtml: string,
-  footer: string,
-): string {
-  return [
-    "<!doctype html>",
-    `<html lang="${escapeHtml(locale)}">`,
-    "<head>",
-    '<meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width,initial-scale=1">',
-    '<meta name="color-scheme" content="light">',
-    '<meta name="supported-color-schemes" content="light">',
-    `<title>${escapeHtml(title)}</title>`,
-    "</head>",
-    `<body style='margin:0;background:${themes.light.bg};color:${themes.light.text};font-family:${tokens.body};padding:28px 16px;'>`,
-    `<div style="max-width:600px;margin:0 auto;background:${themes.light.surface};border:1px solid ${themes.light.border};border-top:4px solid ${themes.light.accent};border-radius:${tokens.radiusLg};padding:28px;box-shadow:${tokens.shadowCard};">`,
-    `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 20px;border-collapse:collapse;"><tr>`,
-    `<td style="vertical-align:middle;">`,
-    `<span style='display:inline-block;width:28px;height:28px;line-height:28px;text-align:center;border-radius:8px;background:${themes.light.accent};color:${themes.light.accentFg};font-family:${tokens.display};font-size:15px;font-weight:700;vertical-align:middle;margin-right:10px;'>K</span>`,
-    `<span style='font-family:${tokens.display};font-size:18px;font-weight:700;letter-spacing:-0.03em;color:${themes.light.text};vertical-align:middle;'>Kumiro</span>`,
-    `</td>`,
-    `<td style="text-align:right;vertical-align:middle;">`,
-    `<span style='display:inline-block;padding:4px 10px;border-radius:${tokens.radiusPill};border:1px solid ${themes.light.accentBorder};background:${themes.light.accentSoft};color:${themes.light.accent};font-family:${tokens.mono};font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;'>Control Room</span>`,
-    `</td>`,
-    `</tr></table>`,
-    `<h1 style='font-family:${tokens.display};font-size:22px;line-height:1.25;letter-spacing:-0.03em;margin:0 0 16px;color:${themes.light.text};'>${escapeHtml(title)}</h1>`,
-    `<div style="font-size:14.5px;line-height:1.65;color:${themes.light.textSecondary};">${bodyHtml}</div>`,
-    `<hr style="border:none;border-top:1px solid ${themes.light.border};margin:24px 0 16px;">`,
-    `<p style='font-family:${tokens.mono};font-size:11.5px;line-height:1.5;color:${themes.light.textMuted};margin:0;'>${escapeHtml(footer)}</p>`,
-    "</div>",
-    "</body>",
-    "</html>",
-  ].join("");
+async function resolveOrgOwnerEmail(
+  db: D1Database,
+  primaryUserId: string | null | undefined,
+  fallbackUserId: string | null | undefined,
+): Promise<{ email: string; displayName: string } | null> {
+  const userIds = [primaryUserId, fallbackUserId].filter(
+    (v, idx, arr): v is string => typeof v === "string" && v.length > 0 && arr.indexOf(v) === idx,
+  );
+  for (const userId of userIds) {
+    const emailRow = await db
+      .prepare(
+        `SELECT lower(email) AS email FROM email_verified_identities WHERE user_id = ?
+         UNION ALL
+         SELECT lower(email) AS email FROM oauth_identities WHERE user_id = ? AND email IS NOT NULL
+         UNION ALL
+         SELECT lower(email) AS email FROM human_identities WHERE user_id = ? AND status = 'active' AND email IS NOT NULL
+         LIMIT 1`,
+      )
+      .bind(userId, userId, userId)
+      .first<{ email: string }>();
+    const email = emailRow?.email?.trim().toLowerCase() ?? "";
+    if (!email || !EMAIL_RE.test(email)) continue;
+    const userRow = await db
+      .prepare(`SELECT display_name FROM human_users WHERE id = ? LIMIT 1`)
+      .bind(userId)
+      .first<{ display_name: string }>();
+    return { email, displayName: userRow?.display_name || "there" };
+  }
+  return null;
+}
+
+function billingUrlForEnv(env: W8Bindings): string {
+  const origin = (env.WEB_ORIGIN?.trim() || "https://console.kumiro.dev").replace(/\/+$/, "");
+  return sanitizeSafeActionUrl(`${origin}/app/billing`, "https://kumiro.dev", {
+    deployed: isDeployedEnv(env.ENV),
+  });
 }
 
 /**
- * Renders one of the 5 W8 system email templates across en/vi/ja with strict
- * HTML escaping on all interpolated variables and CR/LF stripping on header inputs.
+ * Cron sweep (M1 / T021): enqueues `trial_expiring` once per subscription whose trial
+ * ends within the next 3 days, deduplicated by `trial_3d:${orgId}:${subId}`.
  */
-export function renderSystemEmailTemplate(
-  templateCode: SystemEmailTemplateCode,
-  locale: SystemEmailLocale,
-  vars: Record<string, unknown> = {},
-): RenderedSystemEmail {
-  if (!TEMPLATE_SET.has(templateCode)) {
-    throw new Error(`UNSUPPORTED_TEMPLATE:${String(templateCode)}`);
+export async function sweepTrialExpiringEmails(
+  env: W8Bindings,
+  nowMs: number = Date.now(),
+): Promise<{ enqueued: number; skipped: number }> {
+  if (!isUltraFlagEnabled(env, "W8_SYSTEM_EMAILS_ENABLED") || !env?.DB) {
+    return { enqueued: 0, skipped: 0 };
   }
-  if (!LOCALE_SET.has(locale)) {
-    throw new Error(`UNSUPPORTED_LOCALE:${String(locale)}`);
+  const nowIso = new Date(nowMs).toISOString();
+  const windowEndIso = new Date(nowMs + 3 * 86_400_000).toISOString();
+  const rows = await env.DB.prepare(
+    `SELECT bs.dodo_subscription_id, bs.org_id, bs.user_id, bs.plan_code, bs.trial_ends_at,
+            o.name AS org_name, o.created_by_user_id
+     FROM billing_subscriptions bs
+     JOIN organizations o ON o.id = bs.org_id
+     WHERE bs.status = 'trialing'
+       AND bs.org_id IS NOT NULL
+       AND o.status = 'active'
+       AND bs.trial_ends_at IS NOT NULL
+       AND bs.trial_ends_at > ?
+       AND bs.trial_ends_at <= ?
+       AND NOT EXISTS (
+         SELECT 1 FROM w8_email_idempotency ei
+         WHERE ei.org_id = bs.org_id
+           AND ei.idempotency_key = 'trial_3d:' || bs.org_id || ':' || bs.dodo_subscription_id
+       )
+     ORDER BY bs.trial_ends_at ASC
+     LIMIT 100`,
+  )
+    .bind(nowIso, windowEndIso)
+    .all<{
+      dodo_subscription_id: string;
+      org_id: string;
+      user_id: string;
+      plan_code: string;
+      trial_ends_at: string;
+      org_name: string;
+      created_by_user_id: string;
+    }>();
+
+  const billingUrl = billingUrlForEnv(env);
+  let enqueued = 0;
+  let skipped = 0;
+  for (const row of rows.results ?? []) {
+    const contact = await resolveOrgOwnerEmail(env.DB, row.created_by_user_id, row.user_id);
+    if (!contact) {
+      skipped += 1;
+      continue;
+    }
+    const endsMs = Date.parse(row.trial_ends_at);
+    const daysLeft = Number.isFinite(endsMs)
+      ? Math.max(1, Math.ceil((endsMs - nowMs) / 86_400_000))
+      : 3;
+    const res = await enqueueTransactionalEmail(env, {
+      orgId: row.org_id,
+      toEmail: contact.email,
+      templateCode: "trial_expiring",
+      locale: "en",
+      orgName: row.org_name,
+      idempotencyKey: `trial_3d:${row.org_id}:${row.dodo_subscription_id}`,
+      variables: {
+        display_name: contact.displayName,
+        days_left: daysLeft,
+        trial_ends_at: row.trial_ends_at,
+        billing_url: billingUrl,
+      },
+      nowMs,
+    });
+    if (res.ok && res.enqueued) enqueued += 1;
+    else skipped += 1;
   }
+  return { enqueued, skipped };
+}
 
-  const orgName = sanitizeHeaderInput(vars.org_name, "Kumiro Workspace", 120);
-  const userName = sanitizeHeaderInput(vars.recipient_name ?? vars.user_name, "there", 120);
-  const planName = sanitizeHeaderInput(vars.plan_name, "Pro ($8/mo or $80/yr)", 120);
-  const daysLeft = sanitizeHeaderInput(vars.days_remaining, "3", 16);
-  const invoiceId = sanitizeHeaderInput(vars.invoice_id, "inv_kumiro_001", 64);
-  const amountDisplay = sanitizeHeaderInput(vars.amount_display, "$8.00", 40);
-  const billingPeriod = sanitizeHeaderInput(vars.billing_period, "monthly", 64);
-  const inviterName = sanitizeHeaderInput(vars.inviter_name, "Workspace Admin", 120);
-  const roleName = sanitizeHeaderInput(vars.role, "member", 40);
-  const roomName = sanitizeHeaderInput(vars.room_name, "General Room", 120);
-  const currentSpend = sanitizeHeaderInput(vars.current_spend, "$18.00", 40);
-  const budgetLimit = sanitizeHeaderInput(vars.budget_limit, "$20.00", 40);
-  const thresholdPct = sanitizeHeaderInput(vars.threshold_pct, "90%", 16);
-  const actionUrl = sanitizeSafeActionUrl(vars.action_url ?? vars.invite_url ?? vars.console_url);
-
-  const pricingSummary = {
-    en: "Plans: Free ($0), Pro ($8/mo or $80/yr), Team ($20/seat/mo or $200/seat/yr). Pro and Team include a 14-day free trial and 14-day money-back refund on first payment.",
-    vi: "Bảng giá: Free ($0), Pro ($8/tháng hoặc $80/năm), Team ($20/ghế/tháng hoặc $200/ghế/năm). Gói Pro và Team có 14 ngày dùng thử miễn phí và hoàn tiền 14 ngày cho thanh toán đầu tiên.",
-    ja: "料金プラン: Free（$0）、Pro（月額$8 または 年額$80）、Team（1席月額$20 または 年額$200）。Pro・Team には14日間の無料トライアルと初回決済後14日間の返金保証が付きます。",
-  }[locale];
-
-  const footer = {
-    en: `Sent by Kumiro for ${orgName}. Need help? Visit https://kumiro.dev/docs`,
-    vi: `Gửi từ Kumiro cho ${orgName}. Cần hỗ trợ? Xem https://kumiro.dev/docs`,
-    ja: `${orgName} 向けに Kumiro から送信されました。ヘルプ: https://kumiro.dev/docs`,
-  }[locale];
-
-  switch (templateCode) {
-    case "welcome": {
-      const subject = sanitizeHeaderInput(
-        {
-          en: `Welcome to Kumiro, ${orgName}`,
-          vi: `Chào mừng đến với Kumiro, ${orgName}`,
-          ja: `Kumiro へようこそ — ${orgName}`,
-        }[locale],
-      );
-      const text = {
-        en: [
-          `Hello ${userName},`,
-          `Your workspace "${orgName}" is ready on Kumiro.`,
-          pricingSummary,
-          `Open your workspace: ${actionUrl}`,
-        ].join("\n\n"),
-        vi: [
-          `Xin chào ${userName},`,
-          `Không gian làm việc "${orgName}" của bạn đã sẵn sàng trên Kumiro.`,
-          pricingSummary,
-          `Mở không gian làm việc: ${actionUrl}`,
-        ].join("\n\n"),
-        ja: [
-          `${userName} 様`,
-          `ワークスペース「${orgName}」の準備が完了しました。`,
-          pricingSummary,
-          `ワークスペースを開く: ${actionUrl}`,
-        ].join("\n\n"),
-      }[locale];
-      const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Your workspace <strong>${escapeHtml(orgName)}</strong> is ready on Kumiro.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Open workspace")}</p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Không gian làm việc <strong>${escapeHtml(orgName)}</strong> của bạn đã sẵn sàng trên Kumiro.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Mở không gian làm việc")}</p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p>ワークスペース <strong>${escapeHtml(orgName)}</strong> の準備が完了しました。</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "ワークスペースを開く")}</p>`,
-      }[locale];
-      return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
-    }
-
-    case "trial_expiring": {
-      const subject = sanitizeHeaderInput(
-        {
-          en: `[${orgName}] Your 14-day Kumiro trial ends in ${daysLeft} day(s)`,
-          vi: `[${orgName}] Thời gian dùng thử 14 ngày Kumiro còn ${daysLeft} ngày`,
-          ja: `[${orgName}] Kumiro 14日間トライアル終了まで残り ${daysLeft} 日`,
-        }[locale],
-      );
-      const text = {
-        en: [
-          `Hello ${userName},`,
-          `Your 14-day free trial for ${orgName} (${planName}) ends in ${daysLeft} day(s).`,
-          pricingSummary,
-          `Manage billing: ${actionUrl}`,
-        ].join("\n\n"),
-        vi: [
-          `Xin chào ${userName},`,
-          `Thời gian dùng thử miễn phí 14 ngày của ${orgName} (${planName}) sẽ kết thúc sau ${daysLeft} ngày.`,
-          pricingSummary,
-          `Quản lý thanh toán: ${actionUrl}`,
-        ].join("\n\n"),
-        ja: [
-          `${userName} 様`,
-          `${orgName}（${planName}）の14日間無料トライアルはあと ${daysLeft} 日で終了します。`,
-          pricingSummary,
-          `請求設定を確認する: ${actionUrl}`,
-        ].join("\n\n"),
-      }[locale];
-      const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Your 14-day free trial for <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}) ends in <strong>${escapeHtml(daysLeft)}</strong> day(s).</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Manage billing")}</p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Thời gian dùng thử 14 ngày của <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}) còn <strong>${escapeHtml(daysLeft)}</strong> ngày.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Quản lý thanh toán")}</p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(orgName)}</strong>（${escapeHtml(planName)}）の14日間無料トライアルは残り <strong>${escapeHtml(daysLeft)}</strong> 日で終了します。</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "請求設定を確認する")}</p>`,
-      }[locale];
-      return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
-    }
-
-    case "invoice": {
-      const subject = sanitizeHeaderInput(
-        {
-          en: `[${orgName}] Invoice ${invoiceId} (${amountDisplay})`,
-          vi: `[${orgName}] Hóa đơn ${invoiceId} (${amountDisplay})`,
-          ja: `[${orgName}] ご請求書 ${invoiceId}（${amountDisplay}）`,
-        }[locale],
-      );
-      const text = {
-        en: [
-          `Hello ${userName},`,
-          `Invoice ${invoiceId} for ${orgName} (${planName}, ${billingPeriod}) totaling ${amountDisplay} is available.`,
-          pricingSummary,
-          `View invoice: ${actionUrl}`,
-        ].join("\n\n"),
-        vi: [
-          `Xin chào ${userName},`,
-          `Hóa đơn ${invoiceId} cho ${orgName} (${planName}, chu kỳ ${billingPeriod}) với số tiền ${amountDisplay} đã được phát hành.`,
-          pricingSummary,
-          `Xem hóa đơn: ${actionUrl}`,
-        ].join("\n\n"),
-        ja: [
-          `${userName} 様`,
-          `${orgName}（${planName} / ${billingPeriod}）の請求書 ${invoiceId}（金額: ${amountDisplay}）が発行されました。`,
-          pricingSummary,
-          `請求書を表示: ${actionUrl}`,
-        ].join("\n\n"),
-      }[locale];
-      const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Invoice <code>${escapeHtml(invoiceId)}</code> for <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}, ${escapeHtml(billingPeriod)}) totaling <strong>${escapeHtml(amountDisplay)}</strong> is available.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "View invoice")}</p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Hóa đơn <code>${escapeHtml(invoiceId)}</code> cho <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}, ${escapeHtml(billingPeriod)}) với số tiền <strong>${escapeHtml(amountDisplay)}</strong> đã sẵn sàng.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Xem hóa đơn")}</p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(orgName)}</strong>（${escapeHtml(planName)}・${escapeHtml(billingPeriod)}）の請求書 <code>${escapeHtml(invoiceId)}</code>（合計 <strong>${escapeHtml(amountDisplay)}</strong>）をご案内いたします。</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "請求書を表示")}</p>`,
-      }[locale];
-      return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
-    }
-
-    case "member_invite": {
-      const subject = sanitizeHeaderInput(
-        {
-          en: `${inviterName} invited you to ${orgName} on Kumiro`,
-          vi: `${inviterName} đã mời bạn tham gia ${orgName} trên Kumiro`,
-          ja: `${inviterName} さんから ${orgName}（Kumiro）への招待`,
-        }[locale],
-      );
-      const text = {
-        en: [
-          `Hello ${userName},`,
-          `${inviterName} invited you to join ${orgName} with the "${roleName}" role.`,
-          `Accept invitation: ${actionUrl}`,
-        ].join("\n\n"),
-        vi: [
-          `Xin chào ${userName},`,
-          `${inviterName} đã mời bạn tham gia không gian ${orgName} với vai trò "${roleName}".`,
-          `Chấp nhận lời mời: ${actionUrl}`,
-        ].join("\n\n"),
-        ja: [
-          `${userName} 様`,
-          `${inviterName} さんが、ワークスペース「${orgName}」（ロール: ${roleName}）へあなたを招待しました。`,
-          `招待を承認する: ${actionUrl}`,
-        ].join("\n\n"),
-      }[locale];
-      const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p><strong>${escapeHtml(inviterName)}</strong> invited you to join <strong>${escapeHtml(orgName)}</strong> with role <code>${escapeHtml(roleName)}</code>.</p><p>${renderEmailLink(actionUrl, "Accept invitation")}</p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p><strong>${escapeHtml(inviterName)}</strong> đã mời bạn tham gia <strong>${escapeHtml(orgName)}</strong> với vai trò <code>${escapeHtml(roleName)}</code>.</p><p>${renderEmailLink(actionUrl, "Chấp nhận lời mời")}</p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(inviterName)}</strong> さんが <strong>${escapeHtml(orgName)}</strong>（ロール: <code>${escapeHtml(roleName)}</code>）へ招待しました。</p><p>${renderEmailLink(actionUrl, "招待を承認する")}</p>`,
-      }[locale];
-      return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
-    }
-
-    case "budget_alert": {
-      const subject = sanitizeHeaderInput(
-        {
-          en: `[${orgName}] Budget alert: ${roomName} reached ${thresholdPct}`,
-          vi: `[${orgName}] Cảnh báo ngân sách: ${roomName} đạt ngưỡng ${thresholdPct}`,
-          ja: `[${orgName}] 予算アラート: ${roomName} が ${thresholdPct} に到達`,
-        }[locale],
-      );
-      const text = {
-        en: [
-          `Hello ${userName},`,
-          `Room "${roomName}" in ${orgName} reached ${thresholdPct} of its budget (${currentSpend} / ${budgetLimit}).`,
-          `Review cost guardrails: ${actionUrl}`,
-        ].join("\n\n"),
-        vi: [
-          `Xin chào ${userName},`,
-          `Phòng "${roomName}" thuộc ${orgName} đã đạt ${thresholdPct} hạn mức ngân sách (${currentSpend} / ${budgetLimit}).`,
-          `Kiểm tra giới hạn chi phí: ${actionUrl}`,
-        ].join("\n\n"),
-        ja: [
-          `${userName} 様`,
-          `${orgName} のルーム「${roomName}」が予算上限の ${thresholdPct}（${currentSpend} / ${budgetLimit}）に達しました。`,
-          `コスト上限を確認する: ${actionUrl}`,
-        ].join("\n\n"),
-      }[locale];
-      const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Room <strong>${escapeHtml(roomName)}</strong> in <strong>${escapeHtml(orgName)}</strong> reached <strong>${escapeHtml(thresholdPct)}</strong> of its budget (${escapeHtml(currentSpend)} / ${escapeHtml(budgetLimit)}).</p><p>${renderEmailLink(actionUrl, "Review cost guardrails")}</p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Phòng <strong>${escapeHtml(roomName)}</strong> thuộc <strong>${escapeHtml(orgName)}</strong> đã đạt <strong>${escapeHtml(thresholdPct)}</strong> ngân sách (${escapeHtml(currentSpend)} / ${escapeHtml(budgetLimit)}).</p><p>${renderEmailLink(actionUrl, "Kiểm tra giới hạn chi phí")}</p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(orgName)}</strong> のルーム <strong>${escapeHtml(roomName)}</strong> が予算の <strong>${escapeHtml(thresholdPct)}</strong>（${escapeHtml(currentSpend)} / ${escapeHtml(budgetLimit)}）に到達しました。</p><p>${renderEmailLink(actionUrl, "コスト上限を確認する")}</p>`,
-      }[locale];
-      return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
-    }
+/**
+ * Cron sweep (M1 / T021): enqueues day-5 `payment_failed_dunning` emails for `past_due`
+ * subscriptions with `grace_until` within 2 days, deduplicated by
+ * `dunning_d5:${orgId}:${subId}:${graceUntil}`.
+ */
+export async function sweepPaymentFailedDunningEmails(
+  env: W8Bindings,
+  nowMs: number = Date.now(),
+): Promise<{ enqueued: number; skipped: number }> {
+  if (!isUltraFlagEnabled(env, "W8_SYSTEM_EMAILS_ENABLED") || !env?.DB) {
+    return { enqueued: 0, skipped: 0 };
   }
+  const nowIso = new Date(nowMs).toISOString();
+  const windowEndIso = new Date(nowMs + 2 * 86_400_000).toISOString();
+  const rows = await env.DB.prepare(
+    `SELECT bs.dodo_subscription_id, bs.org_id, bs.user_id, bs.grace_until, bs.dunning_attempt,
+            o.name AS org_name, o.created_by_user_id
+     FROM billing_subscriptions bs
+     JOIN organizations o ON o.id = bs.org_id
+     WHERE bs.status = 'past_due'
+       AND bs.org_id IS NOT NULL
+       AND o.status = 'active'
+       AND bs.grace_until IS NOT NULL
+       AND bs.grace_until > ?
+       AND bs.grace_until <= ?
+       AND NOT EXISTS (
+         SELECT 1 FROM w8_email_idempotency ei
+         WHERE ei.org_id = bs.org_id
+           AND ei.idempotency_key = 'dunning_d5:' || bs.org_id || ':' || bs.dodo_subscription_id || ':' || bs.grace_until
+       )
+     ORDER BY bs.grace_until ASC
+     LIMIT 100`,
+  )
+    .bind(nowIso, windowEndIso)
+    .all<{
+      dodo_subscription_id: string;
+      org_id: string;
+      user_id: string;
+      grace_until: string;
+      dunning_attempt: number;
+      org_name: string;
+      created_by_user_id: string;
+    }>();
+
+  const billingUrl = billingUrlForEnv(env);
+  let enqueued = 0;
+  let skipped = 0;
+  for (const row of rows.results ?? []) {
+    const contact = await resolveOrgOwnerEmail(env.DB, row.created_by_user_id, row.user_id);
+    if (!contact) {
+      skipped += 1;
+      continue;
+    }
+    const res = await enqueueTransactionalEmail(env, {
+      orgId: row.org_id,
+      toEmail: contact.email,
+      templateCode: "payment_failed_dunning",
+      locale: "en",
+      orgName: row.org_name,
+      idempotencyKey: `dunning_d5:${row.org_id}:${row.dodo_subscription_id}:${row.grace_until}`,
+      variables: {
+        display_name: contact.displayName,
+        attempt: Math.max(2, (row.dunning_attempt ?? 0) + 1),
+        grace_until: row.grace_until,
+        billing_url: billingUrl,
+      },
+      nowMs,
+    });
+    if (res.ok && res.enqueued) enqueued += 1;
+    else skipped += 1;
+  }
+  return { enqueued, skipped };
+}
+
+/**
+ * Cron sweep (M1 / T021): downgrades `past_due` subscriptions whose 7-day `grace_until`
+ * has elapsed back to `free` with `entitlement_status = 'revoked'`.
+ */
+export async function sweepExpiredGraceSubscriptions(
+  env: W8Bindings,
+  nowMs: number = Date.now(),
+): Promise<{ downgraded: number }> {
+  if (!env?.DB) return { downgraded: 0 };
+  const nowIso = new Date(nowMs).toISOString();
+  const res = await env.DB.prepare(
+    `UPDATE billing_subscriptions
+     SET status = 'free',
+         plan_code = 'free',
+         plan_tier = 'free',
+         entitlement_status = 'revoked',
+         grace_until = NULL,
+         updated_at = ?
+     WHERE dodo_subscription_id IN (
+       SELECT dodo_subscription_id
+       FROM billing_subscriptions
+       WHERE status = 'past_due'
+         AND grace_until IS NOT NULL
+         AND grace_until <= ?
+       ORDER BY grace_until ASC
+       LIMIT 100
+     )`,
+  )
+    .bind(nowIso, nowIso)
+    .run();
+  return { downgraded: res.meta?.changes ?? 0 };
+}
+
+function orgHistoryDaysSql(orgIdExpr: string): string {
+  return `CASE
+    WHEN EXISTS (
+      SELECT 1 FROM billing_subscriptions bs
+      WHERE bs.org_id = ${orgIdExpr}
+        AND (
+          bs.status IN ('active', 'trialing')
+          OR (bs.status = 'past_due' AND bs.grace_until IS NOT NULL AND bs.grace_until > ?)
+        )
+        AND (bs.plan_tier = 'team' OR bs.plan_code LIKE 'team%')
+    ) THEN ?
+    WHEN EXISTS (
+      SELECT 1 FROM billing_subscriptions bs
+      WHERE bs.org_id = ${orgIdExpr}
+        AND (
+          bs.status IN ('active', 'trialing')
+          OR (bs.status = 'past_due' AND bs.grace_until IS NOT NULL AND bs.grace_until > ?)
+        )
+        AND (bs.plan_tier = 'pro' OR bs.plan_code LIKE 'pro%')
+    ) THEN ?
+    ELSE ?
+  END`;
+}
+
+/**
+ * Cron sweep (M1 / T021): prunes expired D1 outbox entries and D1 room history
+ * (`room_activity`, `w3_thread_messages`) beyond each org's canonical plan `history_days`
+ * in bounded batches of 500 rows per tick. Does not delete immutable `domain_events` or DO SQLite.
+ */
+export async function sweepPlanHistoryRetention(
+  env: W8Bindings,
+  nowMs: number = Date.now(),
+): Promise<{
+  pruned_outbox: number;
+  pruned_idempotency: number;
+  pruned_room_activity: number;
+  pruned_thread_messages: number;
+}> {
+  if (!flagOn(env?.BILLING_ENABLED) || !env?.DB) {
+    return {
+      pruned_outbox: 0,
+      pruned_idempotency: 0,
+      pruned_room_activity: 0,
+      pruned_thread_messages: 0,
+    };
+  }
+  const nowIso = new Date(nowMs).toISOString();
+  const teamDays = PLANS.team.historyDays;
+  const proDays = PLANS.pro.historyDays;
+  const freeDays = PLANS.free.historyDays;
+
+  const outboxRes = await env.DB.prepare(
+    `DELETE FROM w8_system_email_outbox
+     WHERE id IN (
+       SELECT t.id
+       FROM w8_system_email_outbox t
+       WHERE t.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ', ?, '-' || (${orgHistoryDaysSql("t.org_id")}) || ' days')
+       ORDER BY t.created_at ASC
+       LIMIT 500
+     )`,
+  )
+    .bind(nowIso, nowIso, teamDays, nowIso, proDays, freeDays)
+    .run();
+
+  const idemRes = await env.DB.prepare(
+    `DELETE FROM w8_email_idempotency
+     WHERE rowid IN (
+       SELECT ei.rowid
+       FROM w8_email_idempotency ei
+       WHERE NOT EXISTS (
+         SELECT 1 FROM w8_system_email_outbox o WHERE o.id = ei.outbox_id
+       )
+       LIMIT 500
+     )`,
+  ).run();
+
+  const activityRes = await env.DB.prepare(
+    `DELETE FROM room_activity
+     WHERE id IN (
+       SELECT t.id
+       FROM room_activity t
+       WHERE t.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ', ?, '-' || (${orgHistoryDaysSql("t.org_id")}) || ' days')
+       ORDER BY t.created_at ASC
+       LIMIT 500
+     )`,
+  )
+    .bind(nowIso, nowIso, teamDays, nowIso, proDays, freeDays)
+    .run();
+
+  const threadRes = await env.DB.prepare(
+    `DELETE FROM w3_thread_messages
+     WHERE id IN (
+       SELECT t.id
+       FROM w3_thread_messages t
+       WHERE t.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ', ?, '-' || (${orgHistoryDaysSql("t.org_id")}) || ' days')
+       ORDER BY t.created_at ASC
+       LIMIT 500
+     )`,
+  )
+    .bind(nowIso, nowIso, teamDays, nowIso, proDays, freeDays)
+    .run();
+
+  return {
+    pruned_outbox: outboxRes.meta?.changes ?? 0,
+    pruned_idempotency: idemRes.meta?.changes ?? 0,
+    pruned_room_activity: activityRes.meta?.changes ?? 0,
+    pruned_thread_messages: threadRes.meta?.changes ?? 0,
+  };
+}
+
+/**
+ * Cron sweep (M1 / T021): enqueues up to 20 pending Dodo subscription cancellations
+ * (`dodo_cancel_pending = 1`) onto `env.DOMAIN_EVENTS`.
+ */
+export async function sweepDodoCancelPending(env: W8Bindings): Promise<{ enqueued: number }> {
+  if (!env?.DB || !env.DOMAIN_EVENTS || typeof env.DOMAIN_EVENTS.send !== "function") {
+    return { enqueued: 0 };
+  }
+  const rows = await env.DB.prepare(
+    `SELECT org_id, dodo_subscription_id
+     FROM billing_subscriptions
+     WHERE dodo_cancel_pending = 1
+       AND org_id IS NOT NULL
+     ORDER BY updated_at ASC
+     LIMIT 20`,
+  ).all<{ org_id: string; dodo_subscription_id: string }>();
+
+  let enqueued = 0;
+  for (const row of rows.results ?? []) {
+    await env.DOMAIN_EVENTS.send({
+      kind: "v12_dodo_cancel_retry",
+      org_id: row.org_id,
+      dodo_subscription_id: row.dodo_subscription_id,
+    });
+    enqueued += 1;
+  }
+  return { enqueued };
 }
 
 function sanitizeOutboxRow(row: OutboxRow) {
@@ -1445,6 +2070,7 @@ export function registerW8StatusEmailRoutes(
       templateCode as SystemEmailTemplateCode,
       locale as SystemEmailLocale,
       variables,
+      { deployed: isDeployedEnv(c.env.ENV) },
     );
 
     c.header("cache-control", "no-store");
@@ -1459,6 +2085,16 @@ export function registerW8StatusEmailRoutes(
   app.post("/orgs/:orgId/emails/v2/send", async (c) => {
     const auth = await requireHumanOrgAdmin(c);
     if (!auth.ok) return auth.response;
+
+    if (await bumped(c.env.DB, `w8_email:org:${auth.orgId}`, ORG_EMAIL_HOURLY_LIMIT, 60)) {
+      c.header("retry-after", "3600");
+      return w8Err(
+        c,
+        429,
+        "RATE_LIMITED",
+        `Organization email rate limit exceeded (${ORG_EMAIL_HOURLY_LIMIT}/hour).`,
+      );
+    }
 
     const body = await readJsonObj(c);
     if (!body) {
@@ -1481,6 +2117,22 @@ export function registerW8StatusEmailRoutes(
       return w8Err(c, 400, "INVALID_INPUT", "Unsupported template_code.");
     }
     const typedTemplate = templateCode as SystemEmailTemplateCode;
+    if (INVOICE_BLOCKED_TEMPLATES.has(typedTemplate)) {
+      return w8Err(
+        c,
+        403,
+        "FORBIDDEN",
+        "Invoice emails are sent automatically by the billing system.",
+      );
+    }
+    if (!ADMIN_SENDABLE_TEMPLATES.has(typedTemplate)) {
+      return w8Err(
+        c,
+        403,
+        "FORBIDDEN",
+        "System lifecycle emails are sent automatically by Kumiro.",
+      );
+    }
 
     const localeRaw =
       typeof body.locale === "string" && body.locale.trim().length > 0
@@ -1511,108 +2163,55 @@ export function registerW8StatusEmailRoutes(
     }
     const idempotencyKey = explicitIdem || `idem_${randomHex(16)}`;
 
-    const deliveryModeSetting = (
-      c.env.SYSTEM_EMAIL_DELIVERY_MODE?.trim() || "dry_run"
-    ).toLowerCase();
-    if (deliveryModeSetting !== "dry_run" && deliveryModeSetting !== "webhook") {
-      return w8Err(c, 503, "EMAIL_PROVIDER_UNCONFIGURED", "Email delivery mode is not configured.");
+    const validated = await validateEnabledEmailTransport(c.env, { fetcher });
+    if (!validated.ok) {
+      return w8Err(c, validated.status, validated.code, validated.message);
     }
-
-    let safeWebhookUrl: URL | null = null;
-    if (deliveryModeSetting === "webhook") {
-      const rawWebhookUrl = c.env.SYSTEM_EMAIL_WEBHOOK_URL?.trim() || "";
-      if (!rawWebhookUrl) {
-        return w8Err(
-          c,
-          503,
-          "EMAIL_PROVIDER_UNCONFIGURED",
-          "SYSTEM_EMAIL_WEBHOOK_URL is required in webhook delivery mode.",
-        );
-      }
-      const checked = await resolveAndAssertSafeWebhookUrl(rawWebhookUrl, fetcher);
-      if (!checked.ok) {
-        return w8Err(
-          c,
-          400,
-          "UNSAFE_EMAIL_WEBHOOK_URL",
-          `Email webhook URL rejected (${checked.reason}).`,
-        );
-      }
-      safeWebhookUrl = checked.url;
+    if (!validated.enabled) {
+      return w8Err(c, 404, "FEATURE_DISABLED", "Feature is disabled.");
     }
-
-    const rawFromDomain = c.env.SYSTEM_EMAIL_FROM_DOMAIN?.trim().toLowerCase() || "";
-    const fromDomain =
-      rawFromDomain && DOMAIN_RE.test(rawFromDomain) ? rawFromDomain : "mail.kumiro.example";
+    const transport = validated.transport;
+    const providerName = providerNameForProvider(transport.provider);
+    const fromDomain = transport.fromDomain;
 
     const recipientHash = await sha256Hex(rawToEmail.toLowerCase());
-    const rendered = renderSystemEmailTemplate(typedTemplate, typedLocale, {
-      ...((rawVars as Record<string, unknown> | undefined) ?? {}),
-      org_name: auth.orgName,
-    });
+    const rendered = renderSystemEmailTemplate(
+      typedTemplate,
+      typedLocale,
+      {
+        ...((rawVars as Record<string, unknown> | undefined) ?? {}),
+        org_name: auth.orgName,
+      },
+      { deployed: isDeployedEnv(c.env.ENV) },
+    );
 
-    const dispatchEmailWebhook = async (
+    const dispatchViaTransport = async (
       targetEmailId: string,
     ): Promise<{
-      storedDeliveryMode: OutboxRow["delivery_mode"];
+      storedDeliveryMode: OutboxDeliveryMode;
       errorCode: string | null;
+      status: number;
     }> => {
-      if (!safeWebhookUrl) {
-        return { storedDeliveryMode: "failed", errorCode: "EMAIL_PROVIDER_UNCONFIGURED" };
-      }
-      const rawWebhookAuth = c.env.SYSTEM_EMAIL_WEBHOOK_TOKEN;
-      const bearerValue = typeof rawWebhookAuth === "string" ? rawWebhookAuth.trim() : "";
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-        "x-idempotency-key": idempotencyKey,
-      };
-      if (bearerValue) {
-        headers.authorization = `Bearer ${bearerValue}`;
-      }
-      let nextMode: OutboxRow["delivery_mode"];
-      let nextErr: string | null = null;
-      try {
-        const res = await fetchWithTimeout(
-          fetcher,
-          safeWebhookUrl.toString(),
-          {
-            method: "POST",
-            redirect: "manual",
-            headers,
-            body: JSON.stringify({
-              id: targetEmailId,
-              org_id: auth.orgId,
-              template_code: typedTemplate,
-              locale: typedLocale,
-              to_email: rawToEmail,
-              recipient_hash: recipientHash,
-              from_domain: fromDomain,
-              subject: rendered.subject,
-              text: rendered.text,
-              html: rendered.html,
-              idempotency_key: idempotencyKey,
-            }),
-          },
-          5_000,
-        );
-        if (res.ok) {
-          nextMode = "webhook_dispatched";
-        } else {
-          nextMode = "failed";
-          nextErr = `WEBHOOK_HTTP_${res.status}`;
-        }
-      } catch {
-        nextMode = "failed";
-        nextErr = "WEBHOOK_REQUEST_FAILED";
-      }
+      const outcome = await transport.send({
+        to: rawToEmail,
+        subject: rendered.subject,
+        html: rendered.html,
+        text: rendered.text,
+        idempotencyKey,
+      });
+      const nextMode: OutboxDeliveryMode = outcome.ok
+        ? sentDeliveryModeForProvider(outcome.provider)
+        : "failed";
+      const nextErr = outcome.ok ? null : outcome.code;
 
       await c.env.DB.prepare(
         `UPDATE w8_system_email_outbox
-         SET delivery_mode = ?, provider_name = 'webhook_bridge', from_domain = ?, subject = ?, body_text = ?, body_html = ?, error_code = ?
+         SET delivery_mode = ?, provider_name = ?, from_domain = ?, subject = ?, body_text = ?, body_html = ?, error_code = ?, claimed_at = NULL
          WHERE id = ? AND org_id = ?`,
       )
         .bind(
           nextMode,
+          providerName,
           fromDomain,
           rendered.subject,
           rendered.text,
@@ -1623,7 +2222,11 @@ export function registerW8StatusEmailRoutes(
         )
         .run();
 
-      return { storedDeliveryMode: nextMode, errorCode: nextErr };
+      return {
+        storedDeliveryMode: nextMode,
+        errorCode: nextErr,
+        status: outcome.ok ? 200 : outcome.status,
+      };
     };
 
     const respondExistingOutbox = async (existingRow: OutboxRow): Promise<Response> => {
@@ -1641,7 +2244,15 @@ export function registerW8StatusEmailRoutes(
         );
       }
 
-      if (existingRow.delivery_mode !== "failed") {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const staleBeforeIso = new Date(nowMs - EMAIL_CLAIM_LEASE_MS).toISOString();
+
+      if (
+        SENT_DELIVERY_MODES.has(existingRow.delivery_mode) ||
+        (existingRow.delivery_mode === "pending" &&
+          isLeaseActive(existingRow.claimed_at, staleBeforeIso))
+      ) {
         c.header("cache-control", "no-store");
         return c.json({
           deduplicated: true,
@@ -1649,19 +2260,27 @@ export function registerW8StatusEmailRoutes(
         });
       }
 
-      const nextClaimProvider = deliveryModeSetting === "webhook" ? "webhook_bridge" : "dry_run";
-      const reclaimRes = await c.env.DB.prepare(
-        `UPDATE w8_system_email_outbox
-         SET delivery_mode = 'dry_run', provider_name = ?, error_code = NULL
-         WHERE id = ? AND org_id = ? AND delivery_mode = 'failed'`,
-      )
-        .bind(nextClaimProvider, existingRow.id, auth.orgId)
-        .run();
+      const reclaimRes =
+        existingRow.delivery_mode === "failed"
+          ? await c.env.DB.prepare(
+              `UPDATE w8_system_email_outbox
+               SET delivery_mode = 'pending', claimed_at = ?, provider_name = ?, error_code = NULL
+               WHERE id = ? AND org_id = ? AND delivery_mode = 'failed'`,
+            )
+              .bind(nowIso, providerName, existingRow.id, auth.orgId)
+              .run()
+          : await c.env.DB.prepare(
+              `UPDATE w8_system_email_outbox
+               SET claimed_at = ?, provider_name = ?, error_code = NULL
+               WHERE id = ? AND org_id = ? AND delivery_mode = 'pending'
+                 AND (claimed_at IS NULL OR claimed_at < ?)`,
+            )
+              .bind(nowIso, providerName, existingRow.id, auth.orgId, staleBeforeIso)
+              .run();
 
       if ((reclaimRes.meta.changes ?? 0) === 0) {
         const current = await c.env.DB.prepare(
-          `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
-                  from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
+          `SELECT ${OUTBOX_SELECT_COLS}
            FROM w8_system_email_outbox
            WHERE id = ? AND org_id = ?
            LIMIT 1`,
@@ -1683,16 +2302,7 @@ export function registerW8StatusEmailRoutes(
         );
       }
 
-      let retryDeliveryMode: OutboxRow["delivery_mode"] = "dry_run";
-      let retryProviderName = "dry_run";
-      let retryErrorCode: string | null = null;
-
-      if (deliveryModeSetting === "webhook" && safeWebhookUrl) {
-        retryProviderName = "webhook_bridge";
-        const dispatched = await dispatchEmailWebhook(existingRow.id);
-        retryDeliveryMode = dispatched.storedDeliveryMode;
-        retryErrorCode = dispatched.errorCode;
-      }
+      const dispatched = await dispatchViaTransport(existingRow.id);
 
       await recordSensitiveAuditIfEnabled(c.env, {
         orgId: auth.orgId,
@@ -1706,17 +2316,18 @@ export function registerW8StatusEmailRoutes(
           template_code: typedTemplate,
           locale: typedLocale,
           recipient_hash: recipientHash,
-          delivery_mode: retryDeliveryMode,
+          delivery_mode: dispatched.storedDeliveryMode,
+          provider_name: providerName,
           retried: true,
         },
       });
 
-      if (retryDeliveryMode === "failed") {
+      if (dispatched.storedDeliveryMode === "failed") {
         return w8Err(
           c,
-          502,
+          dispatched.status === 400 ? 400 : 502,
           "EMAIL_DELIVERY_FAILED",
-          `Email delivery webhook failed (${retryErrorCode ?? "UNKNOWN"}).`,
+          `Email delivery failed (${dispatched.errorCode ?? "UNKNOWN"}).`,
         );
       }
 
@@ -1725,83 +2336,67 @@ export function registerW8StatusEmailRoutes(
         deduplicated: false,
         email: sanitizeOutboxRow({
           ...existingRow,
-          delivery_mode: retryDeliveryMode,
-          provider_name: retryProviderName,
+          delivery_mode: dispatched.storedDeliveryMode,
+          provider_name: providerName,
           from_domain: fromDomain,
           subject: rendered.subject,
           body_text: rendered.text,
           body_html: rendered.html,
-          error_code: retryErrorCode,
+          error_code: dispatched.errorCode,
+          claimed_at: null,
         }),
       });
     };
 
-    const existing = await c.env.DB.prepare(
-      `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
-              from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
-       FROM w8_system_email_outbox
-       WHERE idempotency_key = ?
-       LIMIT 1`,
-    )
-      .bind(idempotencyKey)
-      .first<OutboxRow>();
-
+    const existing = await findOrgOutboxByIdempotency(c.env.DB, auth.orgId, idempotencyKey);
     if (existing) {
       return respondExistingOutbox(existing);
     }
 
     const emailId = `eml_${randomHex(16)}`;
     const nowIso = new Date().toISOString();
-    let storedDeliveryMode: OutboxRow["delivery_mode"] = "dry_run";
-    let providerName = "dry_run";
-    let errorCode: string | null = null;
 
-    // Atomically claim the idempotency slot before any outbound webhook call to prevent duplicate dispatch races.
-    const claimRes = await c.env.DB.prepare(
-      `INSERT INTO w8_system_email_outbox (
-         id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
-         from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
-       ) VALUES (?, ?, ?, ?, ?, 'dry_run', ?, ?, ?, ?, ?, ?, NULL, ?)
-       ON CONFLICT(org_id, idempotency_key) DO NOTHING`,
-    )
-      .bind(
+    // Atomically claim the org-scoped (org_id, idempotency_key) slot with 'pending' + claimed_at lease
+    // before any outbound provider call to prevent duplicate dispatch races.
+    const [claimRes] = await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO w8_system_email_outbox (
+           id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+           from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at, claimed_at
+         ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+         ON CONFLICT(org_id, idempotency_key) DO NOTHING`,
+      ).bind(
         emailId,
         auth.orgId,
         typedTemplate,
         typedLocale,
         recipientHash,
-        deliveryModeSetting === "webhook" ? "webhook_bridge" : "dry_run",
+        providerName,
         fromDomain,
         rendered.subject,
         rendered.text,
         rendered.html,
         idempotencyKey,
         nowIso,
-      )
-      .run();
-
-    if ((claimRes.meta.changes ?? 0) === 0) {
-      const raced = await c.env.DB.prepare(
-        `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
-                from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
+        nowIso,
+      ),
+      c.env.DB.prepare(
+        `INSERT OR IGNORE INTO w8_email_idempotency (org_id, idempotency_key, outbox_id, created_at)
+         SELECT org_id, idempotency_key, id, created_at
          FROM w8_system_email_outbox
-         WHERE org_id = ? AND idempotency_key = ?
-         LIMIT 1`,
-      )
-        .bind(auth.orgId, idempotencyKey)
-        .first<OutboxRow>();
+         WHERE org_id = ? AND idempotency_key = ?`,
+      ).bind(auth.orgId, idempotencyKey),
+    ]);
+
+    if ((claimRes?.meta?.changes ?? 0) === 0) {
+      const raced = await findOrgOutboxByIdempotency(c.env.DB, auth.orgId, idempotencyKey);
       if (raced) {
         return respondExistingOutbox(raced);
       }
       return w8Err(c, 503, "EMAIL_OUTBOX_ERROR", "Failed to record system email.");
     }
 
-    if (deliveryModeSetting === "webhook" && safeWebhookUrl) {
-      providerName = "webhook_bridge";
-      const dispatched = await dispatchEmailWebhook(emailId);
-      storedDeliveryMode = dispatched.storedDeliveryMode;
-      errorCode = dispatched.errorCode;
-    }
+    const dispatched = await dispatchViaTransport(emailId);
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: auth.orgId,
@@ -1815,16 +2410,17 @@ export function registerW8StatusEmailRoutes(
         template_code: typedTemplate,
         locale: typedLocale,
         recipient_hash: recipientHash,
-        delivery_mode: storedDeliveryMode,
+        delivery_mode: dispatched.storedDeliveryMode,
+        provider_name: providerName,
       },
     });
 
-    if (storedDeliveryMode === "failed") {
+    if (dispatched.storedDeliveryMode === "failed") {
       return w8Err(
         c,
-        502,
+        dispatched.status === 400 ? 400 : 502,
         "EMAIL_DELIVERY_FAILED",
-        `Email delivery webhook failed (${errorCode ?? "UNKNOWN"}).`,
+        `Email delivery failed (${dispatched.errorCode ?? "UNKNOWN"}).`,
       );
     }
 
@@ -1838,15 +2434,16 @@ export function registerW8StatusEmailRoutes(
           template_code: typedTemplate,
           locale: typedLocale,
           recipient_hash: recipientHash,
-          delivery_mode: storedDeliveryMode,
+          delivery_mode: dispatched.storedDeliveryMode,
           provider_name: providerName,
           from_domain: fromDomain,
           subject: rendered.subject,
           body_text: rendered.text,
           body_html: rendered.html,
           idempotency_key: idempotencyKey,
-          error_code: errorCode,
+          error_code: dispatched.errorCode,
           created_at: nowIso,
+          claimed_at: null,
         }),
       },
       201,
@@ -1881,8 +2478,7 @@ export function registerW8StatusEmailRoutes(
 
     const rowsRes = templateFilter
       ? await c.env.DB.prepare(
-          `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
-                  from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
+          `SELECT ${OUTBOX_SELECT_COLS}
            FROM w8_system_email_outbox
            WHERE org_id = ? AND template_code = ?
            ORDER BY created_at DESC, id ASC
@@ -1891,8 +2487,7 @@ export function registerW8StatusEmailRoutes(
           .bind(auth.orgId, templateFilter, limit)
           .all<OutboxRow>()
       : await c.env.DB.prepare(
-          `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
-                  from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
+          `SELECT ${OUTBOX_SELECT_COLS}
            FROM w8_system_email_outbox
            WHERE org_id = ?
            ORDER BY created_at DESC, id ASC

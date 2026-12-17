@@ -79,7 +79,7 @@ function createW8TestApp(fetcher?: typeof fetch): ApiApp {
   return app as unknown as ApiApp;
 }
 
-function w8Env(overrides: Record<string, string | undefined> = {}): Env {
+function w8Env(overrides: Record<string, unknown> = {}): Env {
   const base: Record<string, unknown> = {
     ...env,
     V7_GATEWAY_ENABLED: "0",
@@ -525,7 +525,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     expect(chg2.status).toBe(429);
   });
 
-  it("renders all 5x3=15 email templates safely with HTML escaping, CRLF stripping, and accurate Kumiro pricing", () => {
+  it("renders all system email templates across 3 locales safely with HTML escaping, CRLF stripping, and accurate Kumiro pricing", () => {
     expect(escapeHtml(`&<>"'`)).toBe("&amp;&lt;&gt;&quot;&#39;");
 
     const xssPayload = `<script>alert(1)</script><img src=x onerror="alert('xss')">`;
@@ -535,18 +535,27 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
       for (const locale of SYSTEM_EMAIL_LOCALES) {
         const rendered = renderSystemEmailTemplate(templateCode, locale, {
           org_name: crlfPayload,
+          display_name: xssPayload,
           recipient_name: xssPayload,
           inviter_name: xssPayload,
           room_name: xssPayload,
           plan_name: `Pro & <script>${xssPayload}</script>`,
           invoice_id: `inv_1\r\nX-Injected: yes`,
           amount_display: `$8.00 <script>`,
+          tax_display: `$0.80`,
+          invoice_date: `2026-12-17`,
           billing_period: `monthly\r\n`,
           role: `admin<script>`,
+          expires_at: `2026-12-24T00:00:00Z`,
+          attempt: `2`,
+          grace_until: `2026-12-24T00:00:00Z`,
+          scheduled_for: `2026-12-24T00:00:00Z`,
+          deleted_at: `2026-12-24T00:00:00Z`,
           current_spend: `$19.00<script>`,
           budget_limit: `$20.00"`,
           threshold_pct: `95%`,
           days_remaining: `2`,
+          trial_ends_at: `2026-12-19T00:00:00Z`,
           action_url: "javascript:alert(1)",
         });
 
@@ -579,7 +588,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     }
   });
 
-  it("enforces human owner/admin RBAC, zero-PII recipient_hash, idempotency, dry_run default, and webhook SSRF/fail-closed checks", async () => {
+  it("enforces human owner/admin RBAC, zero-PII recipient_hash, org-scoped idempotency, cloudflare default, invoice block, and webhook SSRF/fail-closed checks", async () => {
     const fetchCalls: Array<{ url: string; body: string }> = [];
     const mockFetcher: typeof fetch = async (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
@@ -708,16 +717,49 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
       .first<{ n: number }>();
     expect(countAfterPreview?.n).toBe(0);
 
-    // Default dry_run sends ZERO network requests and stores ONLY recipient_hash
+    // Missing EMAIL binding and dry_run mode fail closed with 503 EMAIL_PROVIDER_UNCONFIGURED
     const rawRecipient = "Founder.Name+test@kumiro.example";
     const expectedHash = await sha256Hex(rawRecipient.toLowerCase());
-    const dryRes = await app.fetch(
+    for (const badEnv of [w8Env(), w8Env({ SYSTEM_EMAIL_DELIVERY_MODE: "dry_run" })]) {
+      const unconfiguredRes = await app.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${ownerToken}`,
+          },
+          body: JSON.stringify({
+            to_email: rawRecipient,
+            template_code: "welcome",
+            locale: "vi",
+          }),
+        }),
+        badEnv,
+        ctx,
+      );
+      expect(unconfiguredRes.status).toBe(503);
+      expect(((await unconfiguredRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "EMAIL_PROVIDER_UNCONFIGURED",
+      );
+    }
+
+    // Default Cloudflare Email Sending dispatches via env.EMAIL binding and stores ONLY recipient_hash
+    const cfCalls: unknown[] = [];
+    const cfEnv = w8Env({
+      EMAIL: {
+        async send(builder: unknown) {
+          cfCalls.push(builder);
+          return { messageId: `msg_cf_${cfCalls.length}` };
+        },
+      },
+    });
+    const sendRes = await app.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${ownerToken}`,
-          "x-idempotency-key": "idem_w8_dry_001",
+          "x-idempotency-key": "idem_w8_cf_001",
         },
         body: JSON.stringify({
           to_email: rawRecipient,
@@ -726,27 +768,32 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
           variables: { recipient_name: "Founder" },
         }),
       }),
-      w8Env(),
+      cfEnv,
       ctx,
     );
-    expect(dryRes.status).toBe(201);
-    const dryJson = (await dryRes.json()) as {
+    expect(sendRes.status).toBe(201);
+    const sendJson = (await sendRes.json()) as {
       deduplicated: boolean;
       email: {
         id: string;
         delivery_mode: string;
+        provider_name: string;
+        from_domain: string;
         recipient_hash: string;
         idempotency_key: string;
       };
     };
-    expect(dryJson.deduplicated).toBe(false);
-    expect(dryJson.email.delivery_mode).toBe("dry_run");
-    expect(dryJson.email.recipient_hash).toBe(expectedHash);
+    expect(sendJson.deduplicated).toBe(false);
+    expect(sendJson.email.delivery_mode).toBe("cloudflare_sent");
+    expect(sendJson.email.provider_name).toBe("cloudflare");
+    expect(sendJson.email.from_domain).toBe("mail.kumiro.dev");
+    expect(sendJson.email.recipient_hash).toBe(expectedHash);
+    expect(cfCalls.length).toBe(1);
     expect(fetchCalls.length).toBe(0);
 
     // Verify raw email does NOT appear anywhere in outbox DB row
     const dbRow = await env.DB.prepare(`SELECT * FROM w8_system_email_outbox WHERE id = ? LIMIT 1`)
-      .bind(dryJson.email.id)
+      .bind(sendJson.email.id)
       .first<Record<string, unknown>>();
     expect(dbRow).toBeTruthy();
     expect(JSON.stringify(dbRow)).not.toContain(rawRecipient);
@@ -759,7 +806,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${ownerToken}`,
-          "x-idempotency-key": "idem_w8_dry_001",
+          "x-idempotency-key": "idem_w8_cf_001",
         },
         body: JSON.stringify({
           to_email: rawRecipient,
@@ -767,22 +814,23 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
           locale: "vi",
         }),
       }),
-      w8Env(),
+      cfEnv,
       ctx,
     );
     expect(dupRes.status).toBe(200);
     const dupJson = (await dupRes.json()) as { deduplicated: boolean; email: { id: string } };
     expect(dupJson.deduplicated).toBe(true);
-    expect(dupJson.email.id).toBe(dryJson.email.id);
+    expect(dupJson.email.id).toBe(sendJson.email.id);
+    expect(cfCalls.length).toBe(1);
 
-    // Idempotency conflict across orgs
-    const crossOrgDup = await app.fetch(
+    // Idempotency keys are strictly scoped by (org_id, idempotency_key): another org may reuse the same key
+    const crossOrgSend = await app.fetch(
       new Request(`https://placeholder-api.test/orgs/${otherOrg.id}/emails/v2/send`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${otherOwnerToken}`,
-          "x-idempotency-key": "idem_w8_dry_001",
+          "x-idempotency-key": "idem_w8_cf_001",
         },
         body: JSON.stringify({
           to_email: "other@kumiro.example",
@@ -790,10 +838,41 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
           locale: "en",
         }),
       }),
-      w8Env(),
+      cfEnv,
       ctx,
     );
-    expect(crossOrgDup.status).toBe(409);
+    expect(crossOrgSend.status).toBe(201);
+    const crossOrgJson = (await crossOrgSend.json()) as {
+      deduplicated: boolean;
+      email: { id: string };
+    };
+    expect(crossOrgJson.deduplicated).toBe(false);
+    expect(crossOrgJson.email.id).not.toBe(sendJson.email.id);
+    expect(cfCalls.length).toBe(2);
+
+    // Org admins are blocked from sending fake invoice / invoice_receipt emails (403 FORBIDDEN)
+    for (const blockedTpl of ["invoice", "invoice_receipt"]) {
+      const blockedRes = await app.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${ownerToken}`,
+          },
+          body: JSON.stringify({
+            to_email: rawRecipient,
+            template_code: blockedTpl,
+            locale: "en",
+          }),
+        }),
+        cfEnv,
+        ctx,
+      );
+      expect(blockedRes.status, blockedTpl).toBe(403);
+      expect(((await blockedRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "FORBIDDEN",
+      );
+    }
 
     // Outbox listing returns hashed recipient and never raw email
     const outboxRes = await app.fetch(
@@ -808,7 +887,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     expect(outboxText).toContain(expectedHash);
     expect(outboxText).not.toContain(rawRecipient.toLowerCase());
 
-    // Webhook mode without URL fails closed 503 EMAIL_PROVIDER_UNCONFIGURED
+    // Webhook mode without URL or HMAC secret fails closed 503 EMAIL_PROVIDER_UNCONFIGURED
     const noUrlRes = await app.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
         method: "POST",
@@ -818,7 +897,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
         },
         body: JSON.stringify({
           to_email: rawRecipient,
-          template_code: "invoice",
+          template_code: "welcome",
           locale: "en",
         }),
       }),
@@ -827,6 +906,30 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     );
     expect(noUrlRes.status).toBe(503);
     expect(((await noUrlRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "EMAIL_PROVIDER_UNCONFIGURED",
+    );
+
+    const noSecretRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          to_email: rawRecipient,
+          template_code: "welcome",
+          locale: "en",
+        }),
+      }),
+      w8Env({
+        SYSTEM_EMAIL_DELIVERY_MODE: "webhook",
+        SYSTEM_EMAIL_WEBHOOK_URL: "https://mail-relay.kumiro.example/send",
+      }),
+      ctx,
+    );
+    expect(noSecretRes.status).toBe(503);
+    expect(((await noSecretRes.json()) as { error?: { code?: string } }).error?.code).toBe(
       "EMAIL_PROVIDER_UNCONFIGURED",
     );
 
@@ -846,13 +949,14 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
           },
           body: JSON.stringify({
             to_email: rawRecipient,
-            template_code: "invoice",
+            template_code: "welcome",
             locale: "en",
           }),
         }),
         w8Env({
           SYSTEM_EMAIL_DELIVERY_MODE: "webhook",
           SYSTEM_EMAIL_WEBHOOK_URL: unsafeUrl,
+          SYSTEM_EMAIL_WEBHOOK_SECRET: "placeholder-w8-webhook-hmac-secret",
         }),
         ctx,
       );
@@ -881,6 +985,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
       w8Env({
         SYSTEM_EMAIL_DELIVERY_MODE: "webhook",
         SYSTEM_EMAIL_WEBHOOK_URL: "https://mail-relay.kumiro.example/send",
+        SYSTEM_EMAIL_WEBHOOK_SECRET: "placeholder-w8-webhook-hmac-secret",
         SYSTEM_EMAIL_WEBHOOK_TOKEN: "placeholder_webhook_token_12345",
       }),
       ctx,
@@ -904,7 +1009,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
         },
         body: JSON.stringify({
           to_email: rawRecipient,
-          template_code: "trial_expiring",
+          template_code: "budget_alert",
           locale: "en",
           idempotency_key: "idem_w8_webhook_fail",
         }),
@@ -912,6 +1017,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
       w8Env({
         SYSTEM_EMAIL_DELIVERY_MODE: "webhook",
         SYSTEM_EMAIL_WEBHOOK_URL: "https://fail-mail.kumiro.example/send",
+        SYSTEM_EMAIL_WEBHOOK_SECRET: "placeholder-w8-webhook-hmac-secret",
       }),
       ctx,
     );
@@ -1055,6 +1161,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     const sendEnv = w8Env({
       SYSTEM_EMAIL_DELIVERY_MODE: "webhook",
       SYSTEM_EMAIL_WEBHOOK_URL: "https://mail-relay.kumiro.example/send",
+      SYSTEM_EMAIL_WEBHOOK_SECRET: "placeholder-w8-webhook-hmac-secret-race",
     });
 
     // Preview must ignore spoofed org_name and untrusted external action_url
@@ -1145,7 +1252,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
         },
         body: JSON.stringify({
           to_email: "placeholder-race@kumiro.example",
-          template_code: "invoice",
+          template_code: "budget_alert",
           locale: "en",
           idempotency_key: "idem_w8_concurrent_race",
         }),
@@ -1460,6 +1567,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     const webhookEnv = w8Env({
       SYSTEM_EMAIL_DELIVERY_MODE: "webhook",
       SYSTEM_EMAIL_WEBHOOK_URL: "https://mail-relay.kumiro.example/send",
+      SYSTEM_EMAIL_WEBHOOK_SECRET: "placeholder-w8-webhook-hmac-secret-retry",
       SYSTEM_EMAIL_WEBHOOK_TOKEN: "placeholder_webhook_token_retry",
     });
 
@@ -1475,7 +1583,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
         },
         body: JSON.stringify({
           to_email: "placeholder-retry@kumiro.example",
-          template_code: "trial_expiring",
+          template_code: "budget_alert",
           locale: "en",
           idempotency_key: retryIdempotencyValue,
         }),
@@ -1487,14 +1595,14 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     expect(webhookDispatches.length).toBe(1);
 
     const failedBeforeRetry = await env.DB.prepare(
-      `SELECT id, delivery_mode, error_code FROM w8_system_email_outbox WHERE idempotency_key = ?`,
+      `SELECT id, delivery_mode, error_code FROM w8_system_email_outbox WHERE org_id = ? AND idempotency_key = ?`,
     )
-      .bind(retryIdempotencyValue)
+      .bind(org.id, retryIdempotencyValue)
       .first<{ id: string; delivery_mode: string; error_code: string | null }>();
     expect(failedBeforeRetry?.delivery_mode).toBe("failed");
     expect(failedBeforeRetry?.error_code).toBe("WEBHOOK_HTTP_503");
 
-    // 2. Cross-org collision on a failed key returns generic 409 without leaking org_id/subject/hash
+    // 2. Another org may independently reuse the same idempotency_key without colliding or seeing org's failed row
     shouldFailUpstream = false;
     const crossOrgAttempt = await app.fetch(
       new Request(`https://placeholder-api.test/orgs/${otherOrg.id}/emails/v2/send`, {
@@ -1505,7 +1613,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
         },
         body: JSON.stringify({
           to_email: "placeholder-retry@kumiro.example",
-          template_code: "trial_expiring",
+          template_code: "budget_alert",
           locale: "en",
           idempotency_key: retryIdempotencyValue,
         }),
@@ -1513,11 +1621,11 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
       webhookEnv,
       ctx,
     );
-    expect(crossOrgAttempt.status).toBe(409);
+    expect(crossOrgAttempt.status).toBe(201);
     const crossOrgText = await crossOrgAttempt.text();
     expect(crossOrgText).not.toContain(org.id);
     expect(crossOrgText).not.toContain(failedBeforeRetry?.id ?? "");
-    expect(webhookDispatches.length).toBe(1);
+    expect(webhookDispatches.length).toBe(2);
 
     // 3. Mismatched payload on same org also returns 409 without re-dispatching
     const mismatchAttempt = await app.fetch(
@@ -1529,7 +1637,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
         },
         body: JSON.stringify({
           to_email: "placeholder-retry@kumiro.example",
-          template_code: "invoice",
+          template_code: "welcome",
           locale: "en",
           idempotency_key: retryIdempotencyValue,
         }),
@@ -1538,7 +1646,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
       ctx,
     );
     expect(mismatchAttempt.status).toBe(409);
-    expect(webhookDispatches.length).toBe(1);
+    expect(webhookDispatches.length).toBe(2);
 
     // 4. Same org + matching payload retries the 'failed' row and transitions to 'webhook_dispatched'
     const retryRes = await app.fetch(
@@ -1550,7 +1658,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
         },
         body: JSON.stringify({
           to_email: "placeholder-retry@kumiro.example",
-          template_code: "trial_expiring",
+          template_code: "budget_alert",
           locale: "en",
           idempotency_key: retryIdempotencyValue,
         }),
@@ -1573,12 +1681,12 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     expect(retryJson.email.delivery_mode).toBe("webhook_dispatched");
     expect(retryJson.email.provider_name).toBe("webhook_bridge");
     expect(retryJson.email.error_code).toBeNull();
-    expect(webhookDispatches.length).toBe(2);
+    expect(webhookDispatches.length).toBe(3);
 
     const rowAfterRetry = await env.DB.prepare(
-      `SELECT delivery_mode, error_code FROM w8_system_email_outbox WHERE idempotency_key = ?`,
+      `SELECT delivery_mode, error_code FROM w8_system_email_outbox WHERE org_id = ? AND idempotency_key = ?`,
     )
-      .bind(retryIdempotencyValue)
+      .bind(org.id, retryIdempotencyValue)
       .first<{ delivery_mode: string; error_code: string | null }>();
     expect(rowAfterRetry?.delivery_mode).toBe("webhook_dispatched");
     expect(rowAfterRetry?.error_code).toBeNull();
@@ -1593,7 +1701,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
         },
         body: JSON.stringify({
           to_email: "placeholder-retry@kumiro.example",
-          template_code: "trial_expiring",
+          template_code: "budget_alert",
           locale: "en",
           idempotency_key: retryIdempotencyValue,
         }),
@@ -1609,7 +1717,7 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     expect(replayJson.deduplicated).toBe(true);
     expect(replayJson.email.id).toBe(failedBeforeRetry?.id);
     expect(replayJson.email.delivery_mode).toBe("webhook_dispatched");
-    expect(webhookDispatches.length).toBe(2);
+    expect(webhookDispatches.length).toBe(3);
   });
 
   it("derives BASELINE_CHANGELOG_ENTRIES 1:1 from docs/changelog/entries.json", () => {
