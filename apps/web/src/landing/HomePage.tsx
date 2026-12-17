@@ -1,8 +1,9 @@
 import { ArrowRight, Check } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import { readReferralCode, rememberReferralCode } from "../api/session-probe";
 import { AGENT_BRANDS, AgentLogo, type AgentBrandId } from "../shared/agent-logos";
-import { CONSOLE_URL } from "../shared/constants";
+import { CONSOLE_URL, isSignupEnabled } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import { ConvergenceRoomIcon, ProtocolAcpIcon } from "../shared/kumiro-icons";
 import { useReducedMotion } from "../shared/motion/tokens";
@@ -72,7 +73,18 @@ export function HomePage() {
     }
   }, [location.hash, reduced]);
 
+  useEffect(() => {
+    const refParam = new URLSearchParams(location.search).get("ref");
+    if (refParam) rememberReferralCode(refParam);
+  }, [location.search]);
+
   const go = (to: string) => navigateWithTransition(navigate, to);
+  const signupOpen = isSignupEnabled();
+  const rawRef = new URLSearchParams(location.search).get("ref")?.trim() ?? "";
+  const activeRef = (/^[A-Za-z0-9_-]{2,64}$/.test(rawRef) ? rawRef : null) ?? readReferralCode();
+  const primaryAuthHref = `${CONSOLE_URL}/${signupOpen ? "signup" : "login"}${
+    activeRef ? `?ref=${encodeURIComponent(activeRef)}` : ""
+  }`;
 
   const selectedQuick = QUICK_CLIENTS.find((c) => c[0] === quickAgent) ?? QUICK_CLIENTS[0]!;
   const selectedBrand = AGENT_BRANDS[selectedQuick[0]];
@@ -118,10 +130,10 @@ export function HomePage() {
             <div className="mt-7 flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                onClick={() => go(`${CONSOLE_URL}/signup`)}
+                onClick={() => go(primaryAuthHref)}
                 className="k-btn-primary min-h-12 px-6 py-3 text-[14.5px]"
               >
-                {t.hero.ctaPrimary}
+                {signupOpen ? t.hero.ctaPrimary : t.nav.signIn}
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
               <Link to="/docs" className="k-btn-secondary min-h-12 px-5 py-3 text-[14px]">

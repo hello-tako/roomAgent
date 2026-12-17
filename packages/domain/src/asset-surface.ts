@@ -60,7 +60,10 @@ const KNOWN_LANDING_ROUTES = new Set([
 const LANDING_DOCS_SUBPATH = /^\/docs\/[A-Za-z0-9/_-]+$/;
 const LANDING_REPLAY_SUBPATH = /^\/replay\/[A-Za-z0-9_-]+$/;
 const LANDING_APP_SUBPATH = /^\/app(?:\/.*)?$/;
-type Env = { ASSETS: { fetch(request: Request): Promise<Response> } };
+type Env = {
+  ASSETS: { fetch(request: Request): Promise<Response> };
+  API?: { fetch(request: Request): Promise<Response> };
+};
 export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kumiro") {
   const urls = brandUrls(env),
     site = new URL(urls.SITE_URL),
@@ -136,6 +139,63 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
             },
           },
         );
+      }
+      if (surface === "console" && (url.pathname === "/api" || url.pathname.startsWith("/api/"))) {
+        if (!env.API) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "API_BINDING_UNCONFIGURED",
+                message: "API service binding is not configured.",
+              },
+            }),
+            {
+              status: 503,
+              headers: {
+                ...base,
+                "content-type": "application/json; charset=utf-8",
+                "cache-control": "private, no-store",
+              },
+            },
+          );
+        }
+        const upstreamPath = url.pathname.slice(4) || "/";
+        const upstreamUrl = new URL(upstreamPath + url.search, urls.API_URL);
+        const forwardHeaders = new Headers(request.headers);
+        forwardHeaders.delete("host");
+        forwardHeaders.delete("x-kumiro-bff");
+        forwardHeaders.delete("x-forwarded-host");
+        forwardHeaders.set("x-kumiro-bff", "1");
+        forwardHeaders.set("x-forwarded-host", url.host);
+        const hasBody =
+          request.method !== "GET" && request.method !== "HEAD" && request.body !== null;
+        const init: RequestInit & { duplex?: "half" } = {
+          method: request.method,
+          headers: forwardHeaders,
+          redirect: "manual",
+          ...(hasBody ? { body: request.body, duplex: "half" } : {}),
+        };
+        const upstreamRes = await env.API.fetch(new Request(upstreamUrl.toString(), init));
+        if (upstreamRes.status === 101) {
+          return upstreamRes;
+        }
+        const resHeaders = new Headers(upstreamRes.headers);
+        if (!resHeaders.has("cache-control")) {
+          resHeaders.set("cache-control", "private, no-store");
+        }
+        if (request.method === "HEAD" || upstreamRes.status === 204 || upstreamRes.status === 304) {
+          await upstreamRes.body?.cancel().catch(() => {});
+          return new Response(null, {
+            status: upstreamRes.status,
+            statusText: upstreamRes.statusText,
+            headers: resHeaders,
+          });
+        }
+        return new Response(upstreamRes.body, {
+          status: upstreamRes.status,
+          statusText: upstreamRes.statusText,
+          headers: resHeaders,
+        });
       }
       if (!["GET", "HEAD"].includes(request.method))
         return new Response(null, { status: 405, headers: { ...base, allow: "GET, HEAD" } });

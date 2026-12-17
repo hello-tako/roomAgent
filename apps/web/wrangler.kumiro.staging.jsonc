@@ -13,6 +13,7 @@
     "not_found_handling": "none",
     "run_worker_first": true,
   },
+  "services": [{ "binding": "API", "service": "kumiro-staging" }],
   "observability": {
     "enabled": true,
     "logs": { "enabled": true, "head_sampling_rate": 1 },

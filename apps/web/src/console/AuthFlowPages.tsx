@@ -3,10 +3,13 @@ import {
   ArrowRight,
   Building2,
   CheckCircle2,
+  KeyRound,
+  Link2,
   Loader2,
   Mail,
   Plus,
   RefreshCw,
+  ShieldCheck,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
@@ -14,19 +17,33 @@ import {
   ApiError,
   createOAuthSession,
   errorText,
+  hydrateSessionFromCookie,
   isOAuthProvider,
+  linkOAuthAccount,
   listOAuthWorkspaces,
+  logout,
   safeNext,
   safePlan,
+  safeRef,
+  safeSeats,
   startEmailOtp,
   startOAuth,
   verifyEmailOtp,
+  verifyTotpChallenge,
   type OAuthProvider,
 } from "../api/kumiro";
-import { getStoredSession, rememberOAuthProvider } from "../api/session";
+import {
+  clearAuthHandoff,
+  getStoredSession,
+  readAuthHandoff,
+  readReferralCode,
+  rememberOAuthProvider,
+  rememberReferralCode,
+  type StoredSession,
+} from "../api/session";
 import { AgentLogo } from "../shared/agent-logos";
 import { KumiroWordmark } from "../shared/brand";
-import { CONSOLE_URL, EMAIL_AUTH_ENABLED, SITE_URL } from "../shared/constants";
+import { CONSOLE_URL, EMAIL_AUTH_ENABLED, isSignupEnabled, SITE_URL } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import {
   ConvergenceRoomIcon,
@@ -43,19 +60,53 @@ const SECURITY_PILLARS = [
   { icon: MerkleAuditIcon, label: "14-day Trial" },
 ] as const;
 
+function buildCarryParams(carry: {
+  plan?: string | null;
+  seats?: number | null;
+  ref?: string | null;
+  next?: string | null;
+}): URLSearchParams {
+  const qs = new URLSearchParams();
+  if (carry.plan) qs.set("plan", carry.plan);
+  if (carry.seats !== null && carry.seats !== undefined) qs.set("seats", String(carry.seats));
+  if (carry.ref) qs.set("ref", carry.ref);
+  if (carry.next) qs.set("next", carry.next);
+  return qs;
+}
+
+function buildPostAuthDestination(carry: {
+  plan?: string | null;
+  seats?: number | null;
+  ref?: string | null;
+  next?: string | null;
+}): string {
+  if (carry.plan) {
+    const qs = new URLSearchParams({ plan: carry.plan });
+    if (carry.seats !== null && carry.seats !== undefined) qs.set("seats", String(carry.seats));
+    if (carry.ref) qs.set("ref", carry.ref);
+    return `${CONSOLE_URL}/checkout?${qs.toString()}`;
+  }
+  return safeNext(carry.next) ?? CONSOLE_URL;
+}
+
 export function AuthPage({ mode }: { mode: "signup" | "login" }) {
   const { t } = useI18n();
   const { pushToast } = useToast();
   const navigate = useNavigate();
   const [params] = useSearchParams();
 
-  const plan = safePlan(params.get("plan")) ?? "";
-  const next = safeNext(params.get("next")) ?? "";
+  const signupOpen = isSignupEnabled();
+  const handoff = readAuthHandoff();
+  const plan = safePlan(params.get("plan")) ?? safePlan(handoff?.plan) ?? "";
+  const seats = safeSeats(params.get("seats")) ?? safeSeats(handoff?.seats);
+  const ref = safeRef(params.get("ref")) ?? safeRef(handoff?.ref) ?? readReferralCode() ?? "";
+  const next = safeNext(params.get("next")) ?? safeNext(handoff?.next) ?? "";
   const reason = params.get("reason") ?? "";
   const oauthError = params.get("error") ?? "";
 
   const [email, setEmail] = useState("");
-  const [agreeTerms, setAgreeTerms] = useState(true);
+  // Must default to unchecked so acceptance of Terms & Privacy is explicit.
+  const [agreeTerms, setAgreeTerms] = useState(false);
   const [step, setStep] = useState<"email" | "otp">("email");
   const [otpDigits, setOtpDigits] = useState<string[]>(["", "", "", "", "", ""]);
   const [resendSec, setResendSec] = useState(60);
@@ -68,12 +119,34 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
   }, [mode]);
 
   useEffect(() => {
+    if (ref) rememberReferralCode(ref);
+  }, [ref]);
+
+  useEffect(() => {
     if (step !== "otp" || resendSec <= 0) return;
     const timer = window.setInterval(() => {
       setResendSec((s) => Math.max(0, s - 1));
     }, 1000);
     return () => window.clearInterval(timer);
   }, [step, resendSec]);
+
+  const queryCarry = buildCarryParams({ plan, seats, ref, next });
+  const carrySuffix = queryCarry.toString() ? `?${queryCarry.toString()}` : "";
+
+  const handleOAuth = (provider: OAuthProvider) => {
+    setErrorMsg(null);
+    if (mode === "signup" && !agreeTerms) {
+      setErrorMsg("Please agree to the Terms of Service and Privacy Policy.");
+      return;
+    }
+    startOAuth(provider, next || undefined, {
+      plan: plan || undefined,
+      seats,
+      ref: ref || undefined,
+      source: mode,
+      termsAccepted: mode === "signup",
+    });
+  };
 
   const handleSendOtp = async (e: FormEvent) => {
     e.preventDefault();
@@ -141,16 +214,9 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
       await verifyEmailOtp(email, code);
       pushToast({ tone: "success", title: "Signed in to Kumiro" });
       if (mode === "signup") {
-        const qs = plan ? `?plan=${encodeURIComponent(plan)}` : "";
-        void navigate(`${CONSOLE_URL}/onboarding${qs}`, { replace: true });
-      } else if (next) {
-        void navigate(next, { replace: true });
-      } else if (plan) {
-        void navigate(`${CONSOLE_URL}/checkout?plan=${encodeURIComponent(plan)}`, {
-          replace: true,
-        });
+        void navigate(`${CONSOLE_URL}/onboarding${carrySuffix}`, { replace: true });
       } else {
-        void navigate(CONSOLE_URL, { replace: true });
+        void navigate(buildPostAuthDestination({ plan, seats, ref, next }), { replace: true });
       }
     } catch (err) {
       setErrorMsg(err instanceof ApiError ? err.message : "Verification failed.");
@@ -173,10 +239,8 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
     }
   };
 
-  const queryCarry = new URLSearchParams();
-  if (plan) queryCarry.set("plan", plan);
-  if (next) queryCarry.set("next", next);
-  const carrySuffix = queryCarry.toString() ? `?${queryCarry.toString()}` : "";
+  const signupDisabled = mode === "signup" && !signupOpen;
+  const termsBlocking = mode === "signup" && !agreeTerms;
 
   return (
     <div className="k-mesh-bg relative flex min-h-screen flex-col justify-between overflow-x-clip bg-[var(--k-bg)] px-4 py-6 sm:px-6">
@@ -239,7 +303,32 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
               {plan && <Badge tone="accent">Selected plan: {plan.replace("_", " ")}</Badge>}
             </div>
 
-            {step === "email" ? (
+            {signupDisabled ? (
+              <div data-testid="signup-closed-notice" className="space-y-4">
+                <h1 className="text-[24px] leading-[1.16] font-semibold tracking-[-0.035em] text-[var(--k-text)]">
+                  Sign-ups are currently closed
+                </h1>
+                <p className="text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+                  New self-serve workspace creation is paused right now. If you already have a
+                  Kumiro account or an invitation, sign in below.
+                </p>
+                <div className="grid gap-2.5 pt-2">
+                  <Link
+                    to={`${CONSOLE_URL}/login${carrySuffix}`}
+                    className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                  >
+                    {t.auth.signInLink}
+                    <ArrowRight className="h-4 w-4" />
+                  </Link>
+                  <a
+                    href={SITE_URL || "/"}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] py-2.5 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                  >
+                    Return to home
+                  </a>
+                </div>
+              </div>
+            ) : step === "email" ? (
               <>
                 <h1 className="text-[25px] leading-[1.16] font-semibold tracking-[-0.035em] text-[var(--k-text)]">
                   {mode === "signup" ? t.auth.signupTitle : t.auth.loginTitle}
@@ -248,13 +337,44 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                   {mode === "signup" ? t.auth.signupSubtitle : t.auth.loginSubtitle}
                 </p>
 
-                <div className="mt-6 grid gap-2.5">
+                {mode === "signup" && (
+                  <label className="mt-5 flex items-start gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-3 text-[12.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                    <input
+                      type="checkbox"
+                      name="terms_accepted"
+                      checked={agreeTerms}
+                      onChange={(e) => {
+                        setAgreeTerms(e.target.checked);
+                        if (e.target.checked) setErrorMsg(null);
+                      }}
+                      className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--k-accent)]"
+                    />
+                    <span>
+                      {t.auth.oauthTermsPrefix}{" "}
+                      <a
+                        href={`${SITE_URL}/terms`}
+                        className="font-medium text-[var(--k-accent)] hover:underline"
+                      >
+                        {t.auth.termsLink}
+                      </a>{" "}
+                      &amp;{" "}
+                      <a
+                        href={`${SITE_URL}/privacy`}
+                        className="font-medium text-[var(--k-accent)] hover:underline"
+                      >
+                        {t.auth.privacyLink}
+                      </a>
+                      .
+                    </span>
+                  </label>
+                )}
+
+                <div className="mt-5 grid gap-2.5">
                   <button
                     type="button"
-                    onClick={() =>
-                      startOAuth("google", next || undefined, { plan: plan || undefined })
-                    }
-                    className="group flex min-h-[46px] w-full items-center justify-between rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2.5 text-[13.5px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)]"
+                    disabled={termsBlocking}
+                    onClick={() => handleOAuth("google")}
+                    className="group flex min-h-[46px] w-full items-center justify-between rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2.5 text-[13.5px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)] disabled:cursor-not-allowed disabled:opacity-55"
                   >
                     <span className="inline-flex items-center gap-3">
                       <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text)]">
@@ -266,10 +386,9 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      startOAuth("github", next || undefined, { plan: plan || undefined })
-                    }
-                    className="group flex min-h-[46px] w-full items-center justify-between rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2.5 text-[13.5px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)]"
+                    disabled={termsBlocking}
+                    onClick={() => handleOAuth("github")}
+                    className="group flex min-h-[46px] w-full items-center justify-between rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2.5 text-[13.5px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)] disabled:cursor-not-allowed disabled:opacity-55"
                   >
                     <span className="inline-flex items-center gap-3">
                       <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text)]">
@@ -281,24 +400,13 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                   </button>
                 </div>
 
-                {mode === "signup" && (
-                  <p className="mt-4 text-center text-[12px] leading-relaxed text-[var(--k-text-muted)]">
-                    {t.auth.oauthTermsPrefix}{" "}
-                    <a
-                      href={`${SITE_URL}/terms`}
-                      className="font-medium text-[var(--k-accent)] hover:underline"
-                    >
-                      {t.auth.termsLink}
-                    </a>{" "}
-                    &amp;{" "}
-                    <a
-                      href={`${SITE_URL}/privacy`}
-                      className="font-medium text-[var(--k-accent)] hover:underline"
-                    >
-                      {t.auth.privacyLink}
-                    </a>
-                    .
-                  </p>
+                {errorMsg && !EMAIL_AUTH_ENABLED && (
+                  <div
+                    role="alert"
+                    className="mt-4 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+                  >
+                    {errorMsg}
+                  </div>
                 )}
 
                 {EMAIL_AUTH_ENABLED && (
@@ -333,18 +441,6 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                         </div>
                       </div>
 
-                      {mode === "signup" && (
-                        <label className="flex items-start gap-2.5 text-[12.5px] text-[var(--k-text-secondary)]">
-                          <input
-                            type="checkbox"
-                            checked={agreeTerms}
-                            onChange={(e) => setAgreeTerms(e.target.checked)}
-                            className="mt-0.5 h-4 w-4 accent-[var(--k-accent)]"
-                          />
-                          <span>{t.auth.termsAgree}</span>
-                        </label>
-                      )}
-
                       {errorMsg && (
                         <div
                           role="alert"
@@ -356,8 +452,8 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
 
                       <button
                         type="submit"
-                        disabled={loading}
-                        className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
+                        disabled={loading || termsBlocking}
+                        className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:cursor-not-allowed disabled:opacity-60"
                       >
                         {loading ? (
                           <>
@@ -386,7 +482,7 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                         {t.auth.signInLink}
                       </Link>
                     </>
-                  ) : (
+                  ) : signupOpen ? (
                     <>
                       {t.auth.noAccount}{" "}
                       <Link
@@ -396,6 +492,8 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                         {t.auth.signUpLink}
                       </Link>
                     </>
+                  ) : (
+                    <span>New sign-ups are currently invite-only.</span>
                   )}
                 </div>
               </>
@@ -515,6 +613,7 @@ function oauthErrorText(code: string, cancelled: string): string {
     case "OAUTH_PROFILE_INVALID":
       return "That account has no verified email address. Verify it with the provider, or use another account.";
     case "link_required":
+    case "ACCOUNT_LINK_REQUIRED":
       return "This email already belongs to a Kumiro account. Sign in with the provider you used first.";
     case "expired":
       return "This sign-in expired or was already used. Start again.";
@@ -535,8 +634,11 @@ export function AuthCallbackPage() {
   const provider: OAuthProvider | null = isOAuthProvider(rawProvider) ? rawProvider : null;
   const outcome = params.get("oauth") ?? "";
   const code = params.get("code") ?? "";
-  const plan = safePlan(params.get("plan")) ?? "";
-  const next = safeNext(params.get("next")) ?? "";
+  const handoff = readAuthHandoff();
+  const plan = safePlan(params.get("plan")) ?? safePlan(handoff?.plan) ?? "";
+  const seats = safeSeats(params.get("seats")) ?? safeSeats(handoff?.seats);
+  const ref = safeRef(params.get("ref")) ?? safeRef(handoff?.ref) ?? readReferralCode() ?? "";
+  const next = safeNext(params.get("next")) ?? safeNext(handoff?.next) ?? "";
 
   const [loading, setLoading] = useState(true);
   const [workspaces, setWorkspaces] = useState<Array<{ id: string; name: string; status: string }>>(
@@ -545,21 +647,46 @@ export function AuthCallbackPage() {
   const [canCreate, setCanCreate] = useState(false);
   const [selectingId, setSelectingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  // A pending sign-in is single use; never consume it twice (StrictMode, re-renders).
+  const [retryWorkspaceId, setRetryWorkspaceId] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  // A pending sign-in is single use; never consume it twice (StrictMode, re-renders),
+  // but reset on network/5xx errors so the user can retry without reloading.
   const consumed = useRef(false);
 
-  const destination = () =>
-    plan ? `${CONSOLE_URL}/checkout?plan=${encodeURIComponent(plan)}` : next || CONSOLE_URL;
+  const carryParams = buildCarryParams({ plan, seats, ref, next });
+  const carrySuffix = carryParams.toString() ? `?${carryParams.toString()}` : "";
+  const destination = () => buildPostAuthDestination({ plan, seats, ref, next });
+
+  const linkRoute = (p: OAuthProvider) => {
+    const qs = buildCarryParams({ plan, seats, ref, next });
+    qs.set("provider", p);
+    return `${CONSOLE_URL}/auth/link?${qs.toString()}`;
+  };
 
   const handleSelectWorkspace = async (workspaceId: string) => {
     if (!provider || consumed.current) return;
     consumed.current = true;
+    setErrorMsg(null);
+    setRetryWorkspaceId(null);
     setSelectingId(workspaceId);
     try {
-      await createOAuthSession(provider, workspaceId);
+      const issued = await createOAuthSession(provider, workspaceId);
+      const dest = destination();
+      clearAuthHandoff();
+      if (issued.totp_required) {
+        void navigate(`${CONSOLE_URL}/auth/totp?next=${encodeURIComponent(dest)}`, {
+          replace: true,
+        });
+        return;
+      }
       pushToast({ tone: "success", title: "Signed in" });
-      void navigate(destination(), { replace: true });
+      void navigate(dest, { replace: true });
     } catch (err) {
+      const retryable = !(err instanceof ApiError) || err.status >= 500;
+      if (retryable) {
+        consumed.current = false;
+        setRetryWorkspaceId(workspaceId);
+      }
       setErrorMsg(
         err instanceof ApiError && err.status === 401
           ? `${oauthErrorText("expired", "")} (${err.code})`
@@ -574,31 +701,34 @@ export function AuthCallbackPage() {
 
   useEffect(() => {
     document.title = "Completing sign-in · Kumiro";
-    if (!provider || outcome === "error" || outcome === "link_required") {
-      setErrorMsg(
-        oauthErrorText(
-          outcome === "link_required" ? "link_required" : code || "error",
-          t.auth.oauthCancelledBanner,
-        ),
-      );
+    if (provider && outcome === "link_required") {
+      rememberOAuthProvider(provider);
+      void navigate(linkRoute(provider), { replace: true });
+      return;
+    }
+    if (!provider || outcome === "error") {
+      setErrorMsg(oauthErrorText(code || "error", t.auth.oauthCancelledBanner));
       setLoading(false);
       return;
     }
     // Onboarding reads the provider from this tab; the URL is the source of truth here.
     rememberOAuthProvider(provider);
+    if (ref) rememberReferralCode(ref);
     let active = true;
+    setLoading(true);
+    setErrorMsg(null);
+    setRetryWorkspaceId(null);
     void listOAuthWorkspaces(provider)
       .then((res) => {
         if (!active) return;
         if (res.link_required) {
-          setErrorMsg(oauthErrorText("link_required", ""));
+          void navigate(linkRoute(provider), { replace: true });
           return;
         }
         setWorkspaces(res.workspaces);
         setCanCreate(res.can_create);
         if (res.workspaces.length === 0 && res.can_create) {
-          const qs = plan ? `?plan=${encodeURIComponent(plan)}` : "";
-          void navigate(`${CONSOLE_URL}/onboarding${qs}`, { replace: true });
+          void navigate(`${CONSOLE_URL}/onboarding${carrySuffix}`, { replace: true });
         } else if (res.workspaces.length === 1 && res.workspaces[0]) {
           void handleSelectWorkspace(res.workspaces[0].id);
         }
@@ -609,6 +739,9 @@ export function AuthCallbackPage() {
         if (err instanceof ApiError && err.status === 401 && getStoredSession()) {
           void navigate(destination(), { replace: true });
           return;
+        }
+        if (!(err instanceof ApiError) || err.status >= 500) {
+          consumed.current = false;
         }
         setErrorMsg(
           err instanceof ApiError
@@ -622,8 +755,8 @@ export function AuthCallbackPage() {
     return () => {
       active = false;
     };
-    // The query string is the only input; re-running would re-read a consumed sign-in.
-  }, [params.toString()]);
+    // The query string and explicit retry counter are the only inputs.
+  }, [params.toString(), retryNonce]);
 
   return (
     <div className="k-mesh-bg relative flex min-h-screen items-center justify-center overflow-x-clip bg-[var(--k-bg)] p-4">
@@ -676,8 +809,24 @@ export function AuthCallbackPage() {
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>{errorMsg}</span>
               </div>
+              {provider && !consumed.current && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (retryWorkspaceId) {
+                      void handleSelectWorkspace(retryWorkspaceId);
+                    } else {
+                      setRetryNonce((n) => n + 1);
+                    }
+                  }}
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 text-[13.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)]"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Try again
+                </button>
+              )}
               <Link
-                to={`${CONSOLE_URL}/login`}
+                to={`${CONSOLE_URL}/login${carrySuffix}`}
                 className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
               >
                 Return to sign in
@@ -727,8 +876,7 @@ export function AuthCallbackPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    const qs = plan ? `?plan=${encodeURIComponent(plan)}` : "";
-                    void navigate(`${CONSOLE_URL}/onboarding${qs}`);
+                    void navigate(`${CONSOLE_URL}/onboarding${carrySuffix}`);
                   }}
                   className="mt-4 flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--k-border-strong)] bg-[var(--k-surface)] py-3 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)] hover:text-[var(--k-accent)]"
                 >
@@ -740,6 +888,326 @@ export function AuthCallbackPage() {
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+/* ---------- /app/auth/totp ---------- */
+
+export function AuthTotpPage() {
+  const { pushToast } = useToast();
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const nextDest = safeNext(params.get("next")) ?? `${CONSOLE_URL}/overview`;
+
+  const [useRecovery, setUseRecovery] = useState(false);
+  const [value, setValue] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    document.title = "Two-factor verification · Kumiro";
+    if (!getStoredSession()) {
+      void hydrateSessionFromCookie();
+    }
+  }, []);
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    const trimmed = value.trim();
+    if (!useRecovery && !/^\d{6}$/.test(trimmed)) {
+      setErrorMsg("Enter the 6-digit code from your authenticator app.");
+      return;
+    }
+    if (useRecovery && trimmed.length < 6) {
+      setErrorMsg("Enter a valid recovery code.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await verifyTotpChallenge(useRecovery ? { recovery_code: trimmed } : { code: trimmed });
+      pushToast({ tone: "success", title: "Two-factor verification complete" });
+      void navigate(nextDest, { replace: true });
+    } catch (err) {
+      setErrorMsg(errorText(err, "Verification failed. Check your code and try again."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await logout();
+    void navigate(`${CONSOLE_URL}/login`, { replace: true });
+  };
+
+  return (
+    <div className="k-mesh-bg relative flex min-h-screen items-center justify-center overflow-x-clip bg-[var(--k-bg)] p-4">
+      <div
+        aria-hidden="true"
+        className="k-grid-bg pointer-events-none absolute inset-0 opacity-70"
+      />
+      <div className="fixed top-4 right-4 z-20">
+        <ThemeToggle compact />
+      </div>
+
+      <main className="relative z-10 w-full max-w-md overflow-hidden rounded-[24px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-float)]">
+        <div
+          aria-hidden="true"
+          className="h-1 w-full bg-[linear-gradient(90deg,var(--k-accent),var(--k-cyan-prism),var(--k-violet))]"
+        />
+        <div className="p-6 sm:p-8" data-testid="totp-challenge-page">
+          <div className="mb-5 flex items-center justify-between gap-2">
+            <KumiroWordmark size={26} />
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--k-text-secondary)]">
+              <ShieldCheck className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+              2FA Required
+            </span>
+          </div>
+
+          <h1 className="text-[23px] leading-tight font-semibold tracking-[-0.03em] text-[var(--k-text)]">
+            Verify your identity
+          </h1>
+          <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+            {useRecovery
+              ? "Enter one of your single-use recovery codes to finish signing in."
+              : "Enter the 6-digit verification code from your authenticator app."}
+          </p>
+
+          <form onSubmit={(e) => void handleSubmit(e)} className="mt-6 space-y-4">
+            <div>
+              <label
+                htmlFor="totp-code-input"
+                className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]"
+              >
+                {useRecovery ? "Recovery code" : "6-digit authentication code"}
+              </label>
+              <input
+                id="totp-code-input"
+                type="text"
+                inputMode={useRecovery ? "text" : "numeric"}
+                autoComplete="one-time-code"
+                maxLength={useRecovery ? 32 : 6}
+                placeholder={useRecovery ? "ABCD-EFGH" : "000000"}
+                value={value}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setValue(useRecovery ? raw : raw.replace(/\D/g, "").slice(0, 6));
+                  setErrorMsg(null);
+                }}
+                className="mt-1.5 min-h-[48px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2.5 text-center font-mono text-[20px] font-semibold tracking-[0.2em] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+              />
+            </div>
+
+            {errorMsg && (
+              <div
+                role="alert"
+                className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+              >
+                {errorMsg}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
+            >
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Verifying…
+                </>
+              ) : (
+                <>
+                  Verify and continue
+                  <ArrowRight className="h-4 w-4" />
+                </>
+              )}
+            </button>
+          </form>
+
+          <div className="mt-5 flex items-center justify-between gap-2 border-t border-[var(--k-border)] pt-4 text-[12.5px]">
+            <button
+              type="button"
+              onClick={() => {
+                setUseRecovery((v) => !v);
+                setValue("");
+                setErrorMsg(null);
+              }}
+              className="inline-flex min-h-[36px] items-center gap-1.5 font-medium text-[var(--k-accent)] hover:underline"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {useRecovery ? "Use authenticator app" : "Use a recovery code"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="min-h-[36px] text-[var(--k-text-muted)] transition-colors hover:text-[var(--k-text)]"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+/* ---------- /app/auth/link ---------- */
+
+export function AuthLinkPage() {
+  const { pushToast } = useToast();
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+
+  const rawProvider = params.get("provider");
+  const provider: OAuthProvider | null = isOAuthProvider(rawProvider) ? rawProvider : null;
+  const handoff = readAuthHandoff();
+  const plan = safePlan(params.get("plan")) ?? safePlan(handoff?.plan) ?? "";
+  const seats = safeSeats(params.get("seats")) ?? safeSeats(handoff?.seats);
+  const ref = safeRef(params.get("ref")) ?? safeRef(handoff?.ref) ?? readReferralCode() ?? "";
+  const next = safeNext(params.get("next")) ?? safeNext(handoff?.next) ?? "";
+  const carrySuffix = buildCarryParams({ plan, seats, ref, next }).toString()
+    ? `?${buildCarryParams({ plan, seats, ref, next }).toString()}`
+    : "";
+
+  const [session, setSession] = useState<StoredSession | null>(() => getStoredSession());
+  const [checking, setChecking] = useState(() => !getStoredSession());
+  const [linking, setLinking] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    document.title = "Link account · Kumiro";
+    if (getStoredSession()) {
+      setChecking(false);
+      return;
+    }
+    let active = true;
+    void hydrateSessionFromCookie()
+      .then((hydrated) => {
+        if (active) setSession(hydrated);
+      })
+      .finally(() => {
+        if (active) setChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const providerLabel =
+    provider === "github" ? "GitHub" : provider === "google" ? "Google" : "this provider";
+
+  const handleConfirmLink = async () => {
+    if (!provider || !session) return;
+    setLinking(true);
+    setErrorMsg(null);
+    try {
+      const issued = await linkOAuthAccount(provider, session.orgId);
+      const dest = buildPostAuthDestination({ plan, seats, ref, next });
+      clearAuthHandoff();
+      if (issued.totp_required) {
+        void navigate(`${CONSOLE_URL}/auth/totp?next=${encodeURIComponent(dest)}`, {
+          replace: true,
+        });
+        return;
+      }
+      pushToast({ tone: "success", title: `${providerLabel} account linked` });
+      void navigate(dest, { replace: true });
+    } catch (err) {
+      setErrorMsg(errorText(err, "Could not link this account. Sign in again and retry."));
+    } finally {
+      setLinking(false);
+    }
+  };
+
+  return (
+    <div className="k-mesh-bg relative flex min-h-screen items-center justify-center overflow-x-clip bg-[var(--k-bg)] p-4">
+      <div
+        aria-hidden="true"
+        className="k-grid-bg pointer-events-none absolute inset-0 opacity-70"
+      />
+      <div className="fixed top-4 right-4 z-20">
+        <ThemeToggle compact />
+      </div>
+
+      <main className="relative z-10 w-full max-w-md overflow-hidden rounded-[24px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-float)]">
+        <div
+          aria-hidden="true"
+          className="h-1 w-full bg-[linear-gradient(90deg,var(--k-accent),var(--k-cyan-prism),var(--k-violet))]"
+        />
+        <div className="p-6 sm:p-8" data-testid="account-link-page">
+          <div className="mb-5 flex items-center justify-between gap-2">
+            <KumiroWordmark size={26} />
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--k-text-secondary)]">
+              <Link2 className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+              Account Link
+            </span>
+          </div>
+
+          <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.03em] text-[var(--k-text)]">
+            Link {providerLabel} to your existing account
+          </h1>
+          <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+            An existing Kumiro account already uses this email address. For your security, confirm
+            ownership by linking {providerLabel} from an active session.
+          </p>
+
+          {errorMsg && (
+            <div
+              role="alert"
+              className="mt-4 flex items-start gap-2.5 rounded-2xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-3.5 text-[13px] text-[var(--k-danger)]"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {checking ? (
+            <div className="flex items-center justify-center py-8 text-[var(--k-text-muted)]">
+              <Loader2 className="h-5 w-5 animate-spin" />
+            </div>
+          ) : session && provider ? (
+            <div className="mt-6 space-y-3">
+              <button
+                type="button"
+                disabled={linking}
+                onClick={() => void handleConfirmLink()}
+                className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
+              >
+                {linking ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Linking…
+                  </>
+                ) : (
+                  <>
+                    Confirm and link {providerLabel}
+                    <ArrowRight className="h-4 w-4" />
+                  </>
+                )}
+              </button>
+              <Link
+                to={`${CONSOLE_URL}/login${carrySuffix}`}
+                className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] py-2.5 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+              >
+                Cancel
+              </Link>
+            </div>
+          ) : (
+            <div className="mt-6 space-y-3">
+              <Link
+                to={`${CONSOLE_URL}/login${carrySuffix}`}
+                className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
+              >
+                Sign in with existing provider
+                <ArrowRight className="h-4 w-4" />
+              </Link>
+            </div>
+          )}
+        </div>
+      </main>
     </div>
   );
 }

@@ -2,13 +2,17 @@ import { createId, isId, sameSecret, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { generateGatewayToken, isGatewayBearerToken, randomHex } from "./gateway-auth";
 import {
+  buildClearAllAuthCookies,
+  buildSignedInHintCookie,
   COOKIE_SESSION_NAME,
+  COOKIE_SESSION_PENDING_PREFIX,
   CSRF_COOKIE_NAME,
   extractCookieSessionToken,
   extractCsrfCookieToken,
   isDeployedEnv,
   resolveHttpPrincipal,
   resolveHumanCookieSession,
+  revokeSessionFamily,
   verifyCookieMutationOrigin,
   verifyDoubleSubmitCsrf,
 } from "./http-principal";
@@ -30,6 +34,7 @@ const TOTP_LOCKOUT_MS = 15 * 60 * 1000;
 const TOTP_LOCKOUT_WINDOW_KEY = "totp_lockout_v1";
 const TOTP_ENC_PREFIX = "totp:enc:v1:";
 const COOKIE_SESSION_MAX_AGE_SEC = 86_400;
+const OAUTH_VERIFIED_COOKIE_MAX_AGE_SEC = 604_800;
 const COOKIE_SESSION_PREFIX = "cses_";
 const CSRF_PREFIX = "csrf_";
 const DEFAULT_ROTATE_EXPIRES_DAYS = 90;
@@ -489,6 +494,7 @@ async function resolveHumanBearerGlobal(
       orgId: string;
       sessionId: string | null;
       cookieSessionHash: string | null;
+      cookieTotpPending: boolean;
     }
   | { ok: false; response: Response }
 > {
@@ -532,6 +538,7 @@ async function resolveHumanBearerGlobal(
       cookieHeader,
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf"),
+      allowTotpPending: opts?.allowTotpPending === true,
       request: c.req.raw,
     });
     if (cookiePrincipal.decision !== "ALLOW" || !cookiePrincipal.actorId) {
@@ -540,7 +547,14 @@ async function resolveHumanBearerGlobal(
         response:
           cookiePrincipal.reason === "CSRF_INVALID"
             ? errorJson(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.")
-            : errorJson(c, 401, "SESSION_INVALID", "Human cookie session is not valid."),
+            : cookiePrincipal.reason === "TOTP_REQUIRED"
+              ? errorJson(
+                  c,
+                  401,
+                  "TOTP_REQUIRED",
+                  "Two-factor TOTP verification is required for this session.",
+                )
+              : errorJson(c, 401, "SESSION_INVALID", "Human cookie session is not valid."),
       };
     }
     return {
@@ -549,6 +563,7 @@ async function resolveHumanBearerGlobal(
       orgId: cookieRow.org_id,
       sessionId: null,
       cookieSessionHash: sessionTokenHash,
+      cookieTotpPending: sessionToken.startsWith(COOKIE_SESSION_PENDING_PREFIX),
     };
   }
 
@@ -621,6 +636,7 @@ async function resolveHumanBearerGlobal(
     orgId: row.org_id,
     sessionId: verified.sessionId,
     cookieSessionHash: null,
+    cookieTotpPending: false,
   };
 }
 
@@ -650,7 +666,14 @@ async function requireHumanForTokens(
         response:
           cookiePrincipal.reason === "CSRF_INVALID"
             ? errorJson(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.")
-            : errorJson(c, 401, "SESSION_INVALID", "Human session is not valid."),
+            : cookiePrincipal.reason === "TOTP_REQUIRED"
+              ? errorJson(
+                  c,
+                  401,
+                  "TOTP_REQUIRED",
+                  "Two-factor TOTP verification is required for this session.",
+                )
+              : errorJson(c, 401, "SESSION_INVALID", "Human session is not valid."),
       };
     }
     userId = cookiePrincipal.actorId;
@@ -1153,6 +1176,80 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       });
     }
 
+    let rotatedCsrfToken: string | null = null;
+    if (caller.cookieSessionHash) {
+      const cookieMeta = await c.env.DB.prepare(
+        `SELECT family_id FROM human_cookie_sessions WHERE session_id = ? LIMIT 1`,
+      )
+        .bind(caller.cookieSessionHash)
+        .first<{ family_id: string | null }>();
+      const familyId = cookieMeta?.family_id ?? null;
+      if (familyId) {
+        const siblingHumans = await c.env.DB.prepare(
+          `SELECT id FROM human_sessions
+           WHERE family_id = ? AND org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+        )
+          .bind(familyId, caller.orgId, caller.userId)
+          .all<{ id: string }>()
+          .catch(() => ({ results: [] as { id: string }[] }));
+        const orgStub = c.env.ORGANIZATION.getByName(`org:${caller.orgId}`);
+        for (const sib of siblingHumans.results ?? []) {
+          await orgStub.markHumanSessionTotpVerified({
+            orgId: caller.orgId,
+            sessionId: sib.id,
+            userId: caller.userId,
+          });
+        }
+      }
+      if (caller.cookieTotpPending) {
+        const nextFamilyId = familyId ?? crypto.randomUUID();
+        const nextSessionToken = `${COOKIE_SESSION_PREFIX}${randomHex(24)}`;
+        const nextSessionHash = await sha256Hex(nextSessionToken);
+        const nextCsrfToken = `${CSRF_PREFIX}${randomHex(24)}`;
+        const nextCsrfHash = await sha256Hex(nextCsrfToken);
+        const rotateNowIso = new Date().toISOString();
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `UPDATE human_cookie_sessions SET revoked_at = ?
+             WHERE session_id = ? AND org_id = ? AND revoked_at IS NULL`,
+          ).bind(rotateNowIso, caller.cookieSessionHash, caller.orgId),
+          c.env.DB.prepare(
+            `INSERT INTO human_cookie_sessions (
+               session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at, family_id
+             ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+          ).bind(
+            nextSessionHash,
+            caller.orgId,
+            caller.userId,
+            nextCsrfHash,
+            caller.cookieSessionHash,
+            rotateNowIso,
+            nextFamilyId,
+          ),
+        ]);
+        rotatedCsrfToken = nextCsrfToken;
+        c.header(
+          "set-cookie",
+          `${COOKIE_SESSION_NAME}=${nextSessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${OAUTH_VERIFIED_COOKIE_MAX_AGE_SEC}`,
+          { append: true },
+        );
+        c.header(
+          "set-cookie",
+          `${CSRF_COOKIE_NAME}=${nextCsrfToken}; Secure; SameSite=Lax; Path=/; Max-Age=${OAUTH_VERIFIED_COOKIE_MAX_AGE_SEC}`,
+          { append: true },
+        );
+        const hintCookie = buildSignedInHintCookie(
+          c.env,
+          OAUTH_VERIFIED_COOKIE_MAX_AGE_SEC,
+          c.req.url,
+          c.req.header("x-forwarded-host"),
+        );
+        if (hintCookie) {
+          c.header("set-cookie", hintCookie, { append: true });
+        }
+      }
+    }
+
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: caller.orgId,
       actorType: "human",
@@ -1167,9 +1264,11 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     return c.json(
       {
         ok: true,
+        verified: true,
         enabled: true,
         status: "active",
         verified_at: verifiedAt,
+        ...(rotatedCsrfToken ? { csrf_token: rotatedCsrfToken } : {}),
       },
       200,
     );
@@ -1972,17 +2071,30 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
 
     const prevSessionToken = extractCookieSessionToken(c.req.header("cookie"));
     let rotatedFromId: string | null = null;
+    let familyId: string | null = null;
     if (prevSessionToken) {
       const prevSessionHash = await sha256Hex(prevSessionToken);
       const prevRow = await c.env.DB.prepare(
-        `SELECT session_id FROM human_cookie_sessions
+        `SELECT session_id, family_id FROM human_cookie_sessions
          WHERE session_id = ? AND org_id = ? AND user_id = ? AND revoked_at IS NULL`,
       )
         .bind(prevSessionHash, orgId, userId)
-        .first<{ session_id: string }>();
+        .first<{ session_id: string; family_id: string | null }>();
       if (prevRow) {
         rotatedFromId = prevRow.session_id;
+        familyId = prevRow.family_id ?? null;
       }
+    }
+    if (!familyId && verifiedSession.sessionId) {
+      const humanRow = await c.env.DB.prepare(
+        `SELECT family_id FROM human_sessions WHERE id = ? AND org_id = ? LIMIT 1`,
+      )
+        .bind(verifiedSession.sessionId, orgId)
+        .first<{ family_id: string | null }>();
+      familyId = humanRow?.family_id ?? null;
+    }
+    if (!familyId) {
+      familyId = crypto.randomUUID();
     }
 
     const sessionToken = `${COOKIE_SESSION_PREFIX}${randomHex(24)}`;
@@ -2001,12 +2113,21 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         ).bind(nowIso, rotatedFromId, orgId),
       );
     }
+    if (verifiedSession.sessionId) {
+      stmts.push(
+        c.env.DB.prepare(
+          `UPDATE human_sessions
+           SET family_id = ?
+           WHERE id = ? AND org_id = ? AND family_id IS NULL`,
+        ).bind(familyId, verifiedSession.sessionId, orgId),
+      );
+    }
     stmts.push(
       c.env.DB.prepare(
         `INSERT INTO human_cookie_sessions (
-           session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at
-         ) VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-      ).bind(sessionTokenHash, orgId, userId, csrfTokenHash, rotatedFromId, nowIso),
+           session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at, family_id
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+      ).bind(sessionTokenHash, orgId, userId, csrfTokenHash, rotatedFromId, nowIso, familyId),
     );
     await c.env.DB.batch(stmts);
 
@@ -2032,6 +2153,15 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       `${CSRF_COOKIE_NAME}=${csrfToken}; Secure; SameSite=Lax; Path=/; Max-Age=${COOKIE_SESSION_MAX_AGE_SEC}`,
       { append: true },
     );
+    const hintCookie = buildSignedInHintCookie(
+      c.env,
+      COOKIE_SESSION_MAX_AGE_SEC,
+      c.req.url,
+      c.req.header("x-forwarded-host"),
+    );
+    if (hintCookie) {
+      c.header("set-cookie", hintCookie, { append: true });
+    }
     return c.json({ ok: true, csrf_token: csrfToken }, 200);
   });
 
@@ -2102,14 +2232,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
 
     const appendClearCookies = () => {
       c.header("cache-control", "no-store");
-      c.header(
-        "set-cookie",
-        `${COOKIE_SESSION_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`,
-        { append: true },
-      );
-      c.header("set-cookie", `${CSRF_COOKIE_NAME}=; Secure; SameSite=Lax; Path=/; Max-Age=0`, {
-        append: true,
-      });
+      for (const header of buildClearAllAuthCookies(
+        c.env,
+        c.req.url,
+        c.req.header("x-forwarded-host"),
+      )) {
+        c.header("set-cookie", header, { append: true });
+      }
     };
 
     const cookieHeader = c.req.header("cookie");
@@ -2143,6 +2272,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         }
         return errorJson(c, 401, verified.reason, "A valid human session is required.");
       }
+      const humanFamily = verified.sessionId
+        ? await c.env.DB.prepare(
+            `SELECT family_id FROM human_sessions WHERE id = ? AND org_id = ? LIMIT 1`,
+          )
+            .bind(verified.sessionId, orgId)
+            .first<{ family_id: string | null }>()
+        : null;
       await c.env.DB.prepare(
         `UPDATE human_cookie_sessions
          SET revoked_at = ?
@@ -2150,6 +2286,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       )
         .bind(nowIso, orgId, verified.userId)
         .run();
+      await revokeSessionFamily(c.env, {
+        familyId: humanFamily?.family_id ?? null,
+        humanSessionId: verified.sessionId,
+        humanSessionOrgId: orgId,
+        userId: verified.userId,
+        nowIso,
+      });
       appendClearCookies();
       return c.json({ ok: true, revoked: true }, 200);
     }
@@ -2186,13 +2329,18 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     }
 
     if (sessionTokenHash) {
-      await c.env.DB.prepare(
-        `UPDATE human_cookie_sessions
-         SET revoked_at = ?
-         WHERE org_id = ? AND session_id = ? AND revoked_at IS NULL`,
+      const cookieRow = await c.env.DB.prepare(
+        `SELECT user_id, family_id FROM human_cookie_sessions
+         WHERE org_id = ? AND session_id = ? LIMIT 1`,
       )
-        .bind(nowIso, orgId, sessionTokenHash)
-        .run();
+        .bind(orgId, sessionTokenHash)
+        .first<{ user_id: string; family_id: string | null }>();
+      await revokeSessionFamily(c.env, {
+        familyId: cookieRow?.family_id ?? null,
+        cookieSessionHash: sessionTokenHash,
+        userId: cookieRow?.user_id ?? null,
+        nowIso,
+      });
     }
 
     appendClearCookies();

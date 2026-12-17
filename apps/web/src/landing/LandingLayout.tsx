@@ -1,10 +1,17 @@
 import { ArrowRight, Menu, X } from "lucide-react";
 import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { getSession, subscribeSession } from "../api/session-probe";
+import {
+  getSession,
+  hasSignedInHintCookie,
+  readReferralCode,
+  rememberReferralCode,
+  subscribeSession,
+} from "../api/session-probe";
 import { KumiroWordmark } from "../shared/brand";
 import {
   CONSOLE_URL,
+  isSignupEnabled,
   isW6PersonaLandingEnabled,
   isW8PublicStatusEnabled,
   SUPPORT_EMAIL,
@@ -50,7 +57,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
   const { locale, t } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
-  const [signedIn, setSignedIn] = useState(false);
+  const [signedIn, setSignedIn] = useState(() => hasSignedInHintCookie());
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const footerExtra = t.footer as unknown as Record<string, string | undefined>;
@@ -64,6 +71,10 @@ export function LandingLayout({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     const sync = () => {
+      if (hasSignedInHintCookie()) {
+        if (active) setSignedIn(true);
+        return;
+      }
       void getSession().then((s) => {
         if (active) setSignedIn(Boolean(s));
       });
@@ -77,6 +88,11 @@ export function LandingLayout({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    const refParam = new URLSearchParams(location.search).get("ref");
+    if (refParam) rememberReferralCode(refParam);
+  }, [location.search]);
+
+  useEffect(() => {
     setMobileOpen(false);
   }, [location.pathname]);
 
@@ -87,6 +103,14 @@ export function LandingLayout({ children }: { children: ReactNode }) {
     { to: "/security", label: t.nav.security },
     { to: "/changelog", label: t.nav.changelog },
   ];
+
+  const signupOpen = isSignupEnabled();
+  const rawRef = new URLSearchParams(location.search).get("ref")?.trim() ?? "";
+  const activeRef = (/^[A-Za-z0-9_-]{2,64}$/.test(rawRef) ? rawRef : null) ?? readReferralCode();
+  const authHref = (route: "login" | "signup") =>
+    `${CONSOLE_URL}/${route}${activeRef ? `?ref=${encodeURIComponent(activeRef)}` : ""}`;
+  const loginHref = authHref("login");
+  const signupHref = authHref("signup");
 
   const go = (to: string) => {
     navigateWithTransition(navigate, to);
@@ -180,18 +204,24 @@ export function LandingLayout({ children }: { children: ReactNode }) {
               <>
                 <button
                   type="button"
-                  onClick={() => go(`${CONSOLE_URL}/login`)}
-                  className="k-btn-compact whitespace-nowrap rounded-xl px-3 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                  onClick={() => go(loginHref)}
+                  className={
+                    signupOpen
+                      ? "k-btn-compact whitespace-nowrap rounded-xl px-3 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                      : "k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
+                  }
                 >
                   {t.nav.signIn}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => go(`${CONSOLE_URL}/signup`)}
-                  className="k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
-                >
-                  {t.nav.startFree}
-                </button>
+                {signupOpen && (
+                  <button
+                    type="button"
+                    onClick={() => go(signupHref)}
+                    className="k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
+                  >
+                    {t.nav.startFree}
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -246,21 +276,27 @@ export function LandingLayout({ children }: { children: ReactNode }) {
                   {t.nav.openConsole}
                 </a>
               ) : (
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className={signupOpen ? "grid grid-cols-2 gap-2.5" : "grid grid-cols-1"}>
                   <a
-                    href={`${CONSOLE_URL}/login`}
-                    onClick={(e) => handleMobileConsoleClick(e, `${CONSOLE_URL}/login`)}
-                    className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-3 text-center text-[13.5px] font-medium text-[var(--k-text)]"
+                    href={loginHref}
+                    onClick={(e) => handleMobileConsoleClick(e, loginHref)}
+                    className={
+                      signupOpen
+                        ? "rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-3 text-center text-[13.5px] font-medium text-[var(--k-text)]"
+                        : "rounded-xl bg-[var(--k-accent)] px-3 py-3 text-center text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)]"
+                    }
                   >
                     {t.nav.signIn}
                   </a>
-                  <a
-                    href={`${CONSOLE_URL}/signup`}
-                    onClick={(e) => handleMobileConsoleClick(e, `${CONSOLE_URL}/signup`)}
-                    className="rounded-xl bg-[var(--k-accent)] px-3 py-3 text-center text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)]"
-                  >
-                    {t.nav.startFree}
-                  </a>
+                  {signupOpen && (
+                    <a
+                      href={signupHref}
+                      onClick={(e) => handleMobileConsoleClick(e, signupHref)}
+                      className="rounded-xl bg-[var(--k-accent)] px-3 py-3 text-center text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)]"
+                    >
+                      {t.nav.startFree}
+                    </a>
+                  )}
                 </div>
               )}
             </div>

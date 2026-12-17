@@ -1,8 +1,10 @@
-import { lazy, Suspense, type ReactNode } from "react";
-import { Link, Navigate, Route, Routes } from "react-router-dom";
+import { lazy, Suspense, useEffect, type ReactNode } from "react";
+import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { getStoredSession, onTotpRequired, subscribeSession } from "../api/session";
 import { ThemeToggle } from "../shared/theme";
 import {
   CONSOLE_URL,
+  isSignupEnabled,
   isW4GalleryEnabled,
   isW4PacksEnabled,
   isW5IntegrationsEnabled,
@@ -21,6 +23,12 @@ import { ConsoleLayout } from "./ConsoleLayout";
 const AuthPage = lazy(() => import("./AuthFlowPages").then((m) => ({ default: m.AuthPage })));
 const AuthCallbackPage = lazy(() =>
   import("./AuthFlowPages").then((m) => ({ default: m.AuthCallbackPage })),
+);
+const AuthTotpPage = lazy(() =>
+  import("./AuthFlowPages").then((m) => ({ default: m.AuthTotpPage })),
+);
+const AuthLinkPage = lazy(() =>
+  import("./AuthFlowPages").then((m) => ({ default: m.AuthLinkPage })),
 );
 const BillingPage = lazy(() =>
   import("./BillingAndSettingsPages").then((m) => ({ default: m.BillingPage })),
@@ -83,6 +91,7 @@ function RouteLoading({ label }: { label: string }) {
 }
 
 function AuthRouteFallback({ mode }: { mode: "login" | "signup" }) {
+  const showAlternate = mode === "signup" || isSignupEnabled();
   const alternateHref = mode === "login" ? `${CONSOLE_URL}/signup` : `${CONSOLE_URL}/login`;
   const alternateLabel = mode === "login" ? "Create an account" : "Sign in";
   return (
@@ -91,14 +100,54 @@ function AuthRouteFallback({ mode }: { mode: "login" | "signup" }) {
         <div className="text-[14px] font-semibold text-[var(--k-text)]">
           {mode === "login" ? "Loading sign-in…" : "Loading sign-up…"}
         </div>
-        <p className="mt-2 text-[12.5px] text-[var(--k-text-muted)]">
-          <Link to={alternateHref} className="font-medium text-[var(--k-accent)] hover:underline">
-            {alternateLabel}
-          </Link>
-        </p>
+        {showAlternate && (
+          <p className="mt-2 text-[12.5px] text-[var(--k-text-muted)]">
+            <Link to={alternateHref} className="font-medium text-[var(--k-accent)] hover:underline">
+              {alternateLabel}
+            </Link>
+          </p>
+        )}
       </div>
     </div>
   );
+}
+
+const AUTH_BYPASS_PATHS = new Set([
+  `${CONSOLE_URL}/login`,
+  `${CONSOLE_URL}/signup`,
+  `${CONSOLE_URL}/auth/callback`,
+  `${CONSOLE_URL}/auth/totp`,
+  `${CONSOLE_URL}/auth/link`,
+]);
+
+function TotpRedirectBridge() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  useEffect(() => {
+    const redirectIfNeeded = () => {
+      if (AUTH_BYPASS_PATHS.has(location.pathname)) return;
+      const current = `${location.pathname}${location.search}`;
+      const target =
+        current.startsWith(`${CONSOLE_URL}/`) && !current.startsWith(`${CONSOLE_URL}/auth/totp`)
+          ? `${CONSOLE_URL}/auth/totp?next=${encodeURIComponent(current)}`
+          : `${CONSOLE_URL}/auth/totp`;
+      void navigate(target, { replace: true });
+    };
+    if (getStoredSession()?.totpRequired === true) {
+      redirectIfNeeded();
+    }
+    const unsubTotp = onTotpRequired(redirectIfNeeded);
+    const unsubSession = subscribeSession(() => {
+      if (getStoredSession()?.totpRequired === true) {
+        redirectIfNeeded();
+      }
+    });
+    return () => {
+      unsubTotp();
+      unsubSession();
+    };
+  }, [location.pathname, location.search, navigate]);
+  return null;
 }
 
 function StandaloneThemeShell({ children }: { children: ReactNode }) {
@@ -114,291 +163,310 @@ function StandaloneThemeShell({ children }: { children: ReactNode }) {
 
 export default function ConsoleRoutes() {
   return (
-    <Routes>
-      <Route
-        path="signup"
-        element={
-          studio ?? (
-            <Suspense fallback={<AuthRouteFallback mode="signup" />}>
-              <AuthPage mode="signup" />
-            </Suspense>
-          )
-        }
-      />
-      <Route
-        path="login"
-        element={
-          studio ?? (
-            <Suspense fallback={<AuthRouteFallback mode="login" />}>
-              <AuthPage mode="login" />
-            </Suspense>
-          )
-        }
-      />
-      <Route
-        path="auth/callback"
-        element={
-          <Suspense fallback={<RouteLoading label="Completing sign-in…" />}>
-            <AuthCallbackPage />
-          </Suspense>
-        }
-      />
-      <Route
-        path="onboarding"
-        element={
-          studio ?? (
-            <Suspense fallback={<RouteLoading label="Loading onboarding…" />}>
-              <OnboardingPage />
-            </Suspense>
-          )
-        }
-      />
-      {studio && <Route index element={studio} />}
-      {studio && <Route path="rooms/:roomId?" element={studio} />}
-      {studio && <Route path="rooms/:roomId/connect" element={studio} />}
-      <Route
-        path="checkout"
-        element={
-          <Suspense fallback={<RouteLoading label="Loading checkout…" />}>
-            <CheckoutPage />
-          </Suspense>
-        }
-      />
-      <Route
-        path="oauth/mcp/consent"
-        element={
-          <StandaloneThemeShell>
-            <Suspense fallback={<RouteLoading label="Loading MCP authorization…" />}>
-              <McpOAuthConsentPage />
-            </Suspense>
-          </StandaloneThemeShell>
-        }
-      />
-      <Route
-        path="device"
-        element={
-          <StandaloneThemeShell>
-            <Suspense fallback={<RouteLoading label="Loading device verification…" />}>
-              <McpDeviceApprovePage />
-            </Suspense>
-          </StandaloneThemeShell>
-        }
-      />
-
-      <Route element={<ConsoleLayout />}>
-        {!studio && <Route index element={<Navigate to="overview" replace />} />}
+    <>
+      <TotpRedirectBridge />
+      <Routes>
         <Route
-          path="overview"
+          path="signup"
           element={
-            <Suspense fallback={<RouteLoading label="Loading overview…" />}>
-              <OverviewPage />
+            studio ?? (
+              <Suspense fallback={<AuthRouteFallback mode="signup" />}>
+                <AuthPage mode="signup" />
+              </Suspense>
+            )
+          }
+        />
+        <Route
+          path="login"
+          element={
+            studio ?? (
+              <Suspense fallback={<AuthRouteFallback mode="login" />}>
+                <AuthPage mode="login" />
+              </Suspense>
+            )
+          }
+        />
+        <Route
+          path="auth/callback"
+          element={
+            <Suspense fallback={<RouteLoading label="Completing sign-in…" />}>
+              <AuthCallbackPage />
             </Suspense>
           }
         />
-        {!studio && (
+        <Route
+          path="auth/totp"
+          element={
+            <Suspense fallback={<RouteLoading label="Loading two-factor verification…" />}>
+              <AuthTotpPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="auth/link"
+          element={
+            <Suspense fallback={<RouteLoading label="Loading account link…" />}>
+              <AuthLinkPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="onboarding"
+          element={
+            studio ?? (
+              <Suspense fallback={<RouteLoading label="Loading onboarding…" />}>
+                <OnboardingPage />
+              </Suspense>
+            )
+          }
+        />
+        {studio && <Route index element={studio} />}
+        {studio && <Route path="rooms/:roomId?" element={studio} />}
+        {studio && <Route path="rooms/:roomId/connect" element={studio} />}
+        <Route
+          path="checkout"
+          element={
+            <Suspense fallback={<RouteLoading label="Loading checkout…" />}>
+              <CheckoutPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="oauth/mcp/consent"
+          element={
+            <StandaloneThemeShell>
+              <Suspense fallback={<RouteLoading label="Loading MCP authorization…" />}>
+                <McpOAuthConsentPage />
+              </Suspense>
+            </StandaloneThemeShell>
+          }
+        />
+        <Route
+          path="device"
+          element={
+            <StandaloneThemeShell>
+              <Suspense fallback={<RouteLoading label="Loading device verification…" />}>
+                <McpDeviceApprovePage />
+              </Suspense>
+            </StandaloneThemeShell>
+          }
+        />
+
+        <Route element={<ConsoleLayout />}>
+          {!studio && <Route index element={<Navigate to="overview" replace />} />}
           <Route
-            path="rooms"
+            path="overview"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading overview…" />}>
+                <OverviewPage />
+              </Suspense>
+            }
+          />
+          {!studio && (
+            <Route
+              path="rooms"
+              element={
+                <Suspense fallback={<RouteLoading label="Loading room studio…" />}>
+                  <RoomPage />
+                </Suspense>
+              }
+            />
+          )}
+          <Route
+            path={studio ? "rooms/:roomId/classic" : "rooms/:roomId"}
             element={
               <Suspense fallback={<RouteLoading label="Loading room studio…" />}>
                 <RoomPage />
               </Suspense>
             }
           />
-        )}
-        <Route
-          path={studio ? "rooms/:roomId/classic" : "rooms/:roomId"}
-          element={
-            <Suspense fallback={<RouteLoading label="Loading room studio…" />}>
-              <RoomPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="tasks"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading tasks…" />}>
-              <TasksPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="agents"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading agents…" />}>
-              <AgentsPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="prs"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading pull requests…" />}>
-              <PullRequestsPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="approvals"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading approvals…" />}>
-              <ApprovalsPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="audit"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading audit log…" />}>
-              <AuditPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="billing"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading billing…" />}>
-              <BillingPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="settings"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading settings…" />}>
-              <SettingsPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="v9-control"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading V9/V10 Control Center…" />}>
-              <V9ControlCenterPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="replays/:slug"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading room replay…" />}>
-              <RoomReplayPage inConsole />
-            </Suspense>
-          }
-        />
-        <Route
-          path="runtime"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading runtime…" />}>
-              <W2RuntimePage initialTab="directory" />
-            </Suspense>
-          }
-        />
-        <Route
-          path="directory"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading directory…" />}>
-              <W2RuntimePage initialTab="directory" />
-            </Suspense>
-          }
-        />
-        <Route
-          path="collab"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading collab…" />}>
-              <W3CollabPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="hub"
-          element={
-            isW6ConsoleV2Enabled() ? (
-              <Suspense fallback={<RouteLoading label="Loading hub…" />}>
-                <W6WorkspaceHubPage />
+          <Route
+            path="tasks"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading tasks…" />}>
+                <TasksPage />
               </Suspense>
-            ) : (
-              <Navigate to="overview" replace />
-            )
-          }
-        />
-        <Route
-          path="onboarding-v2"
-          element={
-            isW6PackOnboardingEnabled() ? (
-              <Suspense fallback={<RouteLoading label="Loading onboarding…" />}>
-                <W6PackOnboardingPage />
+            }
+          />
+          <Route
+            path="agents"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading agents…" />}>
+                <AgentsPage />
               </Suspense>
-            ) : (
-              <Navigate to="overview" replace />
-            )
-          }
-        />
-        <Route
-          path="design-system"
-          element={
-            isW6ConsoleV2Enabled() ? (
-              <Suspense fallback={<RouteLoading label="Loading design system…" />}>
-                <W6DesignSystemPage />
+            }
+          />
+          <Route
+            path="prs"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading pull requests…" />}>
+                <PullRequestsPage />
               </Suspense>
-            ) : (
-              <Navigate to="overview" replace />
-            )
-          }
-        />
-        <Route
-          path="packs"
-          element={
-            isW4GalleryEnabled() || isW4PacksEnabled() ? (
-              <Suspense fallback={<RouteLoading label="Loading pack gallery…" />}>
-                <W4PacksPage />
+            }
+          />
+          <Route
+            path="approvals"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading approvals…" />}>
+                <ApprovalsPage />
               </Suspense>
-            ) : (
-              <Navigate to="overview" replace />
-            )
-          }
-        />
-        <Route
-          path="integrations"
-          element={
-            isW5IntegrationsEnabled() ? (
-              <Suspense fallback={<RouteLoading label="Loading integrations…" />}>
-                <W5IntegrationsPage />
+            }
+          />
+          <Route
+            path="audit"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading audit log…" />}>
+                <AuditPage />
               </Suspense>
-            ) : (
-              <Navigate to="overview" replace />
-            )
-          }
-        />
-        <Route
-          path="marketplace"
-          element={
-            isW5MarketplaceEnabled() ? (
-              <Suspense fallback={<RouteLoading label="Loading marketplace…" />}>
-                <W5MarketplacePage />
+            }
+          />
+          <Route
+            path="billing"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading billing…" />}>
+                <BillingPage />
               </Suspense>
-            ) : (
-              <Navigate to="overview" replace />
-            )
-          }
-        />
-        <Route
-          path="commercial"
-          element={
-            isW7BillingV2Enabled() ||
-            isW7TeamRbacV2Enabled() ||
-            isW7EnterpriseEnabled() ||
-            isW7ReferralsEnabled() ? (
-              <Suspense fallback={<RouteLoading label="Loading commercial…" />}>
-                <W7CommercialPage />
+            }
+          />
+          <Route
+            path="settings"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading settings…" />}>
+                <SettingsPage />
               </Suspense>
-            ) : (
-              <Navigate to="overview" replace />
-            )
-          }
-        />
-      </Route>
+            }
+          />
+          <Route
+            path="v9-control"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading V9/V10 Control Center…" />}>
+                <V9ControlCenterPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="replays/:slug"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading room replay…" />}>
+                <RoomReplayPage inConsole />
+              </Suspense>
+            }
+          />
+          <Route
+            path="runtime"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading runtime…" />}>
+                <W2RuntimePage initialTab="directory" />
+              </Suspense>
+            }
+          />
+          <Route
+            path="directory"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading directory…" />}>
+                <W2RuntimePage initialTab="directory" />
+              </Suspense>
+            }
+          />
+          <Route
+            path="collab"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading collab…" />}>
+                <W3CollabPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="hub"
+            element={
+              isW6ConsoleV2Enabled() ? (
+                <Suspense fallback={<RouteLoading label="Loading hub…" />}>
+                  <W6WorkspaceHubPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="onboarding-v2"
+            element={
+              isW6PackOnboardingEnabled() ? (
+                <Suspense fallback={<RouteLoading label="Loading onboarding…" />}>
+                  <W6PackOnboardingPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="design-system"
+            element={
+              isW6ConsoleV2Enabled() ? (
+                <Suspense fallback={<RouteLoading label="Loading design system…" />}>
+                  <W6DesignSystemPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="packs"
+            element={
+              isW4GalleryEnabled() || isW4PacksEnabled() ? (
+                <Suspense fallback={<RouteLoading label="Loading pack gallery…" />}>
+                  <W4PacksPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="integrations"
+            element={
+              isW5IntegrationsEnabled() ? (
+                <Suspense fallback={<RouteLoading label="Loading integrations…" />}>
+                  <W5IntegrationsPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="marketplace"
+            element={
+              isW5MarketplaceEnabled() ? (
+                <Suspense fallback={<RouteLoading label="Loading marketplace…" />}>
+                  <W5MarketplacePage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="commercial"
+            element={
+              isW7BillingV2Enabled() ||
+              isW7TeamRbacV2Enabled() ||
+              isW7EnterpriseEnabled() ||
+              isW7ReferralsEnabled() ? (
+                <Suspense fallback={<RouteLoading label="Loading commercial…" />}>
+                  <W7CommercialPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+        </Route>
 
-      <Route path="*" element={<Navigate to="overview" replace />} />
-    </Routes>
+        <Route path="*" element={<Navigate to="overview" replace />} />
+      </Routes>
+    </>
   );
 }

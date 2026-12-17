@@ -38,7 +38,8 @@ describe("POST /auth/switch-workspace & /auth/logout (UX-02)", () => {
     });
     expect(switchRes.status).toBe(200);
     const setCookie = switchRes.headers.get("set-cookie") ?? "";
-    expect(setCookie).toContain("kumiro_human_session=");
+    expect(setCookie).toContain("__Host-kumiro_session=");
+    expect(setCookie).toContain("__Host-kumiro_csrf=");
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("SameSite=Lax");
 
@@ -60,15 +61,32 @@ describe("POST /auth/switch-workspace & /auth/logout (UX-02)", () => {
     );
     expect(roomsRes.status).toBe(200);
 
+    // Old session from wsA is revoked immediately on switch-workspace (T019 family rotation)
+    const oldRejected = await exports.default.fetch(
+      "https://api.kumiro.test/auth/switch-workspace",
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${humanA.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          from_org_id: wsA.org.id,
+          workspace_id: wsB.org.id,
+        }),
+      },
+    );
+    expect(oldRejected.status).toBe(401);
+
     // Switching to a foreign workspace must be denied with 403
     const denied = await exports.default.fetch("https://api.kumiro.test/auth/switch-workspace", {
       method: "POST",
       headers: {
-        authorization: `Bearer ${humanA.token}`,
+        authorization: `Bearer ${switched.token}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        from_org_id: wsA.org.id,
+        from_org_id: wsB.org.id,
         workspace_id: foreign.org.id,
       }),
     });

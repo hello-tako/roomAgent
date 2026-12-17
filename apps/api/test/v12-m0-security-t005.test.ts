@@ -792,13 +792,32 @@ describe("V12 M0-T005 security hardening", () => {
     expect(evilLogout.status).toBe(403);
     expect(evilLogout.headers.getSetCookie?.() ?? []).toEqual([]);
 
-    // 6. /auth/switch-workspace rejects cookie auth with absent Origin, allows bearer-only without Origin.
+    // 6. /auth/switch-workspace rejects __Host- cookie auth with absent Origin, allows bearer-only without Origin.
+    // Re-issue a fresh session because okLogout above revoked the prior session family (T019).
+    const freshSess = await organizationStub(org.id).issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const freshHum = freshSess.token!;
+    const freshCookieRes = await worker.fetch(
+      new Request(`https://api.example.test/orgs/${org.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: { authorization: bearer(freshHum), "cf-connecting-ip": "198.51.100.129" },
+      }),
+      onEnv,
+      ctx,
+    );
+    const { csrf_token: freshCsrf } = (await freshCookieRes.json()) as { csrf_token: string };
+    const freshCookie = extractSetCookieVal(freshCookieRes, "__Host-kumiro_session");
     const cookieSwitch = await oauthApp.request(
       "/auth/switch-workspace",
       {
         method: "POST",
         headers: {
-          cookie: `kumiro_human_session=${encodeURIComponent(`${org.id}.${humCred}`)}`,
+          cookie: `__Host-kumiro_session=${freshCookie}; __Host-kumiro_csrf=${freshCsrf}`,
+          "x-csrf-token": freshCsrf,
           "content-type": "application/json",
           "cf-connecting-ip": "198.51.100.127",
         },
@@ -813,7 +832,7 @@ describe("V12 M0-T005 security hardening", () => {
       {
         method: "POST",
         headers: {
-          authorization: bearer(humCred),
+          authorization: bearer(freshHum),
           "content-type": "application/json",
           "cf-connecting-ip": "198.51.100.128",
         },
@@ -1268,6 +1287,18 @@ describe("V12 M0-T005 security hardening", () => {
     });
 
     // Subcase 3: If S_old is revoked after issueHumanSession, switchWorkspace revokes S_new and returns 401.
+    // Issue a fresh verified session because Subcase 2 revoked preTotp on switch (T019).
+    const preRevoke = await stubA.issueHumanSession({
+      orgId: orgA.id,
+      actorType: "human",
+      actorId: orgA.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    await stubA.markHumanSessionTotpVerified({
+      orgId: orgA.id,
+      sessionId: preRevoke.sessionId!,
+      userId: orgA.createdByUserId,
+    });
     verifyCount = 0;
     markCalls = 0;
     mintedInB = null;
@@ -1275,7 +1306,7 @@ describe("V12 M0-T005 security hardening", () => {
       ORGANIZATION: wrapOrgNs({
         onAfterIssueB: async () => {
           await env.DB.prepare(`UPDATE human_sessions SET revoked_at = ? WHERE id = ?`)
-            .bind(new Date().toISOString(), preTotp.sessionId!)
+            .bind(new Date().toISOString(), preRevoke.sessionId!)
             .run();
         },
       }),
@@ -1284,7 +1315,7 @@ describe("V12 M0-T005 security hardening", () => {
       new Request("https://api.example.test/auth/switch-workspace", {
         method: "POST",
         headers: {
-          authorization: bearer(preTotp.token!),
+          authorization: bearer(preRevoke.token!),
           "content-type": "application/json",
           "cf-connecting-ip": "198.51.100.182",
         },

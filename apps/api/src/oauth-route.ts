@@ -14,11 +14,34 @@
 //      Each POST consumes the pending sign-in exactly once.
 import type { Context, Hono } from "hono";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
-import { createId, isId, sha256Hex } from "@ai-company/domain";
+import {
+  createId,
+  isId,
+  normalizePlanTier,
+  PLANS,
+  sameSecret,
+  sha256Hex,
+  type PlanTier,
+} from "@ai-company/domain";
 import { FoundationStore } from "@ai-company/db";
 import { bumped, digest, limitedBody } from "./platform-control";
 import { configuredOrigin } from "./http-guard";
-import { isDeployedEnv, verifyCookieMutationOrigin } from "./http-principal";
+import { randomHex } from "./gateway-auth";
+import {
+  buildClearAllAuthCookies,
+  buildSignedInHintCookie,
+  COOKIE_SESSION_MAX_AGE_MS,
+  COOKIE_SESSION_NAME,
+  COOKIE_SESSION_PENDING_PREFIX,
+  CSRF_COOKIE_NAME,
+  extractCookieSessionToken,
+  extractCsrfCookieToken,
+  isDeployedEnv,
+  LEGACY_HUMAN_SESSION_COOKIE_NAME,
+  revokeSessionFamily,
+  verifyCookieMutationOrigin,
+  verifyDoubleSubmitCsrf,
+} from "./http-principal";
 import { flagOn } from "./billing-plans";
 
 type Bindings = Env & {
@@ -49,7 +72,11 @@ type PendingRow = {
 const STATE_TTL_SECONDS = 300;
 const PENDING_TTL_SECONDS = 600;
 export const OAUTH_SESSION_TTL_SECONDS = 8 * 3600;
+const OAUTH_COOKIE_MAX_AGE_SECONDS = 604_800;
 const MAX_OAUTH_BODY_BYTES = 16_384;
+const REF_CODE_RE = /^[A-Za-z0-9_-]{2,64}$/;
+const DEFAULT_LEGAL_VERSION = "2026-12-17";
+const TIER_RANK: Record<PlanTier, number> = { free: 0, pro: 1, team: 2 };
 
 function isNoSuchTableError(err: unknown, tableName: string): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
@@ -59,10 +86,12 @@ const COOKIE_PATH = "/oauth";
 const DEFAULT_RETURN_PATH = "/auth/callback";
 const HEX_64 = /^[a-f0-9]{64}$/;
 
-/** A9: the only API hosts allowed to receive provider callbacks. */
+/** A9: the only API / same-origin BFF hosts allowed to receive provider callbacks. */
 export const OAUTH_REDIRECT_BASES = new Set([
   "https://api.kumiro.dev",
   "https://api-staging.kumiro.dev",
+  "https://console.kumiro.dev/api",
+  "https://console-staging.kumiro.dev/api",
   "http://127.0.0.1:8787",
 ]);
 
@@ -101,6 +130,8 @@ export function registerOAuthRoutes(app: App): void {
   app.post("/oauth/:provider/link", (c) => link(c));
   app.post("/auth/switch-workspace", (c) => switchWorkspace(c));
   app.post("/auth/logout", (c) => logoutHuman(c));
+  app.get("/auth/hint", (c) => authHint(c));
+  app.get("/auth/me", (c) => authMe(c));
 }
 
 /** A8: flags are on only for the exact string "1". */
@@ -169,7 +200,7 @@ async function start(c: Ctx) {
   const signed = await signCookie(secret, `${stateDigest}.${verifier}`);
   c.header(
     "set-cookie",
-    cookie("oauth_tx", `${stateDigest}.${verifier}.${signed}`, STATE_TTL_SECONDS),
+    cookie(c, "oauth_tx", `${stateDigest}.${verifier}.${signed}`, STATE_TTL_SECONDS),
     { append: true },
   );
   const url = new URL(config.authorizationUrl);
@@ -238,7 +269,7 @@ async function callback(c: Ctx) {
     .bind(nowIso, stateDigest, nowIso)
     .run();
   if ((consumed.meta?.changes ?? 0) !== 1) return error(c, "OAUTH_STATE_REPLAY", 400);
-  c.header("set-cookie", clearCookie("oauth_tx"), { append: true });
+  c.header("set-cookie", clearCookie(c, "oauth_tx"), { append: true });
   // Re-validate the stored destination against today's allowlist.
   const returnTo = returnToFor(c.env, row.return_to ?? undefined);
   if (!returnTo) return error(c, "OAUTH_RETURN_INVALID", 400);
@@ -278,7 +309,7 @@ async function callback(c: Ctx) {
       new Date(now.getTime() + PENDING_TTL_SECONDS * 1000).toISOString(),
     )
     .run();
-  c.header("set-cookie", cookie("oauth_pending", pendingToken, PENDING_TTL_SECONDS), {
+  c.header("set-cookie", cookie(c, "oauth_pending", pendingToken, PENDING_TTL_SECONDS), {
     append: true,
   });
   return back(identity.kind === "link_required" ? "link_required" : "ready");
@@ -307,18 +338,85 @@ async function consumePending(c: Ctx, row: PendingRow): Promise<boolean> {
   )
     .bind(now, row.token_digest, now)
     .run();
-  c.header("set-cookie", clearCookie("oauth_pending"), { append: true });
+  c.header("set-cookie", clearCookie(c, "oauth_pending"), { append: true });
   return (result.meta?.changes ?? 0) === 1;
 }
 
-async function ownedWorkspaces(c: Ctx, userId: string) {
+type WorkspaceRow = {
+  id: string;
+  name: string;
+  status: string;
+  role: string;
+  is_owner: number;
+};
+
+async function ownedWorkspaces(c: Ctx, userId: string): Promise<WorkspaceRow[]> {
   const rows = await c.env.DB.prepare(
-    `SELECT id, name, status FROM organizations
-     WHERE created_by_user_id = ? AND status = 'active' ORDER BY created_at, id LIMIT 20`,
+    `SELECT DISTINCT o.id, o.name, o.status,
+            CASE WHEN o.created_by_user_id = ? THEN 'owner' ELSE COALESCE(m.role, 'member') END AS role,
+            CASE WHEN o.created_by_user_id = ? THEN 1 ELSE 0 END AS is_owner
+     FROM organizations o
+     LEFT JOIN organization_human_memberships m
+       ON m.org_id = o.id AND m.user_id = ? AND m.status = 'active'
+     WHERE o.status = 'active'
+       AND (o.created_by_user_id = ? OR m.user_id IS NOT NULL)
+     ORDER BY o.created_at, o.id
+     LIMIT 50`,
   )
-    .bind(userId)
-    .all<{ id: string; name: string; status: string }>();
+    .bind(userId, userId, userId, userId)
+    .all<WorkspaceRow>();
   return rows.results ?? [];
+}
+
+async function resolveMaxWorkspacesForUser(db: D1Database, userId: string): Promise<number> {
+  try {
+    const subs = await db
+      .prepare(
+        `SELECT bs.plan_tier, bs.plan_code
+         FROM billing_subscriptions bs
+         JOIN organizations o ON o.id = bs.org_id
+         WHERE o.status = 'active'
+           AND (
+             o.created_by_user_id = ?
+             OR EXISTS (
+               SELECT 1 FROM organization_human_memberships m
+               WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'active'
+             )
+           )
+           AND (
+             bs.status IN ('active', 'trialing')
+             OR (
+               bs.entitlement_status = 'active'
+               AND lower(COALESCE(bs.provider_status, '')) IN ('active', 'trialing')
+             )
+           )`,
+      )
+      .bind(userId, userId)
+      .all<{ plan_tier: string | null; plan_code: string | null }>();
+    let highest: PlanTier = "free";
+    for (const row of subs.results ?? []) {
+      const tier = normalizePlanTier(row.plan_tier || row.plan_code);
+      if (TIER_RANK[tier] > TIER_RANK[highest]) {
+        highest = tier;
+      }
+    }
+    return PLANS[highest].maxWorkspacesPerUser;
+  } catch (err) {
+    if (isNoSuchTableError(err, "billing_subscriptions")) {
+      return PLANS.free.maxWorkspacesPerUser;
+    }
+    throw err;
+  }
+}
+
+async function countCreatedWorkspaces(db: D1Database, userId: string): Promise<number> {
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM organizations WHERE created_by_user_id = ? AND status = 'active'`,
+    )
+    .bind(userId)
+    .first<{ cnt: number }>();
+  return Number(row?.cnt ?? 0);
 }
 
 async function workspaces(c: Ctx) {
@@ -334,12 +432,17 @@ async function workspaces(c: Ctx) {
   if (pending.link_required || !pending.user_id) {
     return c.json({ link_required: true, workspaces: [], can_create: false });
   }
-  const list = await ownedWorkspaces(c, pending.user_id);
+  const [list, createdCount, maxWorkspaces] = await Promise.all([
+    ownedWorkspaces(c, pending.user_id),
+    countCreatedWorkspaces(c.env.DB, pending.user_id),
+    resolveMaxWorkspacesForUser(c.env.DB, pending.user_id),
+  ]);
   return c.json({
     link_required: false,
     display_name: pending.profile_name,
-    workspaces: list,
-    can_create: list.length === 0,
+    workspaces: list.map(({ id, name, status, role }) => ({ id, name, status, role })),
+    can_create: createdCount < maxWorkspaces,
+    max_workspaces: maxWorkspaces,
   });
 }
 
@@ -379,6 +482,194 @@ async function readBodyObject(
   return { ok: true, body: parsed };
 }
 
+function isBffRequest(c: Ctx): boolean {
+  return c.req.header("x-kumiro-bff") === "1";
+}
+
+function slugifyWorkspace(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+async function issueUnifiedCookieSession(
+  c: Ctx,
+  opts: {
+    orgId: string;
+    userId: string;
+    familyId: string;
+    totpPending: boolean;
+    rotatedFromId?: string | null;
+  },
+): Promise<{ csrfToken: string; expiresAt: string }> {
+  const prefix = opts.totpPending ? COOKIE_SESSION_PENDING_PREFIX : "cses_";
+  const sessionToken = `${prefix}${randomHex(24)}`;
+  const sessionTokenHash = await sha256Hex(sessionToken);
+  const csrfToken = `csrf_${randomHex(24)}`;
+  const csrfTokenHash = await sha256Hex(csrfToken);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAt = new Date(now.getTime() + OAUTH_COOKIE_MAX_AGE_SECONDS * 1000).toISOString();
+
+  const stmts: D1PreparedStatement[] = [];
+  if (opts.rotatedFromId) {
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ?
+         WHERE session_id = ? AND revoked_at IS NULL`,
+      ).bind(nowIso, opts.rotatedFromId),
+    );
+  }
+  stmts.push(
+    c.env.DB.prepare(
+      `INSERT INTO human_cookie_sessions (
+         session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at, family_id
+       ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+    ).bind(
+      sessionTokenHash,
+      opts.orgId,
+      opts.userId,
+      csrfTokenHash,
+      opts.rotatedFromId ?? null,
+      nowIso,
+      opts.familyId,
+    ),
+  );
+  await c.env.DB.batch(stmts);
+
+  c.header(
+    "set-cookie",
+    `${COOKIE_SESSION_NAME}=${sessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${OAUTH_COOKIE_MAX_AGE_SECONDS}`,
+    { append: true },
+  );
+  c.header(
+    "set-cookie",
+    `${CSRF_COOKIE_NAME}=${csrfToken}; Secure; SameSite=Lax; Path=/; Max-Age=${OAUTH_COOKIE_MAX_AGE_SECONDS}`,
+    { append: true },
+  );
+  const hint = buildSignedInHintCookie(
+    c.env,
+    OAUTH_COOKIE_MAX_AGE_SECONDS,
+    c.req.url,
+    c.req.header("x-forwarded-host"),
+  );
+  if (hint) {
+    c.header("set-cookie", hint, { append: true });
+  }
+  return { csrfToken, expiresAt };
+}
+
+async function resolveActiveCookieSession(
+  c: Ctx,
+  opts: { allowTotpPending?: boolean; requireCsrf?: boolean } = {},
+): Promise<
+  | {
+      ok: true;
+      sessionHash: string;
+      orgId: string;
+      userId: string;
+      familyId: string | null;
+      createdAt: string;
+      expiresAt: string;
+      totpPending: boolean;
+    }
+  | { ok: false; code: "MISSING" | "SESSION_INVALID" | "CSRF_INVALID" | "TOTP_REQUIRED" }
+> {
+  const cookieHeader = c.req.header("cookie");
+  const rawToken = extractCookieSessionToken(cookieHeader);
+  if (!rawToken) return { ok: false, code: "MISSING" };
+  if (opts.requireCsrf) {
+    if (
+      !verifyCookieMutationOrigin(c.env, {
+        origin: c.req.header("origin"),
+        referer: c.req.header("referer"),
+      })
+    ) {
+      return { ok: false, code: "CSRF_INVALID" };
+    }
+    const csrfHeader = c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf");
+    if (!verifyDoubleSubmitCsrf(cookieHeader, csrfHeader)) {
+      return { ok: false, code: "CSRF_INVALID" };
+    }
+  }
+  const sessionHash = await sha256Hex(rawToken);
+  const row = await c.env.DB.prepare(
+    `SELECT session_id, org_id, user_id, csrf_token_hash, created_at, revoked_at, family_id
+     FROM human_cookie_sessions
+     WHERE session_id = ?
+     LIMIT 1`,
+  )
+    .bind(sessionHash)
+    .first<{
+      session_id: string;
+      org_id: string;
+      user_id: string;
+      csrf_token_hash: string;
+      created_at: string;
+      revoked_at: string | null;
+      family_id: string | null;
+    }>();
+  if (!row || row.revoked_at) return { ok: false, code: "SESSION_INVALID" };
+  const createdMs = Date.parse(row.created_at);
+  if (!Number.isFinite(createdMs) || Date.now() - createdMs > COOKIE_SESSION_MAX_AGE_MS) {
+    return { ok: false, code: "SESSION_INVALID" };
+  }
+  if (opts.requireCsrf) {
+    const csrfHeader = (c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf") ?? "").trim();
+    const headerHash = await sha256Hex(csrfHeader);
+    if (!sameSecret(headerHash, row.csrf_token_hash)) {
+      return { ok: false, code: "CSRF_INVALID" };
+    }
+  }
+  const totpPending = rawToken.startsWith(COOKIE_SESSION_PENDING_PREFIX);
+  if (totpPending && opts.allowTotpPending !== true) {
+    return { ok: false, code: "TOTP_REQUIRED" };
+  }
+  const [membership, orgRow] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+    )
+      .bind(row.org_id, row.user_id)
+      .first<{ status: string }>(),
+    c.env.DB.prepare(`SELECT status, created_by_user_id FROM organizations WHERE id = ? LIMIT 1`)
+      .bind(row.org_id)
+      .first<{ status: string; created_by_user_id: string }>(),
+  ]);
+  if (orgRow?.status !== "active") return { ok: false, code: "SESSION_INVALID" };
+  const activeMember = membership
+    ? membership.status === "active"
+    : orgRow.created_by_user_id === row.user_id;
+  if (!activeMember) return { ok: false, code: "SESSION_INVALID" };
+  return {
+    ok: true,
+    sessionHash,
+    orgId: row.org_id,
+    userId: row.user_id,
+    familyId: row.family_id ?? null,
+    createdAt: row.created_at,
+    expiresAt: new Date(createdMs + COOKIE_SESSION_MAX_AGE_MS).toISOString(),
+    totpPending,
+  };
+}
+
+async function hasActiveTotpFactor(c: Ctx, userId: string): Promise<boolean | null> {
+  try {
+    const factor = await c.env.DB.prepare(
+      `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
+    )
+      .bind(userId)
+      .first<{ active: number }>();
+    return Boolean(factor?.active);
+  } catch (err) {
+    const deployed = isDeployedEnv((c.env as Bindings & { ENV?: string }).ENV);
+    if (!deployed && isNoSuchTableError(err, "human_totp_factors")) {
+      return false;
+    }
+    return null;
+  }
+}
+
 async function linkAndIssue(
   c: Ctx,
   identityId: string,
@@ -386,25 +677,52 @@ async function linkAndIssue(
   workspaceId: string,
   status: 200 | 201 = 201,
   extra: Record<string, unknown> = {},
+  isOwner = true,
 ) {
-  await c.env.DB.prepare(
-    `INSERT INTO oauth_workspace_links (oauth_identity_id, linked_by_user_id, org_id, created_at)
-     VALUES (?, ?, ?, ?) ON CONFLICT(oauth_identity_id, org_id) DO NOTHING`,
-  )
-    .bind(identityId, userId, workspaceId, new Date().toISOString())
-    .run();
+  const nowIso = new Date().toISOString();
+  const orgStub = c.env.ORGANIZATION.getByName(`org:${workspaceId}`);
+  if (isOwner) {
+    await c.env.DB.prepare(
+      `INSERT INTO oauth_workspace_links (oauth_identity_id, linked_by_user_id, org_id, created_at)
+       VALUES (?, ?, ?, ?) ON CONFLICT(oauth_identity_id, org_id) DO NOTHING`,
+    )
+      .bind(identityId, userId, workspaceId, nowIso)
+      .run();
+  }
   await c.env.DB.prepare("UPDATE oauth_identities SET last_login_at = ? WHERE id = ?")
-    .bind(new Date().toISOString(), identityId)
+    .bind(nowIso, identityId)
     .run();
-  const issued = await c.env.ORGANIZATION.getByName(`org:${workspaceId}`).issueOAuthHumanSession({
-    orgId: workspaceId,
-    userId,
-    oauthIdentityId: identityId,
-    ttlSeconds: OAUTH_SESSION_TTL_SECONDS,
-  });
+  // `oauth_workspace_links_owner` trigger (0026) and OrganizationDO.issueOAuthHumanSession currently
+  // require `created_by_user_id`; active non-owner members use the trusted member-checked RPC.
+  const issued = isOwner
+    ? await orgStub.issueOAuthHumanSession({
+        orgId: workspaceId,
+        userId,
+        oauthIdentityId: identityId,
+        ttlSeconds: OAUTH_SESSION_TTL_SECONDS,
+      })
+    : await orgStub.issueOtpHumanSession({
+        orgId: workspaceId,
+        userId,
+        ttlSeconds: OAUTH_SESSION_TTL_SECONDS,
+      });
   if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
+  const totpRequired = await hasActiveTotpFactor(c, userId);
+  if (totpRequired === null) {
+    return error(c, "TOTP_CHECK_FAILED", 503);
+  }
+  const familyId = crypto.randomUUID();
+  await c.env.DB.prepare(`UPDATE human_sessions SET family_id = ? WHERE id = ? AND org_id = ?`)
+    .bind(familyId, issued.sessionId, workspaceId)
+    .run();
+  await issueUnifiedCookieSession(c, {
+    orgId: workspaceId,
+    userId,
+    familyId,
+    totpPending: totpRequired,
+  });
   await recordSensitiveAuditIfEnabled(c.env, {
     orgId: workspaceId,
     actorType: "human",
@@ -414,78 +732,21 @@ async function linkAndIssue(
     targetType: "session",
     targetId: issued.sessionId,
   });
-  let totpRequired: boolean;
-  try {
-    const factor = await c.env.DB.prepare(
-      `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
-    )
-      .bind(userId)
-      .first<{ active: number }>();
-    totpRequired = Boolean(factor?.active);
-  } catch (err) {
-    const deployed = isDeployedEnv((c.env as Bindings & { ENV?: string }).ENV);
-    if (!deployed && isNoSuchTableError(err, "human_totp_factors")) {
-      totpRequired = false;
-    } else {
-      return error(c, "TOTP_CHECK_FAILED", 503);
-    }
-  }
+  const bff = isBffRequest(c);
   c.header("cache-control", "no-store");
-  c.header("set-cookie", humanSessionCookie(workspaceId, issued.token), { append: true });
   return c.json(
     {
       ...extra,
       workspace_id: workspaceId,
       session_id: issued.sessionId,
-      token: issued.token,
+      token: bff ? "" : issued.token,
       expires_at: issued.expiresAt,
-      token_type: "Bearer",
+      token_type: bff ? "Cookie" : "Bearer",
+      ...(bff ? { auth_mode: "cookie" } : {}),
       totp_required: totpRequired,
     },
     status,
   );
-}
-
-const HUMAN_SESSION_COOKIE = "kumiro_human_session";
-
-function humanSessionCookie(
-  orgId: string,
-  token: string,
-  maxAge = OAUTH_SESSION_TTL_SECONDS,
-): string {
-  return `${HUMAN_SESSION_COOKIE}=${encodeURIComponent(`${orgId}.${token}`)}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
-}
-
-function clearHumanSessionCookie(): string {
-  return `${HUMAN_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
-}
-
-function readHumanSessionCredentials(
-  c: Ctx,
-  bodyFromOrgId: unknown,
-): { orgId: string; token: string; source: "bearer" | "cookie" } | null {
-  const auth = c.req.header("authorization") ?? "";
-  const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  const headerOrg = c.req.header("x-org-id")?.trim();
-  const fromOrg = typeof bodyFromOrgId === "string" ? bodyFromOrgId.trim() : (headerOrg ?? "");
-  if (auth.trim().length > 0) {
-    if (/^hum_[0-9a-f]{64}$/.test(bearer) && isId(fromOrg, "org")) {
-      return { orgId: fromOrg, token: bearer, source: "bearer" };
-    }
-    return null;
-  }
-  const rawCookie = parseCookie(c.req.header("cookie"), HUMAN_SESSION_COOKIE);
-  if (rawCookie) {
-    const dot = rawCookie.indexOf(".");
-    if (dot > 0) {
-      const cOrg = rawCookie.slice(0, dot);
-      const cTok = rawCookie.slice(dot + 1);
-      if (isId(cOrg, "org") && /^hum_[0-9a-f]{64}$/.test(cTok)) {
-        return { orgId: cOrg, token: cTok, source: "cookie" };
-      }
-    }
-  }
-  return null;
 }
 
 const WORKSPACE_SWITCH_SESSION_TTL_SECONDS = 3600;
@@ -502,30 +763,66 @@ async function switchWorkspace(c: Ctx) {
   if (!isId(targetOrgId, "org")) {
     return error(c, "INVALID_INPUT", 400);
   }
-  const creds = readHumanSessionCredentials(c, body.from_org_id);
-  if (!creds) {
-    return error(c, "SESSION_INVALID", 401);
-  }
-  if (
-    creds.source === "cookie" &&
-    !verifyCookieMutationOrigin(c.env, {
-      origin: c.req.header("origin"),
-      referer: c.req.header("referer"),
-    })
-  ) {
-    return error(c, "CSRF_INVALID", 403);
-  }
-  const sourceStub = c.env.ORGANIZATION.getByName(`org:${creds.orgId}`);
-  const verified = await sourceStub.verifyHumanSession({
-    orgId: creds.orgId,
-    token: creds.token,
-  });
-  if (verified.decision !== "ALLOW" || !verified.userId || !verified.sessionId) {
-    if (verified.reason === "TOTP_CHECK_FAILED" || verified.reason === "STORAGE_ERROR") {
-      return error(c, verified.reason, 503);
+
+  const auth = c.req.header("authorization") ?? "";
+  let sourceOrgId: string;
+  let userId: string;
+  let familyId: string | null;
+  let sourceBearerToken: string | null = null;
+  let sourceHumanSessionId: string | null = null;
+  let sourceCookieHash: string | null = null;
+  let sourceTotpVerified: boolean;
+
+  if (auth.trim().length > 0) {
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    const headerOrg = c.req.header("x-org-id")?.trim();
+    const fromOrg =
+      typeof body.from_org_id === "string" ? body.from_org_id.trim() : (headerOrg ?? "");
+    if (!/^hum_[0-9a-f]{64}$/.test(bearer) || !isId(fromOrg, "org")) {
+      return error(c, "SESSION_INVALID", 401);
     }
-    return error(c, "SESSION_INVALID", 401);
+    const sourceStub = c.env.ORGANIZATION.getByName(`org:${fromOrg}`);
+    const verified = await sourceStub.verifyHumanSession({ orgId: fromOrg, token: bearer });
+    if (verified.decision !== "ALLOW" || !verified.userId || !verified.sessionId) {
+      if (verified.reason === "TOTP_CHECK_FAILED" || verified.reason === "STORAGE_ERROR") {
+        return error(c, verified.reason, 503);
+      }
+      return error(
+        c,
+        verified.reason === "TOTP_REQUIRED" ? "TOTP_REQUIRED" : "SESSION_INVALID",
+        401,
+      );
+    }
+    sourceOrgId = fromOrg;
+    userId = verified.userId;
+    sourceBearerToken = bearer;
+    sourceHumanSessionId = verified.sessionId;
+    sourceTotpVerified = verified.totpVerified === true;
+    const row = await c.env.DB.prepare(
+      `SELECT family_id FROM human_sessions WHERE id = ? AND org_id = ? LIMIT 1`,
+    )
+      .bind(verified.sessionId, fromOrg)
+      .first<{ family_id: string | null }>();
+    familyId = row?.family_id ?? null;
+  } else {
+    const cookieRes = await resolveActiveCookieSession(c, {
+      allowTotpPending: false,
+      requireCsrf: true,
+    });
+    if (!cookieRes.ok) {
+      if (cookieRes.code === "CSRF_INVALID") return error(c, "CSRF_INVALID", 403);
+      if (cookieRes.code === "TOTP_REQUIRED") return error(c, "TOTP_REQUIRED", 401);
+      return error(c, "SESSION_INVALID", 401);
+    }
+    sourceOrgId = cookieRes.orgId;
+    userId = cookieRes.userId;
+    familyId = cookieRes.familyId;
+    sourceCookieHash = cookieRes.sessionHash;
+    const activeTotp = await hasActiveTotpFactor(c, userId);
+    if (activeTotp === null) return error(c, "TOTP_CHECK_FAILED", 503);
+    sourceTotpVerified = activeTotp;
   }
+
   const target = await c.env.DB.prepare(
     `SELECT o.id FROM organizations o
      WHERE o.id = ? AND o.status = 'active'
@@ -535,72 +832,133 @@ async function switchWorkspace(c: Ctx) {
        ))
      LIMIT 1`,
   )
-    .bind(targetOrgId, verified.userId, verified.userId)
+    .bind(targetOrgId, userId, userId)
     .first<{ id: string }>();
   if (!target) {
     return error(c, "WORKSPACE_FORBIDDEN", 403);
   }
+
   const targetStub = c.env.ORGANIZATION.getByName(`org:${targetOrgId}`);
   const issued = await targetStub.issueHumanSession({
     orgId: targetOrgId,
     actorType: "human",
-    actorId: verified.userId,
+    actorId: userId,
     ttlSeconds: WORKSPACE_SWITCH_SESSION_TTL_SECONDS,
   });
   if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
-  // Re-verify the source session after minting in the target org to close TOCTOU revocation/TOTP races.
-  const recheck = await sourceStub.verifyHumanSession({
-    orgId: creds.orgId,
-    token: creds.token,
-  });
-  if (recheck.decision !== "ALLOW" || recheck.userId !== verified.userId) {
+
+  const revokeMinted = async () => {
     await targetStub
-      .revokeHumanSessionToken({ orgId: targetOrgId, token: issued.token })
+      .revokeHumanSessionToken({ orgId: targetOrgId, token: issued.token! })
       .catch(() => null);
     await c.env.DB.prepare(
       `UPDATE human_sessions SET revoked_at = ?
        WHERE org_id = ? AND id = ? AND user_id = ? AND revoked_at IS NULL`,
     )
-      .bind(new Date().toISOString(), targetOrgId, issued.sessionId, verified.userId)
+      .bind(new Date().toISOString(), targetOrgId, issued.sessionId, userId)
       .run()
       .catch(() => null);
-    if (recheck.reason === "TOTP_CHECK_FAILED" || recheck.reason === "STORAGE_ERROR") {
-      return error(c, recheck.reason, 503);
+  };
+
+  // Re-verify the source session after minting in the target org to close TOCTOU revocation/TOTP races.
+  let carryTotp = false;
+  if (sourceBearerToken) {
+    const sourceStub = c.env.ORGANIZATION.getByName(`org:${sourceOrgId}`);
+    const recheck = await sourceStub.verifyHumanSession({
+      orgId: sourceOrgId,
+      token: sourceBearerToken,
+    });
+    if (recheck.decision !== "ALLOW" || recheck.userId !== userId) {
+      await revokeMinted();
+      if (recheck.reason === "TOTP_CHECK_FAILED" || recheck.reason === "STORAGE_ERROR") {
+        return error(c, recheck.reason, 503);
+      }
+      return error(c, "SESSION_INVALID", 401);
     }
-    return error(c, "SESSION_INVALID", 401);
+    carryTotp = sourceTotpVerified && recheck.totpVerified === true;
+  } else if (sourceCookieHash) {
+    const recheck = await c.env.DB.prepare(
+      `SELECT 1 AS ok FROM human_cookie_sessions WHERE session_id = ? AND revoked_at IS NULL LIMIT 1`,
+    )
+      .bind(sourceCookieHash)
+      .first<{ ok: number }>();
+    if (!recheck) {
+      await revokeMinted();
+      return error(c, "SESSION_INVALID", 401);
+    }
+    carryTotp = sourceTotpVerified;
   }
-  // Carry over verified TOTP posture only when the source session itself passed TOTP verification.
-  if (verified.totpVerified === true && recheck.totpVerified === true) {
+
+  if (carryTotp) {
     await targetStub.markHumanSessionTotpVerified({
       orgId: targetOrgId,
       sessionId: issued.sessionId,
-      userId: verified.userId,
+      userId,
     });
   }
+
+  const effectiveFamilyId = familyId ?? crypto.randomUUID();
+  const revokeNowIso = new Date().toISOString();
+  const updateStmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(`UPDATE human_sessions SET family_id = ? WHERE id = ? AND org_id = ?`).bind(
+      effectiveFamilyId,
+      issued.sessionId,
+      targetOrgId,
+    ),
+  ];
+  if (sourceHumanSessionId) {
+    updateStmts.push(
+      c.env.DB.prepare(
+        `UPDATE human_sessions SET family_id = COALESCE(family_id, ?), revoked_at = ?
+         WHERE org_id = ? AND id = ? AND id != ? AND revoked_at IS NULL`,
+      ).bind(effectiveFamilyId, revokeNowIso, sourceOrgId, sourceHumanSessionId, issued.sessionId),
+    );
+  }
+  if (familyId) {
+    updateStmts.push(
+      c.env.DB.prepare(
+        `UPDATE human_sessions SET revoked_at = ?
+         WHERE family_id = ? AND org_id = ? AND id != ? AND revoked_at IS NULL`,
+      ).bind(revokeNowIso, familyId, sourceOrgId, issued.sessionId),
+    );
+  }
+  await c.env.DB.batch(updateStmts);
+
+  if (sourceBearerToken) {
+    await c.env.ORGANIZATION.getByName(`org:${sourceOrgId}`)
+      .revokeHumanSessionToken({ orgId: sourceOrgId, token: sourceBearerToken })
+      .catch(() => null);
+  }
+
+  await issueUnifiedCookieSession(c, {
+    orgId: targetOrgId,
+    userId,
+    familyId: effectiveFamilyId,
+    totpPending: false,
+    rotatedFromId: sourceCookieHash,
+  });
+
   await recordSensitiveAuditIfEnabled(c.env, {
     orgId: targetOrgId,
     actorType: "human",
-    actorId: verified.userId,
+    actorId: userId,
     category: "auth.login",
     action: "oauth.workspace_switch",
     targetType: "session",
     targetId: issued.sessionId,
   });
+  const bff = isBffRequest(c);
   c.header("cache-control", "no-store");
-  c.header(
-    "set-cookie",
-    humanSessionCookie(targetOrgId, issued.token, WORKSPACE_SWITCH_SESSION_TTL_SECONDS),
-    { append: true },
-  );
   return c.json(
     {
       workspace_id: targetOrgId,
       session_id: issued.sessionId,
-      token: issued.token,
+      token: bff ? "" : issued.token,
       expires_at: issued.expiresAt,
-      token_type: "Bearer",
+      token_type: bff ? "Cookie" : "Bearer",
+      ...(bff ? { auth_mode: "cookie" } : {}),
     },
     200,
   );
@@ -611,20 +969,188 @@ async function logoutHuman(c: Ctx) {
     c.header("retry-after", "60");
     return error(c, "RATE_LIMITED", 429);
   }
-  const hasHumanCookie = Boolean(parseCookie(c.req.header("cookie"), HUMAN_SESSION_COOKIE));
-  if (
-    hasHumanCookie &&
-    !(c.req.header("authorization") ?? "").trim() &&
-    !verifyCookieMutationOrigin(c.env, {
-      origin: c.req.header("origin"),
-      referer: c.req.header("referer"),
-    })
-  ) {
-    return error(c, "CSRF_INVALID", 403);
+  const cookieHeader = c.req.header("cookie");
+  const auth = c.req.header("authorization") ?? "";
+  const rawSessionCookie = extractCookieSessionToken(cookieHeader);
+  const rawCsrfCookie = extractCsrfCookieToken(cookieHeader);
+  const hasLegacyHumanCookie = Boolean(parseCookie(cookieHeader, LEGACY_HUMAN_SESSION_COOKIE_NAME));
+  const hasAnyCookie = Boolean(rawSessionCookie || rawCsrfCookie || hasLegacyHumanCookie);
+
+  if (hasAnyCookie && !auth.trim()) {
+    if (
+      !verifyCookieMutationOrigin(c.env, {
+        origin: c.req.header("origin"),
+        referer: c.req.header("referer"),
+      })
+    ) {
+      return error(c, "CSRF_INVALID", 403);
+    }
+    if (rawSessionCookie || rawCsrfCookie) {
+      const csrfHeader = c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf");
+      if (!verifyDoubleSubmitCsrf(cookieHeader, csrfHeader)) {
+        return error(c, "CSRF_INVALID", 403);
+      }
+      if (rawSessionCookie) {
+        const hash = await sha256Hex(rawSessionCookie);
+        const row = await c.env.DB.prepare(
+          `SELECT csrf_token_hash FROM human_cookie_sessions WHERE session_id = ? AND revoked_at IS NULL LIMIT 1`,
+        )
+          .bind(hash)
+          .first<{ csrf_token_hash: string }>();
+        if (row) {
+          const headerHash = await sha256Hex((csrfHeader ?? "").trim());
+          if (!sameSecret(headerHash, row.csrf_token_hash)) {
+            return error(c, "CSRF_INVALID", 403);
+          }
+        }
+      }
+    }
   }
+
+  let familyId: string | null = null;
+  let humanSessionId: string | null = null;
+  let humanSessionOrgId: string | null = null;
+  let cookieSessionHash: string | null = null;
+  let userId: string | null = null;
+
+  if (auth.trim()) {
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (/^hum_[0-9a-f]{64}$/.test(bearer)) {
+      const row = await c.env.DB.prepare(
+        `SELECT id, org_id, user_id, family_id FROM human_sessions WHERE token_hash = ? LIMIT 1`,
+      )
+        .bind(await sha256Hex(bearer))
+        .first<{ id: string; org_id: string; user_id: string; family_id: string | null }>();
+      if (row) {
+        humanSessionId = row.id;
+        humanSessionOrgId = row.org_id;
+        userId = row.user_id;
+        familyId = row.family_id ?? null;
+      }
+    }
+  } else if (rawSessionCookie) {
+    cookieSessionHash = await sha256Hex(rawSessionCookie);
+    const row = await c.env.DB.prepare(
+      `SELECT org_id, user_id, family_id FROM human_cookie_sessions WHERE session_id = ? LIMIT 1`,
+    )
+      .bind(cookieSessionHash)
+      .first<{ org_id: string; user_id: string; family_id: string | null }>();
+    if (row) {
+      userId = row.user_id;
+      familyId = row.family_id ?? null;
+    }
+  }
+
+  await revokeSessionFamily(c.env, {
+    familyId,
+    humanSessionId,
+    humanSessionOrgId,
+    cookieSessionHash,
+    userId,
+  });
+
   c.header("cache-control", "no-store");
-  c.header("set-cookie", clearHumanSessionCookie(), { append: true });
+  for (const header of buildClearAllAuthCookies(
+    c.env,
+    c.req.url,
+    c.req.header("x-forwarded-host"),
+  )) {
+    c.header("set-cookie", header, { append: true });
+  }
   return c.json({ ok: true }, 200);
+}
+
+async function authHint(c: Ctx) {
+  c.header("cache-control", "no-store");
+  const resolved = await resolveActiveCookieSession(c, { allowTotpPending: true });
+  return c.json({ signed_in: resolved.ok }, 200);
+}
+
+async function authMe(c: Ctx) {
+  c.header("cache-control", "no-store");
+  const auth = c.req.header("authorization") ?? "";
+  let orgId: string;
+  let userId: string;
+  let expiresAt: string;
+  let totpRequired: boolean;
+
+  if (auth.trim()) {
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!/^hum_[0-9a-f]{64}$/.test(bearer)) return error(c, "SESSION_INVALID", 401);
+    const row = await c.env.DB.prepare(
+      `SELECT org_id, user_id FROM human_sessions WHERE token_hash = ? LIMIT 1`,
+    )
+      .bind(await sha256Hex(bearer))
+      .first<{ org_id: string; user_id: string }>();
+    if (!row) return error(c, "SESSION_INVALID", 401);
+    const verified = await c.env.ORGANIZATION.getByName(`org:${row.org_id}`).verifyHumanSession({
+      orgId: row.org_id,
+      token: bearer,
+      allowTotpPending: true,
+    });
+    if (verified.decision !== "ALLOW" || !verified.userId || !verified.expiresAt) {
+      return error(c, "SESSION_INVALID", 401);
+    }
+    const activeTotp = await hasActiveTotpFactor(c, verified.userId);
+    if (activeTotp === null) return error(c, "TOTP_CHECK_FAILED", 503);
+    orgId = row.org_id;
+    userId = verified.userId;
+    expiresAt = verified.expiresAt;
+    totpRequired = activeTotp && verified.totpVerified !== true;
+  } else {
+    const cookieRes = await resolveActiveCookieSession(c, { allowTotpPending: true });
+    if (!cookieRes.ok) return error(c, "SESSION_INVALID", 401);
+    orgId = cookieRes.orgId;
+    userId = cookieRes.userId;
+    expiresAt = cookieRes.expiresAt;
+    totpRequired = cookieRes.totpPending;
+  }
+
+  const [userRow, oauthRow, emailRow, accessRow, workspacesList] = await Promise.all([
+    c.env.DB.prepare(`SELECT id, display_name FROM human_users WHERE id = ? LIMIT 1`)
+      .bind(userId)
+      .first<{ id: string; display_name: string }>(),
+    c.env.DB.prepare(
+      `SELECT provider, email FROM oauth_identities WHERE user_id = ? ORDER BY last_login_at DESC LIMIT 1`,
+    )
+      .bind(userId)
+      .first<{ provider: "google" | "github"; email: string }>()
+      .catch(() => null),
+    c.env.DB.prepare(`SELECT email FROM email_verified_identities WHERE user_id = ? LIMIT 1`)
+      .bind(userId)
+      .first<{ email: string }>()
+      .catch(() => null),
+    c.env.DB.prepare(
+      `SELECT email FROM human_identities WHERE user_id = ? AND status = 'active' LIMIT 1`,
+    )
+      .bind(userId)
+      .first<{ email: string }>()
+      .catch(() => null),
+    ownedWorkspaces(c, userId),
+  ]);
+  if (!userRow) return error(c, "SESSION_INVALID", 401);
+
+  return c.json(
+    {
+      org_id: orgId,
+      expires_at: expiresAt,
+      totp_required: totpRequired,
+      user: {
+        id: userRow.id,
+        email: oauthRow?.email ?? emailRow?.email ?? accessRow?.email ?? "",
+        display_name: userRow.display_name,
+        provider: oauthRow?.provider ?? "email",
+      },
+      workspaces: workspacesList.map((w) => ({
+        id: w.id,
+        name: w.name,
+        slug: slugifyWorkspace(w.name) || w.id,
+        status: w.status,
+        role: w.role === "owner" ? "owner" : w.role === "admin" ? "admin" : "member",
+      })),
+    },
+    200,
+  );
 }
 
 async function session(c: Ctx) {
@@ -652,14 +1178,28 @@ async function session(c: Ctx) {
   const workspaceId = body?.workspace_id;
   if (typeof workspaceId !== "string" || !isId(workspaceId, "org"))
     return error(c, "INVALID_INPUT", 400);
-  const owner = await c.env.DB.prepare(
-    `SELECT id FROM organizations WHERE id = ? AND created_by_user_id = ? AND status = 'active'`,
+  const member = await c.env.DB.prepare(
+    `SELECT o.id, o.created_by_user_id FROM organizations o
+     WHERE o.id = ? AND o.status = 'active'
+       AND (o.created_by_user_id = ? OR EXISTS (
+         SELECT 1 FROM organization_human_memberships m
+         WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'active'
+       ))
+     LIMIT 1`,
   )
-    .bind(workspaceId, pending.user_id)
-    .first<{ id: string }>();
-  if (!owner) return error(c, "WORKSPACE_FORBIDDEN", 403);
+    .bind(workspaceId, pending.user_id, pending.user_id)
+    .first<{ id: string; created_by_user_id: string }>();
+  if (!member) return error(c, "WORKSPACE_FORBIDDEN", 403);
   if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
-  return linkAndIssue(c, pending.oauth_identity_id, pending.user_id, workspaceId);
+  return linkAndIssue(
+    c,
+    pending.oauth_identity_id,
+    pending.user_id,
+    workspaceId,
+    201,
+    {},
+    member.created_by_user_id === pending.user_id,
+  );
 }
 
 async function onboard(c: Ctx) {
@@ -686,19 +1226,95 @@ async function onboard(c: Ctx) {
   const body = parseBodyObject(rawRes.raw);
   const name = typeof body?.name === "string" ? body.name.trim() : "";
   if (!name || name.length > 80) return error(c, "INVALID_INPUT", 400);
-  // Free plan: one workspace per person. Existing owners pick it via /session instead.
-  if ((await ownedWorkspaces(c, pending.user_id)).length > 0)
-    return error(c, "WORKSPACE_EXISTS", 409);
+  const source = typeof body?.source === "string" ? body.source.trim().slice(0, 64) : "";
+  const termsAccepted = body?.terms_accepted === true;
+  if (source === "signup" && !termsAccepted) {
+    return error(c, "TERMS_REQUIRED", 400);
+  }
+  const [createdCount, maxWorkspaces, firstWsRow] = await Promise.all([
+    countCreatedWorkspaces(c.env.DB, pending.user_id),
+    resolveMaxWorkspacesForUser(c.env.DB, pending.user_id),
+    c.env.DB.prepare(`SELECT 1 AS ok FROM platform_first_workspaces WHERE user_id = ? LIMIT 1`)
+      .bind(pending.user_id)
+      .first<{ ok: number }>(),
+  ]);
+  if (createdCount >= maxWorkspaces) return error(c, "WORKSPACE_EXISTS", 409);
   if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  const useFirstWorkspaceGuard = maxWorkspaces === 1 || (!firstWsRow && createdCount === 0);
   let orgId: string;
   try {
     const org = await new FoundationStore(c.env.DB).createOrganization(
       { name, createdByUserId: pending.user_id },
-      true,
+      useFirstWorkspaceGuard,
     );
     orgId = org.id;
   } catch {
     return error(c, "WORKSPACE_EXISTS", 409);
+  }
+  const nowIso = new Date().toISOString();
+  const postCreateStmts: D1PreparedStatement[] = [];
+  const rawRef =
+    typeof body?.ref_code === "string"
+      ? body.ref_code.trim()
+      : typeof body?.ref === "string"
+        ? body.ref.trim()
+        : "";
+  const refCode = REF_CODE_RE.test(rawRef) ? rawRef : null;
+  if (createdCount === 0 && refCode) {
+    postCreateStmts.push(
+      c.env.DB.prepare(
+        `UPDATE organizations SET referred_by_code = ? WHERE id = ? AND referred_by_code IS NULL`,
+      ).bind(refCode, orgId),
+    );
+  }
+  if (termsAccepted) {
+    const termsVersion =
+      typeof body?.terms_version === "string" && body.terms_version.trim()
+        ? body.terms_version.trim().slice(0, 64)
+        : DEFAULT_LEGAL_VERSION;
+    const privacyVersion =
+      typeof body?.privacy_version === "string" && body.privacy_version.trim()
+        ? body.privacy_version.trim().slice(0, 64)
+        : DEFAULT_LEGAL_VERSION;
+    const ip = clientIp(c);
+    const ipHash = ip && ip !== "unknown" ? await sha256Hex(ip) : null;
+    const consentId = `ulc_${crypto.randomUUID().replaceAll("-", "")}`;
+    postCreateStmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO user_legal_consents
+           (id, user_id, org_id, terms_version, privacy_version, source, ip_hash, accepted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        consentId,
+        pending.user_id,
+        orgId,
+        termsVersion,
+        privacyVersion,
+        source || "signup",
+        ipHash,
+        nowIso,
+      ),
+      c.env.DB.prepare(
+        `UPDATE human_users
+         SET terms_version = ?, privacy_version = ?, consented_at = ?
+         WHERE id = ?`,
+      ).bind(termsVersion, privacyVersion, nowIso, pending.user_id),
+    );
+  }
+  if (postCreateStmts.length > 0) {
+    await c.env.DB.batch(postCreateStmts);
+  }
+  if (createdCount === 0 && c.env.DOMAIN_EVENTS?.send && pending.email) {
+    const displayName = pending.profile_name || pending.email.split("@")[0] || "there";
+    await c.env.DOMAIN_EVENTS.send({
+      kind: "v12_system_email",
+      org_id: orgId,
+      template_code: "welcome",
+      to_email: pending.email,
+      locale: "en",
+      idempotency_key: `welcome:${orgId}`,
+      vars: { org_name: name, display_name: displayName },
+    }).catch(() => undefined);
   }
   return linkAndIssue(c, pending.oauth_identity_id, pending.user_id, orgId, 201, {
     workspace: { id: orgId, name },
@@ -729,21 +1345,41 @@ async function link(c: Ctx) {
   if (typeof workspaceId !== "string" || !isId(workspaceId, "org"))
     return error(c, "INVALID_INPUT", 400);
   const auth = c.req.header("authorization") ?? "";
-  const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  if (!/^hum_[0-9a-f]{64}$/.test(bearer)) return error(c, "SESSION_REQUIRED", 401);
-  const verified = await c.env.ORGANIZATION.getByName(`org:${workspaceId}`).verifyHumanSession({
-    orgId: workspaceId,
-    token: bearer,
-  });
-  if (verified.decision !== "ALLOW" || !verified.userId) return error(c, "SESSION_REQUIRED", 401);
-  const userId = verified.userId;
+  let userId: string;
+  if (auth.trim()) {
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!/^hum_[0-9a-f]{64}$/.test(bearer)) return error(c, "SESSION_REQUIRED", 401);
+    const verified = await c.env.ORGANIZATION.getByName(`org:${workspaceId}`).verifyHumanSession({
+      orgId: workspaceId,
+      token: bearer,
+    });
+    if (verified.decision !== "ALLOW" || !verified.userId) return error(c, "SESSION_REQUIRED", 401);
+    userId = verified.userId;
+  } else {
+    const cookieRes = await resolveActiveCookieSession(c, {
+      allowTotpPending: false,
+      requireCsrf: true,
+    });
+    if (!cookieRes.ok) {
+      return cookieRes.code === "CSRF_INVALID"
+        ? error(c, "CSRF_INVALID", 403)
+        : error(c, "SESSION_REQUIRED", 401);
+    }
+    userId = cookieRes.userId;
+  }
   if (pending.user_id && pending.user_id !== userId) return error(c, "IDENTITY_CONFLICT", 409);
-  const owner = await c.env.DB.prepare(
-    `SELECT id FROM organizations WHERE id = ? AND created_by_user_id = ? AND status = 'active'`,
+  const member = await c.env.DB.prepare(
+    `SELECT o.id, o.created_by_user_id FROM organizations o
+     WHERE o.id = ? AND o.status = 'active'
+       AND (o.created_by_user_id = ? OR EXISTS (
+         SELECT 1 FROM organization_human_memberships m
+         WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'active'
+       ))
+     LIMIT 1`,
   )
-    .bind(workspaceId, userId)
-    .first();
-  if (!owner) return error(c, "WORKSPACE_FORBIDDEN", 403);
+    .bind(workspaceId, userId, userId)
+    .first<{ id: string; created_by_user_id: string }>();
+  if (!member) return error(c, "WORKSPACE_FORBIDDEN", 403);
   if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   let identityId = pending.oauth_identity_id;
   if (!identityId) {
@@ -770,7 +1406,23 @@ async function link(c: Ctx) {
       return error(c, "IDENTITY_CONFLICT", 409);
     }
   }
-  return linkAndIssue(c, identityId, userId, workspaceId, 201, { linked: true });
+  return linkAndIssue(
+    c,
+    identityId,
+    userId,
+    workspaceId,
+    201,
+    { linked: true },
+    member.created_by_user_id === userId,
+  );
+}
+
+function clientIp(c: Ctx): string {
+  const deployed = isDeployedEnv((c.env as Bindings & { ENV?: string }).ENV);
+  const forwarded = deployed
+    ? c.req.header("cf-connecting-ip") || "unknown"
+    : c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
+  return forwarded.split(",", 1)[0]?.trim() || "unknown";
 }
 
 async function overRateLimit(
@@ -779,12 +1431,7 @@ async function overRateLimit(
   phase: string,
   cap: number,
 ): Promise<boolean> {
-  const deployed = isDeployedEnv((c.env as Bindings & { ENV?: string }).ENV);
-  const forwarded = deployed
-    ? c.req.header("cf-connecting-ip") || "unknown"
-    : c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
-  const ip = forwarded.split(",", 1)[0]?.trim() || "unknown";
-  const key = await digest(`oauth:${phase}:${namespace}:${ip}`);
+  const key = await digest(`oauth:${phase}:${namespace}:${clientIp(c)}`);
   return bumped(c.env.DB, `oauth:${phase}:${namespace}:${key}`, cap);
 }
 
@@ -927,9 +1574,33 @@ async function resolveIdentity(
       .first<{ id: string }>(),
   ]);
   if (accessConflict || oauthConflict) return { kind: "link_required" };
-  const userId = createId("usr");
+  const verifiedEmail = await db
+    .prepare(`SELECT user_id FROM email_verified_identities WHERE lower(email) = lower(?) LIMIT 1`)
+    .bind(profile.email)
+    .first<{ user_id: string }>();
   const identityId = `oauth_${crypto.randomUUID().replaceAll("-", "")}`;
   const now = new Date().toISOString();
+  if (verifiedEmail?.user_id) {
+    await db
+      .prepare(
+        `INSERT INTO oauth_identities
+          (id, provider, provider_subject, user_id, email, profile_name, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        identityId,
+        provider,
+        profile.subject,
+        verifiedEmail.user_id,
+        profile.email,
+        profile.name,
+        now,
+        now,
+      )
+      .run();
+    return { kind: "linked", identityId, userId: verifiedEmail.user_id };
+  }
+  const userId = createId("usr");
   await db.batch([
     db
       .prepare("INSERT INTO human_users(id, display_name, created_at) VALUES (?, ?, ?)")
@@ -1014,11 +1685,14 @@ function parseCookie(header: string | undefined, name: string): string | null {
     return null;
   }
 }
-function cookie(name: string, value: string, maxAge: number): string {
-  return `${name}=${encodeURIComponent(value)}; Path=${COOKIE_PATH}; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+function oauthCookiePath(c: Ctx): string {
+  return isBffRequest(c) ? "/api/oauth" : COOKIE_PATH;
 }
-function clearCookie(name: string): string {
-  return `${name}=; Path=${COOKIE_PATH}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+function cookie(c: Ctx, name: string, value: string, maxAge: number): string {
+  return `${name}=${encodeURIComponent(value)}; Path=${oauthCookiePath(c)}; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+function clearCookie(c: Ctx, name: string): string {
+  return `${name}=; Path=${oauthCookiePath(c)}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
 }
 function error(c: Ctx, code: string, status: 400 | 401 | 403 | 404 | 409 | 413 | 429 | 502 | 503) {
   return c.json(

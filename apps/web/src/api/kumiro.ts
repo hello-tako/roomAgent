@@ -1,16 +1,25 @@
 import { CONSOLE_BASE } from "../shared/constants";
 import { apiHref } from "./origin";
 import {
+  clearAuthHandoff,
   clearSession,
   getHuman,
   getStoredSession,
+  LEGAL_PRIVACY_VERSION,
+  LEGAL_TERMS_VERSION,
+  notifyTotpRequired,
   notifyUnauthorized,
+  onTotpRequired,
   onUnauthorized,
+  readAuthHandoff,
+  readReferralCode,
   rememberOAuthProvider,
   rememberedOAuthProvider,
+  saveAuthHandoff,
   saveSession,
   subscribeSession,
   type SessionUser,
+  type StoredSession,
   type WorkspaceSummary,
 } from "./session";
 import type {
@@ -31,10 +40,17 @@ export type {
   McpToken,
   RoomEvent,
   SessionUser,
+  StoredSession,
   WorkspaceMember,
   WorkspaceSummary,
 };
-export { onUnauthorized, subscribeSession };
+export {
+  LEGAL_PRIVACY_VERSION,
+  LEGAL_TERMS_VERSION,
+  onTotpRequired,
+  onUnauthorized,
+  subscribeSession,
+};
 
 export class ApiError extends Error {
   readonly status: number;
@@ -113,6 +129,26 @@ export async function accessAssertion(now = Date.now()): Promise<string | null> 
   }
 }
 
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/** Reads the JS-readable `__Host-kumiro_csrf` double-submit cookie (no legacy fallback). */
+export function readCsrfCookie(): string | null {
+  if (typeof document === "undefined" || typeof document.cookie !== "string") return null;
+  for (const part of document.cookie.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() !== "__Host-kumiro_csrf") continue;
+    const raw = part.slice(eq + 1).trim();
+    if (!raw) return null;
+    try {
+      return decodeURIComponent(raw) || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export async function requestJson<T>(
   path: string,
   options: {
@@ -124,10 +160,11 @@ export async function requestJson<T>(
     idempotencyHeader?: "x-idempotency-key" | "idempotency-key";
     /** Forward the console's Cloudflare Access application token (invited-identity routes). */
     access?: boolean;
-    /** Override fetch credentials mode (defaults to "omit" when `auth === false`, else "include"). */
+    /** Override fetch credentials mode (defaults to `"include"` for same-origin cookie BFF). */
     credentials?: RequestCredentials;
   } = {},
 ): Promise<T> {
+  const method = (options.method ?? "GET").toUpperCase();
   const headers: Record<string, string> = {};
   if (options.access) {
     const assertion = await accessAssertion();
@@ -138,7 +175,15 @@ export async function requestJson<T>(
     if (!human) {
       throw new ApiError(401, "SESSION_INVALID", "Not signed in.");
     }
-    headers.authorization = `Bearer ${human.token}`;
+    if (human.token) {
+      headers.authorization = `Bearer ${human.token}`;
+    }
+  }
+  if (MUTATING_METHODS.has(method)) {
+    const csrf = readCsrfCookie();
+    if (csrf) {
+      headers["x-csrf-token"] = csrf;
+    }
   }
   if (options.idempotencyKey) {
     headers[options.idempotencyHeader ?? "x-idempotency-key"] = options.idempotencyKey;
@@ -149,14 +194,11 @@ export async function requestJson<T>(
     payload = JSON.stringify(options.body);
   }
   const response = await fetch(apiHref(path), {
-    credentials: options.credentials ?? (options.auth === false ? "omit" : "include"),
-    method: options.method ?? "GET",
+    credentials: options.credentials ?? "include",
+    method,
     headers,
     body: payload,
   });
-  if (response.status === 401 && options.auth !== false) {
-    notifyUnauthorized();
-  }
   const text = await response.text();
   let parsed: unknown = null;
   if (text.length > 0) {
@@ -166,15 +208,22 @@ export async function requestJson<T>(
       parsed = null;
     }
   }
+  const errObj =
+    parsed && typeof parsed === "object" && "error" in parsed
+      ? (
+          parsed as {
+            error?: { code?: string; message?: string; reasons?: unknown; details?: unknown };
+          }
+        ).error
+      : undefined;
+  if (response.status === 401 && options.auth !== false) {
+    if (errObj?.code === "TOTP_REQUIRED") {
+      notifyTotpRequired();
+    } else {
+      notifyUnauthorized();
+    }
+  }
   if (!response.ok) {
-    const errObj =
-      parsed && typeof parsed === "object" && "error" in parsed
-        ? (
-            parsed as {
-              error?: { code?: string; message?: string; reasons?: unknown; details?: unknown };
-            }
-          ).error
-        : undefined;
     const reasons = Array.isArray(errObj?.reasons)
       ? errObj.reasons.filter((item): item is string => typeof item === "string")
       : [];
@@ -671,12 +720,27 @@ export async function fetchArtifactContent(
     throw new ApiError(401, "SESSION_INVALID", "Not signed in.");
   }
   const qs = version ? `?version=${version}` : "";
+  const headers: Record<string, string> = {};
+  if (human.token) headers.authorization = `Bearer ${human.token}`;
   const response = await fetch(
     apiHref(`/orgs/${encodeURIComponent(orgId)}/artifacts/${encodeURIComponent(artifactId)}${qs}`),
-    { credentials: "include", headers: { authorization: `Bearer ${human.token}` } },
+    { credentials: "include", headers },
   );
   if (response.status === 401) {
+    const bodyText = await response.text().catch(() => "");
+    let code: string | undefined;
+    try {
+      const parsed = JSON.parse(bodyText) as { error?: { code?: string } };
+      code = parsed?.error?.code;
+    } catch {
+      code = undefined;
+    }
+    if (code === "TOTP_REQUIRED") {
+      notifyTotpRequired();
+      throw new ApiError(401, "TOTP_REQUIRED", "Two-factor verification required.");
+    }
     notifyUnauthorized();
+    throw new ApiError(401, code ?? "SESSION_INVALID", "Could not load artifact.");
   }
   if (!response.ok) {
     throw new ApiError(response.status, "ARTIFACT_READ_FAILED", "Could not load artifact.");
@@ -942,16 +1006,38 @@ export function safePlan(plan: string | null | undefined): string | null {
   return plan && PLAN_CODE.test(plan) ? plan : null;
 }
 
+export function safeSeats(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 200) return null;
+  return n;
+}
+
+const REF_CODE = /^[A-Za-z0-9_-]{2,64}$/;
+export function safeRef(raw: string | null | undefined): string | null {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  return trimmed && REF_CODE.test(trimmed) ? trimmed : null;
+}
+
 /** Full-page navigation target; the API only accepts a return_to on the console origin. */
 export function oauthStartUrl(
   provider: OAuthProvider,
   origin = window.location.origin,
-  carry: { next?: string | null; plan?: string | null } = {},
+  carry: {
+    next?: string | null;
+    plan?: string | null;
+    seats?: number | null;
+    ref?: string | null;
+  } = {},
 ): string {
   const back = new URL(origin + OAUTH_CALLBACK_PATH);
   const next = safeNext(carry.next);
   const plan = safePlan(carry.plan);
+  const seats = safeSeats(carry.seats);
+  const ref = safeRef(carry.ref);
   if (plan) back.searchParams.set("plan", plan);
+  if (seats !== null) back.searchParams.set("seats", String(seats));
+  if (ref) back.searchParams.set("ref", ref);
   if (next) back.searchParams.set("next", next);
   return apiHref(`/oauth/${provider}/start?return_to=${encodeURIComponent(back.href)}`);
 }
@@ -959,11 +1045,35 @@ export function oauthStartUrl(
 export function startOAuth(
   provider: OAuthProvider,
   next?: string,
-  options?: { plan?: string },
+  options?: {
+    plan?: string;
+    seats?: number | null;
+    ref?: string | null;
+    source?: "signup" | "login";
+    termsAccepted?: boolean;
+  },
 ): void {
   rememberOAuthProvider(provider);
+  const plan = safePlan(options?.plan) ?? undefined;
+  const seats = safeSeats(options?.seats) ?? undefined;
+  const ref = safeRef(options?.ref) ?? readReferralCode() ?? undefined;
+  const safeNextPath = safeNext(next) ?? undefined;
+  saveAuthHandoff({
+    plan,
+    seats,
+    ref,
+    next: safeNextPath,
+    source: options?.source,
+    ...(options?.termsAccepted
+      ? {
+          termsAccepted: true,
+          termsVersion: LEGAL_TERMS_VERSION,
+          privacyVersion: LEGAL_PRIVACY_VERSION,
+        }
+      : {}),
+  });
   window.location.assign(
-    oauthStartUrl(provider, window.location.origin, { next, plan: options?.plan }),
+    oauthStartUrl(provider, window.location.origin, { next: safeNextPath, plan, seats, ref }),
   );
 }
 
@@ -990,8 +1100,48 @@ export interface OAuthSessionResponse {
   token: string;
   expires_at: string;
   token_type: string;
+  auth_mode?: "cookie" | "bearer";
+  totp_required?: boolean;
   workspace?: { id: string; name: string };
   linked?: boolean;
+}
+
+export interface AuthMeResponse {
+  org_id: string;
+  expires_at: string;
+  totp_required: boolean;
+  user: SessionUser;
+  workspaces: WorkspaceSummary[];
+}
+
+/** Restores non-secret console session metadata from the HttpOnly cookie session via `GET /auth/me`. */
+export async function hydrateSessionFromCookie(): Promise<StoredSession | null> {
+  try {
+    const res = await requestJson<AuthMeResponse>("/auth/me", {
+      auth: false,
+      credentials: "include",
+    });
+    if (!res?.org_id || !res.expires_at || !res.user || !Array.isArray(res.workspaces)) {
+      return null;
+    }
+    const existing = getStoredSession();
+    const hydrated: StoredSession = {
+      orgId: res.org_id,
+      token: existing?.orgId === res.org_id ? existing.token : "",
+      expiresAt: res.expires_at,
+      totpRequired: res.totp_required === true,
+      user: res.user,
+      workspaces: res.workspaces.map((w) => ({
+        ...w,
+        slug: w.slug || slugify(w.name) || w.id,
+        role: w.role === "owner" ? "owner" : w.role === "admin" ? "admin" : "member",
+      })),
+    };
+    saveSession(hydrated);
+    return hydrated;
+  } catch {
+    return null;
+  }
 }
 
 export function listOAuthWorkspaces(provider: OAuthProvider) {
@@ -1001,17 +1151,20 @@ export function listOAuthWorkspaces(provider: OAuthProvider) {
   });
 }
 
-/** Adopt an issued workspace session: verify it with /me, then keep it for this tab. */
+/** Adopt an issued workspace session (cookie-mode or in-memory bearer), enriching metadata via `/auth/me` or `/orgs/:id/me`. */
 async function adoptSession(
-  issued: { token: string; expires_at: string; session_id?: string },
+  issued: { token?: string; expires_at: string; session_id?: string; totp_required?: boolean },
   orgId: string,
   provider: SessionUser["provider"],
   fallbackName?: string,
 ): Promise<void> {
+  const token = issued.token ?? "";
+  const totpRequired = issued.totp_required === true;
   saveSession({
     orgId,
-    token: issued.token,
+    token,
     expiresAt: issued.expires_at,
+    totpRequired,
     user: { id: "", email: "", display_name: fallbackName ?? "Owner", provider },
     workspaces: [
       {
@@ -1023,12 +1176,18 @@ async function adoptSession(
       },
     ],
   });
+  if (totpRequired || !token) {
+    const hydrated = await hydrateSessionFromCookie();
+    if (hydrated) return;
+    if (totpRequired) return;
+  }
   try {
     const me = await fetchMe(orgId);
     saveSession({
       orgId,
-      token: issued.token,
+      token,
       expiresAt: issued.expires_at,
+      totpRequired: false,
       user: { id: me.user_id, email: "", display_name: me.display_name, provider },
       workspaces: [
         {
@@ -1041,6 +1200,10 @@ async function adoptSession(
       ],
     });
   } catch (error) {
+    if (error instanceof ApiError && error.status === 401 && error.code === "TOTP_REQUIRED") {
+      notifyTotpRequired();
+      return;
+    }
     clearSession();
     throw error;
   }
@@ -1057,17 +1220,56 @@ export async function createOAuthSession(provider: OAuthProvider, workspaceId: s
   return issued;
 }
 
-/** First workspace for a new OAuth identity (only while `can_create`). */
-export async function createOAuthWorkspace(provider: OAuthProvider | null, name: string) {
+/** First (or additional, up to `max_workspaces_per_user`) workspace for an OAuth identity. */
+export async function createOAuthWorkspace(
+  provider: OAuthProvider | null,
+  name: string,
+  options?: {
+    terms_accepted?: boolean;
+    terms_version?: string;
+    privacy_version?: string;
+    source?: string;
+    ref_code?: string | null;
+  },
+) {
   const p = provider ?? rememberedOAuthProvider();
   if (!p) throw new ApiError(401, "OAUTH_SESSION_REQUIRED", "Sign in again to create a workspace.");
+  const handoff = readAuthHandoff();
+  const termsAccepted = options?.terms_accepted ?? handoff?.termsAccepted === true;
+  const source = options?.source ?? handoff?.source;
+  const refCode = safeRef(options?.ref_code ?? handoff?.ref ?? readReferralCode());
   const issued = await requestJson<OAuthSessionResponse>(`/oauth/${p}/workspace`, {
     method: "POST",
     auth: false,
     credentials: "include",
-    body: { name },
+    body: {
+      name,
+      ...(source ? { source } : {}),
+      ...(termsAccepted
+        ? {
+            terms_accepted: true,
+            terms_version: options?.terms_version ?? handoff?.termsVersion ?? LEGAL_TERMS_VERSION,
+            privacy_version:
+              options?.privacy_version ?? handoff?.privacyVersion ?? LEGAL_PRIVACY_VERSION,
+          }
+        : {}),
+      ...(refCode ? { ref_code: refCode } : {}),
+    },
   });
+  clearAuthHandoff();
   await adoptSession(issued, issued.workspace_id, p, issued.workspace?.name ?? name);
+  return issued;
+}
+
+/** Explicitly links a pending OAuth identity to the caller's signed-in Kumiro workspace. */
+export async function linkOAuthAccount(provider: OAuthProvider, workspaceId: string) {
+  const issued = await requestJson<OAuthSessionResponse>(`/oauth/${provider}/link`, {
+    method: "POST",
+    auth: true,
+    credentials: "include",
+    body: { workspace_id: workspaceId },
+  });
+  await adoptSession(issued, issued.workspace_id, provider, issued.workspace?.name);
   return issued;
 }
 
@@ -1087,7 +1289,7 @@ export async function switchWorkspaceSession(
   const issued = await requestJson<{
     workspace_id: string;
     session_id: string;
-    token: string;
+    token?: string;
     expires_at: string;
   }>("/auth/switch-workspace", {
     method: "POST",
@@ -1096,7 +1298,7 @@ export async function switchWorkspaceSession(
   saveSession({
     ...s,
     orgId: issued.workspace_id,
-    token: issued.token,
+    token: issued.token ?? "",
     expiresAt: issued.expires_at,
   });
   return { workspaceId: issued.workspace_id };
@@ -1109,7 +1311,7 @@ export function setActiveWorkspace(workspaceId: string): void {
 
 export async function logout(): Promise<void> {
   const s = getStoredSession();
-  if (s) {
+  if (s?.token) {
     try {
       await requestJson(`/orgs/${encodeURIComponent(s.orgId)}/human-sessions/current`, {
         method: "DELETE",
@@ -1121,8 +1323,9 @@ export async function logout(): Promise<void> {
   try {
     await requestJson("/auth/logout", { method: "POST", auth: false, credentials: "include" });
   } catch {
-    // Best-effort cookie clear.
+    // Best-effort cookie clear & session family revocation.
   }
+  clearAuthHandoff();
   clearSession();
 }
 
@@ -1222,7 +1425,10 @@ export async function listInvoices(orgId: string): Promise<Invoice[]> {
   return [];
 }
 
-/** The signed-in owner; member invitations are not available yet. */
+/**
+ * The signed-in owner; member invitations are replaced by `members-route.ts` in T022 (Wave M1-3).
+ * Keep these exports intact until T022 lands.
+ */
 export async function listWorkspaceMembers(orgId: string): Promise<WorkspaceMember[]> {
   const me = await fetchMe(orgId);
   return [
@@ -1695,31 +1901,34 @@ export async function exportImmutableAuditCsv(
   const params = new URLSearchParams({ format: "csv" });
   if (options.category && options.category !== "all") params.set("category", options.category);
   if (options.limit !== undefined) params.set("limit", String(options.limit));
+  const headers: Record<string, string> = { accept: "text/csv, application/json" };
+  if (human.token) headers.authorization = `Bearer ${human.token}`;
   const response = await fetch(
     apiHref(`/orgs/${encodeURIComponent(orgId)}/immutable-audit?${params.toString()}`),
     {
       credentials: "include",
-      headers: {
-        authorization: `Bearer ${human.token}`,
-        accept: "text/csv, application/json",
-      },
+      headers,
     },
   );
-  if (response.status === 401) {
-    notifyUnauthorized();
-  }
   const text = await response.text();
-  if (!response.ok) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = null;
+  }
+  const errObj =
+    parsed && typeof parsed === "object" && "error" in parsed
+      ? (parsed as { error?: { code?: string; message?: string; reasons?: unknown } }).error
+      : undefined;
+  if (response.status === 401) {
+    if (errObj?.code === "TOTP_REQUIRED") {
+      notifyTotpRequired();
+    } else {
+      notifyUnauthorized();
     }
-    const errObj =
-      parsed && typeof parsed === "object" && "error" in parsed
-        ? (parsed as { error?: { code?: string; message?: string; reasons?: unknown } }).error
-        : undefined;
+  }
+  if (!response.ok) {
     const reasons = Array.isArray(errObj?.reasons)
       ? errObj.reasons.filter((item): item is string => typeof item === "string")
       : [];
@@ -2064,6 +2273,32 @@ export async function setupTotp(issuer = "Kumiro"): Promise<TotpSetupResponse> {
     otpauth_uri: otpauthUri,
     ...(codes ? { recovery_codes: codes } : {}),
   };
+}
+
+/** Verifies a 6-digit TOTP code or recovery code for the active cookie/bearer session. */
+export async function verifyTotpChallenge(input: {
+  code?: string;
+  recovery_code?: string;
+}): Promise<{ ok: true; verified: true }> {
+  const hasStored = Boolean(getHuman());
+  const body: Record<string, string> = {};
+  if (input.code?.trim()) body.code = input.code.trim();
+  if (input.recovery_code?.trim()) body.recovery_code = input.recovery_code.trim();
+  await requestJson<Record<string, unknown>>("/me/2fa/totp/verify", {
+    method: "POST",
+    auth: hasStored,
+    credentials: "include",
+    body,
+    idempotencyKey: makeIdempotencyKey("totpverify"),
+  });
+  const existing = getStoredSession();
+  if (existing) {
+    saveSession({ ...existing, totpRequired: false });
+  }
+  if (!existing || !existing.token) {
+    await hydrateSessionFromCookie();
+  }
+  return { ok: true, verified: true };
 }
 
 export async function verifyTotp(code: string): Promise<TotpVerifyResponse> {

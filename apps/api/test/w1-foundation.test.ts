@@ -646,11 +646,15 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     expect(joinedCookie).toContain("SameSite=Lax");
     const cookieJson = (await cookieRes.json()) as { csrf_token: string };
     expect(
-      verifyDoubleSubmitCsrf(`kumiro_csrf=${cookieJson.csrf_token}`, cookieJson.csrf_token),
+      verifyDoubleSubmitCsrf(`__Host-kumiro_csrf=${cookieJson.csrf_token}`, cookieJson.csrf_token),
     ).toBe(true);
-    expect(verifyDoubleSubmitCsrf(`kumiro_csrf=${cookieJson.csrf_token}`, "wrong-csrf")).toBe(
-      false,
-    );
+    expect(
+      verifyDoubleSubmitCsrf(`__Host-kumiro_csrf=${cookieJson.csrf_token}`, "wrong-csrf"),
+    ).toBe(false);
+    // L3: legacy kumiro_csrf cookie without __Host- prefix is rejected.
+    expect(
+      verifyDoubleSubmitCsrf(`kumiro_csrf=${cookieJson.csrf_token}`, cookieJson.csrf_token),
+    ).toBe(false);
 
     // Strict CSP verification.
     const csp = strictSurfaceSecurityHeaders("landing");
@@ -735,7 +739,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     const adminJwt = await signAdminJwt(ADMIN_EMAIL);
     const { org } = await createStudio("W1 Regression Fixes Org");
     const ownerStub = organizationStub(org.id);
-    const ownerSession = await ownerStub.issueHumanSession({
+    let ownerSession = await ownerStub.issueHumanSession({
       orgId: org.id,
       actorType: "human",
       actorId: org.createdByUserId,
@@ -790,6 +794,13 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       ctx,
     );
     expect(logoutWithCsrf.status).toBe(200);
+    // T019: cookie logout revokes the entire session family (including the originating bearer).
+    ownerSession = await ownerStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
 
     // CORS preflight includes x-csrf-token.
     const corsPre = await worker.fetch(

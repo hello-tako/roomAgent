@@ -51,9 +51,12 @@ export function verifyCookieMutationOrigin(
 
 export const COOKIE_SESSION_NAME = "__Host-kumiro_session";
 export const CSRF_COOKIE_NAME = "__Host-kumiro_csrf";
+export const SIGNED_IN_HINT_COOKIE_NAME = "kumiro_signed_in";
+export const LEGACY_HUMAN_SESSION_COOKIE_NAME = "kumiro_human_session";
 const LEGACY_COOKIE_SESSION_NAME = "kumiro_session";
 const LEGACY_CSRF_COOKIE_NAME = "kumiro_csrf";
-export const COOKIE_SESSION_MAX_AGE_MS = 86_400 * 1000;
+export const COOKIE_SESSION_PENDING_PREFIX = "cses_pending_";
+export const COOKIE_SESSION_MAX_AGE_MS = 7 * 86_400 * 1000;
 
 function extractCookieValue(cookieHeader: string | null | undefined, name: string): string | null {
   if (!cookieHeader) return null;
@@ -73,20 +76,186 @@ function extractCookieValue(cookieHeader: string | null | undefined, name: strin
   return null;
 }
 
-/** Extracts the __Host-kumiro_session (or legacy kumiro_session) value from a Cookie header. */
+/** Extracts only the __Host-kumiro_session cookie value (legacy kumiro_session fallback removed, L3). */
 export function extractCookieSessionToken(cookieHeader: string | null | undefined): string | null {
+  return extractCookieValue(cookieHeader, COOKIE_SESSION_NAME);
+}
+
+/** Extracts only the __Host-kumiro_csrf cookie value (legacy kumiro_csrf fallback removed, L3). */
+export function extractCsrfCookieToken(cookieHeader: string | null | undefined): string | null {
+  return extractCookieValue(cookieHeader, CSRF_COOKIE_NAME);
+}
+
+function isKumiroDevHost(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return false;
+  let hostname = trimmed;
+  if (trimmed.includes("://")) {
+    try {
+      hostname = new URL(trimmed).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+  } else {
+    const colon = hostname.lastIndexOf(":");
+    if (colon > 0 && /^\d+$/.test(hostname.slice(colon + 1))) {
+      hostname = hostname.slice(0, colon);
+    }
+  }
+  return hostname === "kumiro.dev" || hostname.endsWith(".kumiro.dev");
+}
+
+function shouldScopeHintCookieToKumiroDomain(
+  env: Env,
+  requestUrl?: string,
+  forwardedHost?: string | null,
+): boolean {
   return (
-    extractCookieValue(cookieHeader, COOKIE_SESSION_NAME) ??
-    extractCookieValue(cookieHeader, LEGACY_COOKIE_SESSION_NAME)
+    isKumiroDevHost(forwardedHost) ||
+    isKumiroDevHost(requestUrl) ||
+    isKumiroDevHost(configuredOrigin(env))
   );
 }
 
-/** Extracts the __Host-kumiro_csrf (or legacy kumiro_csrf) value from a Cookie header. */
-export function extractCsrfCookieToken(cookieHeader: string | null | undefined): string | null {
-  return (
-    extractCookieValue(cookieHeader, CSRF_COOKIE_NAME) ??
-    extractCookieValue(cookieHeader, LEGACY_CSRF_COOKIE_NAME)
-  );
+/** Builds the non-sensitive `kumiro_signed_in=1` cookie shared across `.kumiro.dev` (contains no token). */
+export function buildSignedInHintCookie(
+  env: Env,
+  maxAgeSec: number,
+  requestUrl?: string,
+  forwardedHost?: string | null,
+): string | null {
+  if (!shouldScopeHintCookieToKumiroDomain(env, requestUrl, forwardedHost)) {
+    return null;
+  }
+  return `${SIGNED_IN_HINT_COOKIE_NAME}=1; Domain=.kumiro.dev; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}`;
+}
+
+/** Builds Set-Cookie headers that expire all active and legacy Kumiro session/CSRF/hint cookies. */
+export function buildClearAllAuthCookies(
+  env: Env,
+  requestUrl?: string,
+  forwardedHost?: string | null,
+): string[] {
+  const cookies = [
+    `${COOKIE_SESSION_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+    `${CSRF_COOKIE_NAME}=; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+    `${LEGACY_COOKIE_SESSION_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+    `${LEGACY_CSRF_COOKIE_NAME}=; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+    `${LEGACY_HUMAN_SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+    `${SIGNED_IN_HINT_COOKIE_NAME}=; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+  ];
+  if (shouldScopeHintCookieToKumiroDomain(env, requestUrl, forwardedHost)) {
+    cookies.push(
+      `${SIGNED_IN_HINT_COOKIE_NAME}=; Domain=.kumiro.dev; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+    );
+  }
+  return cookies;
+}
+
+/**
+ * Revokes all `human_sessions` and `human_cookie_sessions` sharing `familyId` (plus any explicit
+ * `humanSessionId` / `cookieSessionHash` when a legacy row has `family_id IS NULL`), and best-effort
+ * closes open RoomDO sockets for affected human sessions.
+ */
+export async function revokeSessionFamily(
+  env: Env,
+  opts: {
+    familyId?: string | null;
+    humanSessionId?: string | null;
+    humanSessionOrgId?: string | null;
+    cookieSessionHash?: string | null;
+    userId?: string | null;
+    nowIso?: string;
+  },
+): Promise<void> {
+  if (!env?.DB) return;
+  const nowIso = opts.nowIso ?? new Date().toISOString();
+  const affected = new Map<string, { orgId: string; userId: string }>();
+  if (opts.familyId) {
+    const familyRows = await env.DB.prepare(
+      `SELECT id, org_id, user_id FROM human_sessions WHERE family_id = ? AND revoked_at IS NULL`,
+    )
+      .bind(opts.familyId)
+      .all<{ id: string; org_id: string; user_id: string }>()
+      .catch(() => ({ results: [] as { id: string; org_id: string; user_id: string }[] }));
+    for (const row of familyRows.results ?? []) {
+      affected.set(row.id, { orgId: row.org_id, userId: row.user_id });
+    }
+  }
+  if (opts.humanSessionId && opts.humanSessionOrgId && opts.userId) {
+    affected.set(opts.humanSessionId, { orgId: opts.humanSessionOrgId, userId: opts.userId });
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+  if (opts.familyId) {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE human_sessions SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL`,
+      ).bind(nowIso, opts.familyId),
+      env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL`,
+      ).bind(nowIso, opts.familyId),
+    );
+  }
+  if (opts.humanSessionId) {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE human_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
+      ).bind(nowIso, opts.humanSessionId),
+    );
+  }
+  if (opts.cookieSessionHash) {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL`,
+      ).bind(nowIso, opts.cookieSessionHash),
+    );
+  }
+  if (stmts.length > 0) {
+    await env.DB.batch(stmts);
+  }
+
+  const roomNs = (env as unknown as { ROOM?: Env["ROOM"] }).ROOM;
+  if (roomNs && typeof roomNs.getByName === "function" && affected.size > 0) {
+    const byOrg = new Map<string, Set<string>>();
+    for (const [sessionId, info] of affected) {
+      let set = byOrg.get(info.orgId);
+      if (!set) {
+        set = new Set<string>();
+        byOrg.set(info.orgId, set);
+      }
+      set.add(sessionId);
+    }
+    const closes: Array<Promise<unknown>> = [];
+    for (const [orgId, sessionIds] of byOrg) {
+      const roomsRes = await env.DB.prepare(
+        `SELECT id FROM rooms WHERE org_id = ? AND status = 'active' LIMIT 200`,
+      )
+        .bind(orgId)
+        .all<{ id: string }>()
+        .catch(() => ({ results: [] as { id: string }[] }));
+      for (const room of roomsRes.results ?? []) {
+        for (const sessionId of sessionIds) {
+          closes.push(
+            roomNs
+              .getByName(`room:${orgId}:${room.id}`)
+              .revokeActorSockets({
+                orgId,
+                roomId: room.id,
+                actorType: "human",
+                sessionId,
+                reason: "SESSION_REVOKED",
+              })
+              .catch(() => null),
+          );
+        }
+      }
+    }
+    if (closes.length > 0) {
+      await Promise.allSettled(closes);
+    }
+  }
 }
 
 /** Performs constant-time double-submit CSRF verification comparing CSRF cookie and header. */
@@ -235,6 +404,20 @@ async function resolveHumanCookieSessionInternal(
     }
   }
 
+  if (
+    sessionToken.startsWith(COOKIE_SESSION_PENDING_PREFIX) &&
+    cookieCtx?.allowTotpPending !== true
+  ) {
+    return {
+      decision: "DENY",
+      reason: "TOTP_REQUIRED",
+      actorType: null,
+      actorId: null,
+      tokenRecordId: row.session_id,
+      verifiedOrgId: row.org_id,
+    };
+  }
+
   const [membership, orgRow] = await Promise.all([
     env.DB.prepare(
       `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
@@ -279,7 +462,7 @@ async function resolveHumanCookieSessionInternal(
   };
 }
 
-/** Verifies an HttpOnly kumiro_session cookie and (on mutating methods) double-submit CSRF + csrf_token_hash. */
+/** Verifies an HttpOnly __Host-kumiro_session cookie and (on mutating methods) double-submit CSRF + csrf_token_hash. */
 export async function resolveHumanCookieSession(
   env: Env,
   orgId: string,
