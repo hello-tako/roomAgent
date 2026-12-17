@@ -3,7 +3,14 @@ import type { Context, Hono, MiddlewareHandler } from "hono";
 import { assertEntitlement, planLimitResponse } from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
-import { verifyPlatformAdmin } from "./platform-admin";
+import {
+  LeadEncryptionKeyMissingError,
+  encryptLeadEmail,
+  loadPrimaryOrgSubscription,
+  revokeOrgActiveSockets,
+  verifyPlatformAdmin,
+} from "./platform-admin";
+import { bumped, clearPlatformControlCache, digest, limitedBody } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { escapeCsvCell, recordSensitiveAuditIfEnabled } from "./w1-audit-log";
@@ -166,7 +173,7 @@ function makeId(prefix: string): string {
 
 function w7Err(
   c: Ctx,
-  status: 400 | 401 | 403 | 404 | 409 | 429 | 500 | 502 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500 | 502 | 503,
   code: string,
   message: string,
 ): Response {
@@ -3920,6 +3927,256 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     });
   });
 
+  // Public Contact Sales Intake (unauthenticated; encrypts contact_email at rest, fail-closed on missing key)
+  app.post("/v1/public/contact-sales", async (c) => {
+    const raw = await limitedBody(c.req.raw, 8_192);
+    if (raw === null) {
+      return w7Err(c, 413, "PAYLOAD_TOO_LARGE", "Request body exceeds 8192 bytes.");
+    }
+
+    const pubEnv = c.env as Env & {
+      TURNSTILE_SECRET_KEY?: unknown;
+      TURNSTILE_ENABLED?: unknown;
+      WAITLIST_RATE_SALT?: unknown;
+      WEBHOOK_ENCRYPTION_KEY?: unknown;
+      OWNER_NOTIFICATION_EMAIL?: unknown;
+      SUPPORT_EMAIL?: unknown;
+    };
+    const clientIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "local";
+    const rateSalt =
+      (typeof pubEnv.WAITLIST_RATE_SALT === "string" && pubEnv.WAITLIST_RATE_SALT.trim()) ||
+      (typeof pubEnv.WEBHOOK_ENCRYPTION_KEY === "string" && pubEnv.WEBHOOK_ENCRYPTION_KEY.trim()) ||
+      "contact-sales-v1";
+    const rateKey = `sales:${await digest(`${rateSalt}:${clientIp}`)}`;
+    if (await bumped(c.env.DB, rateKey, 10, 60)) {
+      const minute = Math.floor(Date.now() / 60_000);
+      const remainingMinutes = Math.max(1, 60 - (minute % 60));
+      c.header("retry-after", String(remainingMinutes * 60));
+      return w7Err(c, 429, "RATE_LIMITED", "Too many contact sales submissions. Try again later.");
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
+    }
+    const body = parsed as Record<string, unknown>;
+
+    const cleanField = (val: unknown, max: number, allowNewlines = false): string | null => {
+      if (typeof val !== "string") return null;
+      for (const ch of val) {
+        const code = ch.charCodeAt(0);
+        if (
+          code === 127 ||
+          (code < 32 && !(allowNewlines && (code === 9 || code === 10 || code === 13)))
+        ) {
+          return null;
+        }
+      }
+      const trimmed = val.trim();
+      return trimmed.length <= max ? trimmed : null;
+    };
+
+    const contactEmail = cleanField(body.contact_email, 254)?.toLowerCase() ?? null;
+    const contactName = cleanField(body.contact_name, 120);
+    const company =
+      body.company === undefined || body.company === null ? "" : cleanField(body.company, 120);
+    const message = cleanField(body.message, 2_000, true);
+    const rawTurnstile = body.turnstile_token ?? body["cf-turnstile-response"];
+    const turnstileToken =
+      rawTurnstile === undefined || rawTurnstile === null ? "" : cleanField(rawTurnstile, 2_048);
+
+    if (!contactEmail || !EMAIL_RE.test(contactEmail)) {
+      return w7Err(c, 400, "INVALID_INPUT", "Valid contact_email is required.");
+    }
+    if (!contactName || contactName.length < 1) {
+      return w7Err(c, 400, "INVALID_INPUT", "contact_name must be 1-120 characters.");
+    }
+    if (company === null) {
+      return w7Err(c, 400, "INVALID_INPUT", "company must be at most 120 characters.");
+    }
+    if (!message || message.length < 1) {
+      return w7Err(c, 400, "INVALID_INPUT", "message must be 1-2000 characters.");
+    }
+    if (turnstileToken === null) {
+      return w7Err(c, 400, "INVALID_INPUT", "Invalid turnstile_token.");
+    }
+
+    let requestedSeats = 1;
+    if (body.team_size !== undefined && body.team_size !== null && body.team_size !== "") {
+      if (typeof body.team_size === "number") {
+        if (!Number.isInteger(body.team_size) || body.team_size < 1 || body.team_size > 100_000) {
+          return w7Err(c, 400, "INVALID_INPUT", "team_size must be between 1 and 100000.");
+        }
+        requestedSeats = body.team_size;
+      } else {
+        const cleanedSize = cleanField(body.team_size, 40);
+        if (cleanedSize === null) {
+          return w7Err(c, 400, "INVALID_INPUT", "Invalid team_size.");
+        }
+        const nums = cleanedSize.match(/\d+/g);
+        if (nums && nums.length > 0) {
+          const parsedNum = Number.parseInt(nums[nums.length - 1] ?? "1", 10);
+          if (Number.isFinite(parsedNum) && parsedNum >= 1) {
+            requestedSeats = Math.min(parsedNum, 100_000);
+          }
+        }
+      }
+    }
+
+    const turnstileSecret =
+      typeof pubEnv.TURNSTILE_SECRET_KEY === "string" ? pubEnv.TURNSTILE_SECRET_KEY.trim() : "";
+    const turnstileEnabled =
+      typeof pubEnv.TURNSTILE_ENABLED === "string" ? pubEnv.TURNSTILE_ENABLED.trim() : "";
+    if (turnstileSecret.length > 0) {
+      if (!turnstileToken) {
+        return w7Err(c, 403, "VERIFICATION_REQUIRED", "Verification required.");
+      }
+      let verified: boolean;
+      try {
+        const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+          method: "POST",
+          body: new URLSearchParams({
+            secret: turnstileSecret,
+            response: turnstileToken,
+            ...(clientIp === "local" ? {} : { remoteip: clientIp }),
+          }),
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return w7Err(c, 503, "VERIFICATION_UNAVAILABLE", "Verification unavailable.");
+        }
+        const data = (await res.json()) as { success?: boolean };
+        verified = data.success === true;
+      } catch {
+        return w7Err(c, 503, "VERIFICATION_UNAVAILABLE", "Verification unavailable.");
+      }
+      if (!verified) {
+        return w7Err(c, 403, "VERIFICATION_FAILED", "Verification failed.");
+      }
+    } else if (turnstileEnabled === "1") {
+      return w7Err(c, 503, "TURNSTILE_UNCONFIGURED", "Verification is not configured.");
+    }
+
+    let contactEmailEnc: string;
+    try {
+      contactEmailEnc = await encryptLeadEmail(c.env, null, contactEmail);
+    } catch (err) {
+      if (err instanceof LeadEncryptionKeyMissingError) {
+        return w7Err(
+          c,
+          503,
+          "ENCRYPTION_KEY_UNCONFIGURED",
+          "Encryption key is not configured for contact sales submissions.",
+        );
+      }
+      throw err;
+    }
+
+    const leadId = makeId("lead");
+    const contactEmailHash = await hashW7ContactEmail(c.env, contactEmail);
+    const createdAt = new Date().toISOString();
+
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO w7_enterprise_leads (
+           id, org_id, contact_email_hash, contact_email_enc, contact_name,
+           company_name, requested_seats, region_preference, notes, status, created_at
+         ) VALUES (?, NULL, ?, ?, ?, ?, ?, 'auto', ?, 'new', ?)`,
+      ).bind(
+        leadId,
+        contactEmailHash,
+        contactEmailEnc,
+        contactName,
+        company,
+        requestedSeats,
+        message,
+        createdAt,
+      ),
+      c.env.DB.prepare("DELETE FROM platform_rate_window WHERE window < ?").bind(
+        Math.floor(Date.now() / 60_000) - 180,
+      ),
+    ]);
+
+    let notified = false;
+    const notifyEmail =
+      (typeof pubEnv.OWNER_NOTIFICATION_EMAIL === "string"
+        ? pubEnv.OWNER_NOTIFICATION_EMAIL.trim()
+        : "") || (typeof pubEnv.SUPPORT_EMAIL === "string" ? pubEnv.SUPPORT_EMAIL.trim() : "");
+    if (
+      notifyEmail &&
+      notifyEmail.length <= 254 &&
+      !/[\r\n\0]/.test(notifyEmail) &&
+      EMAIL_RE.test(notifyEmail)
+    ) {
+      try {
+        const [{ resolveEmailTransport }, { escapeHtml, sanitizeHeaderInput }] = await Promise.all([
+          import("./email-transport"),
+          import("./email-templates"),
+        ]);
+        const resolved = await resolveEmailTransport(pubEnv);
+        if (resolved.ok) {
+          const safeCompany = company || "Unspecified";
+          const subject = sanitizeHeaderInput(
+            `New Kumiro Contact Sales lead: ${safeCompany} (${leadId})`,
+            `New Kumiro Contact Sales lead (${leadId})`,
+            180,
+          );
+          const text = [
+            "A new Contact Sales inquiry was submitted on Kumiro.",
+            "",
+            `Lead ID: ${leadId}`,
+            `Contact name: ${contactName}`,
+            `Company: ${safeCompany}`,
+            `Team size: ${requestedSeats}`,
+            "",
+            "Open Admin Commercial Ops -> Contact Sales Leads to reveal the encrypted email address (audit logged).",
+          ].join("\n");
+          const html = [
+            '<!doctype html><html><body style="font-family:sans-serif;line-height:1.5;">',
+            "<p>A new Contact Sales inquiry was submitted on Kumiro.</p>",
+            "<ul>",
+            `<li><strong>Lead ID:</strong> ${escapeHtml(leadId)}</li>`,
+            `<li><strong>Contact name:</strong> ${escapeHtml(contactName)}</li>`,
+            `<li><strong>Company:</strong> ${escapeHtml(safeCompany)}</li>`,
+            `<li><strong>Team size:</strong> ${escapeHtml(requestedSeats)}</li>`,
+            "</ul>",
+            "<p>Open Admin Commercial Ops &rarr; Contact Sales Leads to reveal the encrypted email address (audit logged).</p>",
+            "</body></html>",
+          ].join("");
+          const outcome = await resolved.transport.send({
+            to: notifyEmail,
+            subject,
+            text,
+            html,
+            idempotencyKey: `contact-sales:${leadId}`,
+          });
+          notified = outcome.ok;
+        }
+      } catch {
+        notified = false;
+      }
+    }
+
+    c.header("cache-control", "no-store");
+    return c.json(
+      {
+        ok: true,
+        id: leadId,
+        lead_id: leadId,
+        status: "new",
+        notified,
+        created_at: createdAt,
+      },
+      201,
+    );
+  });
+
   // Contact Sales Intake (stores hashed email only; never stores raw email)
   app.post("/v1/enterprise/contact-sales", async (c) => {
     const clientIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "local";
@@ -4071,9 +4328,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       chatConnectorsRow,
       toolConnectorsRow,
     ] = await Promise.all([
-      c.env.DB.prepare(`SELECT * FROM w7_billing_subscriptions_v2 WHERE org_id = ? LIMIT 1`)
-        .bind(orgId)
-        .first(),
+      loadPrimaryOrgSubscription(c.env.DB, orgId),
       c.env.DB.prepare(
         `SELECT * FROM w7_usage_meters WHERE org_id = ? ORDER BY period_ym DESC LIMIT 6`,
       )
@@ -4450,10 +4705,14 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       ).bind(orgId, lockedInt),
     ]);
 
+    clearPlatformControlCache(orgId);
     try {
       await c.env.ORGANIZATION.getByName(`org:${orgId}`).invalidateControlCache();
     } catch {
       // Best-effort DO control cache invalidation.
+    }
+    if (locked) {
+      await revokeOrgActiveSockets(c.env, orgId);
     }
 
     await Promise.all([
@@ -4973,8 +5232,17 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     let stage: "signed_up" | "activated" | "paid" = "signed_up";
     if (requestedStage === "paid") {
       const paidSub = await c.env.DB.prepare(
-        `SELECT 1 AS ok FROM w7_billing_subscriptions_v2 s
-         WHERE s.org_id = ? AND s.status = 'active'
+        `SELECT 1 AS ok FROM billing_subscriptions s
+         WHERE s.org_id = ?
+           AND (
+             lower(s.status) = 'active'
+             OR (
+               s.entitlement_status = 'active'
+               AND lower(s.provider_status) NOT IN ('trialing', 'cancelled', 'canceled', 'refunded')
+             )
+           )
+           AND lower(s.refund_status) != 'succeeded'
+           AND lower(s.dispute_status) != 'lost'
            AND EXISTS (
              SELECT 1 FROM w7_billing_invoices i
              WHERE i.org_id = s.org_id AND i.status = 'paid' AND i.amount_cents > 0

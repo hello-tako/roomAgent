@@ -1,6 +1,6 @@
 # Terms of Service
 
-Effective: December 12, 2026. These terms are an agreement between you and Kumiro (sole proprietorship, Japan; contact {{support_email}}).
+Effective: December 17, 2026. These terms are an agreement between you and Kumiro (sole proprietorship, Japan; contact {{support_email}}).
 
 ## 1. The service
 
@@ -27,17 +27,18 @@ Do not use Kumiro to break the law, infringe rights, distribute malware, attack 
 
 - Plans and prices are listed at kumiro.dev/pricing in USD, excluding taxes. Dodo Payments is our Merchant of Record and adds applicable taxes at checkout.
 - Paid plans renew automatically each month or year until cancelled. Trials of 14 days convert to a paid plan unless you cancel before the trial ends.
-- Team plans are billed per seat. Adding seats is charged pro rata; removing seats applies from the next period.
-- If a payment fails, you keep access for a 7-day grace period, then the workspace moves to the Free plan. Your data is kept.
-- Refunds follow our [Refund Policy](/refund).
+- Team plans are billed per seat. Adding seats is charged pro rata; removing seats, downgrading plans, or cancelling takes effect at the end of the current billing period (not immediately).
+- Room history retention follows your active plan: 14 days on Free, 90 days on Pro, and 365 days on Team. After organization deletion, billing and invoice records are retained for 7 years in anonymized form for tax and accounting compliance.
+- If a payment fails, you keep access for a 7-day grace period, then the workspace moves to the Free plan. Your data is kept subject to Free plan retention.
+- First payments are eligible for a 14-day 100% refund as described in our [Refund Policy](/refund).
 
 ## 7. Cancellation and termination
 
-You can cancel at any time; access continues until the end of the paid period. We may suspend or end accounts that break these terms, with notice when reasonably possible.
+You can downgrade or cancel at any time; the change takes effect at the end of the current billing period (not immediately), and paid access continues until then. We may suspend or end accounts that break these terms, with notice when reasonably possible.
 
 ## 8. Availability and changes
 
-We work to keep Kumiro available but provide it "as is", without warranties of uninterrupted or error-free service. We may change features; we will give 30 days' notice before a price increase applies to you.
+We work to keep Kumiro available but provide it "as is", without warranties of uninterrupted or error-free service. We may change features or pricing; we will give at least 14 days' advance notice for material pricing changes via transactional email (`mail.kumiro.dev`, delivered through Cloudflare Email Service) before they apply to you.
 
 ## 9. Liability
 
@@ -49,4 +50,4 @@ These terms are governed by the laws of Japan. The Kumamoto District Court has e
 
 ## 11. Changes to these terms
 
-We will post updates here and email account owners at least 14 days before material changes take effect.
+We will post updates here and send account owners at least 14 days' advance notice via transactional email (`mail.kumiro.dev`, delivered through Cloudflare Email Service) before material pricing or terms changes take effect.

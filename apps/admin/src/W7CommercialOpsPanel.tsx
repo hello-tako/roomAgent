@@ -9,6 +9,13 @@ type PanelState<T> =
   | { kind: "unavailable" }
   | { kind: "ready"; data: T };
 
+type CommercialTab = "orgs" | "leads";
+type OrgStatusFilter = "all" | "active" | "trialing" | "past_due" | "free";
+type LeadStatus = "new" | "contacted" | "qualified" | "closed";
+type LeadStatusFilter = "all" | LeadStatus;
+
+const LEAD_STATUS_OPTIONS: ReadonlyArray<LeadStatus> = ["new", "contacted", "qualified", "closed"];
+
 const number = (n: number) => n.toLocaleString("en-US");
 
 function numOr(v: unknown, fallback = 0): number {
@@ -32,13 +39,47 @@ export type W7FunnelDetailedStageRow = {
   stage: string;
   count: number;
   unique_orgs: number | null;
+  conversion_from_prev_pct?: number | null;
+};
+
+export type CommercialOrgRow = {
+  id: string;
+  org_id: string;
+  name: string;
+  slug: string;
+  owner_email: string;
+  plan_tier: string;
+  status: string;
+  seats: number;
+  locked: boolean;
+  dodo_cancel_pending: number;
+  trial_ends_at: string;
+  current_period_end: string;
+};
+
+export type CommercialLeadRow = {
+  id: string;
+  org_id: string | null;
+  contact_name: string;
+  company: string;
+  team_size: number;
+  status: LeadStatus;
+  message: string;
+  created_at: string;
+  has_encrypted_email: boolean;
 };
 
 export type W7OrgSnapshot = {
   org_id: string;
+  name?: string;
+  owner_email?: string;
   plan_code: string;
+  plan_tier?: string;
   status: string;
   seat_quantity: number;
+  dodo_cancel_pending?: number;
+  trial_ends_at?: string;
+  current_period_end?: string;
   meters: Array<{ metric: string; value: number }>;
   invoices: Array<{ id: string; amount_cents: number; status: string; created_at: string }>;
   abuse_locked: boolean;
@@ -87,6 +128,10 @@ export function normalizeW7FunnelDetailed(raw: unknown): W7FunnelDetailedStageRo
         typeof r.unique_orgs === "number" && Number.isFinite(r.unique_orgs)
           ? Math.max(0, Math.trunc(r.unique_orgs))
           : null,
+      ...(typeof r.conversion_from_prev_pct === "number" &&
+      Number.isFinite(r.conversion_from_prev_pct)
+        ? { conversion_from_prev_pct: r.conversion_from_prev_pct }
+        : {}),
     }));
   }
   const counts = isRow(root.counts_by_stage)
@@ -105,6 +150,51 @@ export function normalizeW7FunnelDetailed(raw: unknown): W7FunnelDetailedStageRo
     }));
   }
   return [];
+}
+
+function normalizeCommercialOrgs(raw: unknown): CommercialOrgRow[] {
+  const root = isRow(raw) ? raw : {};
+  if (!Array.isArray(root.items)) return [];
+  return root.items.filter(isRow).map((r) => {
+    const id = str(r, "id") || str(r, "org_id");
+    const seats = Math.max(1, numOr(r.seats ?? r.seat_quantity, 1));
+    return {
+      id,
+      org_id: str(r, "org_id") || id,
+      name: str(r, "name") || id,
+      slug: str(r, "slug"),
+      owner_email: str(r, "owner_email"),
+      plan_tier: str(r, "plan_tier") || str(r, "plan_code") || "free",
+      status: str(r, "status") || "free",
+      seats,
+      locked: bool(r.locked) ?? false,
+      dodo_cancel_pending: bool(r.dodo_cancel_pending) ? 1 : 0,
+      trial_ends_at: str(r, "trial_ends_at"),
+      current_period_end: str(r, "current_period_end"),
+    };
+  });
+}
+
+function normalizeLeadStatus(raw: string): LeadStatus {
+  const v = raw.trim().toLowerCase();
+  if (v === "contacted" || v === "qualified" || v === "closed") return v;
+  return "new";
+}
+
+function normalizeCommercialLeads(raw: unknown): CommercialLeadRow[] {
+  const root = isRow(raw) ? raw : {};
+  if (!Array.isArray(root.items)) return [];
+  return root.items.filter(isRow).map((r) => ({
+    id: str(r, "id"),
+    org_id: typeof r.org_id === "string" && r.org_id ? r.org_id : null,
+    contact_name: str(r, "contact_name"),
+    company: str(r, "company") || str(r, "company_name"),
+    team_size: Math.max(1, numOr(r.team_size ?? r.requested_seats, 1)),
+    status: normalizeLeadStatus(str(r, "status")),
+    message: str(r, "message") || str(r, "notes"),
+    created_at: str(r, "created_at"),
+    has_encrypted_email: bool(r.has_encrypted_email) ?? false,
+  }));
 }
 
 function isW7AdminFeatureDisabled(err: ApiError): boolean {
@@ -164,11 +254,18 @@ export function normalizeW7OrgSnapshot(raw: unknown, fallbackOrgId = ""): W7OrgS
     reason: str(n, "reason"),
     created_at: str(n, "created_at"),
   }));
+  const cancelPending = bool(sub.dodo_cancel_pending ?? root.dodo_cancel_pending) ? 1 : 0;
   return {
     org_id: str(org, "id") || str(root, "org_id") || fallbackOrgId,
+    name: str(org, "name") || undefined,
+    owner_email: str(org, "owner_email") || undefined,
     plan_code: str(sub, "plan_code") || "free",
+    plan_tier: str(sub, "plan_tier") || str(sub, "plan_code") || "free",
     status: str(sub, "status") || "free",
-    seat_quantity: Math.max(1, numOr(sub.seat_quantity, 1)),
+    seat_quantity: Math.max(1, numOr(sub.seat_quantity ?? sub.seats, 1)),
+    dodo_cancel_pending: cancelPending,
+    trial_ends_at: str(sub, "trial_ends_at") || undefined,
+    current_period_end: str(sub, "current_period_end") || undefined,
     meters,
     invoices,
     abuse_locked: bool(lockObj.locked ?? root.abuse_locked) ?? false,
@@ -186,6 +283,7 @@ export function W7CommercialOpsPanel({
   revoke?: () => void;
   refreshKey?: number;
 }) {
+  const [activeTab, setActiveTab] = useState<CommercialTab>("orgs");
   const [orgIdInput, setOrgIdInput] = useState("");
   const [refundOrgId, setRefundOrgId] = useState("");
   const [orgState, setOrgState] = useState<
@@ -196,16 +294,69 @@ export function W7CommercialOpsPanel({
     | { kind: "ready"; data: W7OrgSnapshot }
   >({ kind: "idle" });
 
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<OrgStatusFilter>("all");
+  const [orgsState, setOrgsState] = useState<PanelState<CommercialOrgRow[]>>({ kind: "loading" });
+
+  const [leadStatusFilter, setLeadStatusFilter] = useState<LeadStatusFilter>("all");
+  const [leadsState, setLeadsState] = useState<PanelState<CommercialLeadRow[]>>({
+    kind: "loading",
+  });
+  const [revealedEmails, setRevealedEmails] = useState<Record<string, string>>({});
+
+  const [commercialFunnel, setCommercialFunnel] = useState<W7FunnelDetailedStageRow[]>([]);
   const [funnelState, setFunnelState] = useState<PanelState<W7FunnelDetailedStageRow[]>>({
     kind: "loading",
   });
+
   const [invoiceId, setInvoiceId] = useState("");
   const [dodoRef, setDodoRef] = useState("");
   const [amountCents, setAmountCents] = useState("800");
   const [refundReason, setRefundReason] = useState("");
   const [lockReason, setLockReason] = useState("");
+
+  const [trialTarget, setTrialTarget] = useState<{ org_id: string; name: string } | null>(null);
+  const [trialDays, setTrialDays] = useState("14");
+  const [trialPlan, setTrialPlan] = useState<"pro" | "team">("pro");
+  const [trialReason, setTrialReason] = useState("");
+
+  const [overrideTarget, setOverrideTarget] = useState<{
+    org_id: string;
+    name: string;
+    seats: number;
+    plan_tier: string;
+  } | null>(null);
+  const [overridePlan, setOverridePlan] = useState<"free" | "pro" | "team">("pro");
+  const [overrideSeats, setOverrideSeats] = useState("1");
+  const [overrideExpiresAt, setOverrideExpiresAt] = useState("");
+  const [overrideReason, setOverrideReason] = useState("");
+
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+
+  const loadCommercialFunnel = useCallback(
+    (signal?: AbortSignal) => {
+      void client
+        .get("commercial/funnel", signal)
+        .then((res) => {
+          if (signal?.aborted) return;
+          if (!isRow(res) || !Array.isArray(res.stages)) {
+            setCommercialFunnel([]);
+            return;
+          }
+          setCommercialFunnel(normalizeW7FunnelDetailed(res));
+        })
+        .catch((err: unknown) => {
+          if (signal?.aborted) return;
+          if (err instanceof ApiError && err.denied) {
+            revoke?.();
+          } else {
+            setCommercialFunnel([]);
+          }
+        });
+    },
+    [client, revoke],
+  );
 
   const loadFunnel = useCallback(
     (signal?: AbortSignal) => {
@@ -231,11 +382,83 @@ export function W7CommercialOpsPanel({
     [client, revoke],
   );
 
+  const loadOrgs = useCallback(
+    (q: string, status: OrgStatusFilter, signal?: AbortSignal) => {
+      setOrgsState({ kind: "loading" });
+      const params = new URLSearchParams();
+      if (q.trim()) params.set("q", q.trim());
+      if (status !== "all") params.set("status", status);
+      const qs = params.toString();
+      const route = qs ? `commercial/orgs?${qs}` : "commercial/orgs";
+      void client
+        .get(route, signal)
+        .then((res) => {
+          if (signal?.aborted) return;
+          if (!isRow(res) || !Array.isArray(res.items)) {
+            setOrgsState({ kind: "ready", data: [] });
+            return;
+          }
+          setOrgsState({ kind: "ready", data: normalizeCommercialOrgs(res) });
+        })
+        .catch((err: unknown) => {
+          if (signal?.aborted) return;
+          if (err instanceof ApiError && err.denied) {
+            if (revoke) revoke();
+            else setOrgsState({ kind: "denied", status: err.status });
+          } else if (err instanceof ApiError && err.status === 404) {
+            setOrgsState({ kind: "unavailable" });
+          } else {
+            setOrgsState({ kind: "unavailable" });
+          }
+        });
+    },
+    [client, revoke],
+  );
+
+  const loadLeads = useCallback(
+    (status: LeadStatusFilter, signal?: AbortSignal) => {
+      setLeadsState({ kind: "loading" });
+      const route =
+        status === "all"
+          ? "commercial/leads"
+          : `commercial/leads?status=${encodeURIComponent(status)}`;
+      void client
+        .get(route, signal)
+        .then((res) => {
+          if (signal?.aborted) return;
+          if (!isRow(res) || !Array.isArray(res.items)) {
+            setLeadsState({ kind: "ready", data: [] });
+            return;
+          }
+          setLeadsState({ kind: "ready", data: normalizeCommercialLeads(res) });
+        })
+        .catch((err: unknown) => {
+          if (signal?.aborted) return;
+          if (err instanceof ApiError && err.denied) {
+            if (revoke) revoke();
+            else setLeadsState({ kind: "denied", status: err.status });
+          } else {
+            setLeadsState({ kind: "unavailable" });
+          }
+        });
+    },
+    [client, revoke],
+  );
+
   useEffect(() => {
     const controller = new AbortController();
+    loadCommercialFunnel(controller.signal);
     loadFunnel(controller.signal);
+    loadOrgs("", "all", controller.signal);
     return () => controller.abort();
-  }, [loadFunnel, refreshKey]);
+  }, [loadCommercialFunnel, loadFunnel, loadOrgs, refreshKey]);
+
+  const handleTabSwitch = (next: CommercialTab) => {
+    setActiveTab(next);
+    if (next === "leads") {
+      loadLeads(leadStatusFilter);
+    }
+  };
 
   const lookupOrg = async (targetOrgId: string) => {
     const trimmed = targetOrgId.trim();
@@ -268,9 +491,39 @@ export function W7CommercialOpsPanel({
     }
   };
 
+  const inspectCommercialOrg = async (targetOrgId: string) => {
+    const trimmed = targetOrgId.trim();
+    if (!trimmed) return;
+    setOrgIdInput(trimmed);
+    setOrgState({ kind: "loading" });
+    setNotice("");
+    try {
+      const res = await client.get("commercial/orgs/" + encodeURIComponent(trimmed));
+      setOrgState({ kind: "ready", data: normalizeW7OrgSnapshot(res, trimmed) });
+      setRefundOrgId(trimmed);
+    } catch (err) {
+      if (err instanceof ApiError && err.denied) {
+        if (revoke) revoke();
+        else setOrgState({ kind: "disabled" });
+      } else {
+        await lookupOrg(trimmed);
+      }
+    }
+  };
+
   const handleLookupSubmit = (e: FormEvent) => {
     e.preventDefault();
     void lookupOrg(orgIdInput);
+  };
+
+  const handleDirectorySearch = (e: FormEvent) => {
+    e.preventDefault();
+    loadOrgs(searchQuery, statusFilter);
+  };
+
+  const handleStatusFilterChange = (next: OrgStatusFilter) => {
+    setStatusFilter(next);
+    loadOrgs(searchQuery, next);
   };
 
   const handleRefundNoteSubmit = async (e: FormEvent) => {
@@ -328,6 +581,175 @@ export function W7CommercialOpsPanel({
     }
   };
 
+  const openTrialModal = (orgId: string, name: string) => {
+    setTrialTarget({ org_id: orgId, name });
+    setTrialDays("14");
+    setTrialPlan("pro");
+    setTrialReason("");
+    setOverrideTarget(null);
+  };
+
+  const handleGrantTrialSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!trialTarget) return;
+    const days = Number.parseInt(trialDays, 10);
+    const reason = trialReason.trim();
+    if (!Number.isInteger(days) || days < 1 || days > 90 || reason.length < 5) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      await client.change(
+        `orgs/${encodeURIComponent(trialTarget.org_id)}/grant-trial`,
+        { days, plan_tier: trialPlan, reason },
+        crypto.randomUUID(),
+      );
+      const updatedId = trialTarget.org_id;
+      setTrialTarget(null);
+      setTrialReason("");
+      setNotice(`Granted ${days}-day ${trialPlan} trial to ${updatedId}.`);
+      loadOrgs(searchQuery, statusFilter);
+      if (orgState.kind === "ready" && orgState.data.org_id === updatedId) {
+        await inspectCommercialOrg(updatedId);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.denied) revoke?.();
+      else setNotice("Could not grant trial.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openOverrideModal = (orgId: string, name: string, planTier: string, seats: number) => {
+    const normalized: "free" | "pro" | "team" =
+      planTier === "team" ? "team" : planTier === "free" ? "free" : "pro";
+    setOverrideTarget({ org_id: orgId, name, seats, plan_tier: normalized });
+    setOverridePlan(normalized);
+    setOverrideSeats(String(Math.max(1, seats)));
+    setOverrideExpiresAt("");
+    setOverrideReason("");
+    setTrialTarget(null);
+  };
+
+  const handleOverridePlanSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!overrideTarget) return;
+    const seats = Number.parseInt(overrideSeats, 10);
+    const reason = overrideReason.trim();
+    if (!Number.isInteger(seats) || seats < 1 || seats > 200 || reason.length < 5) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      const payload: Record<string, unknown> = {
+        plan_tier: overridePlan,
+        seats,
+        reason,
+      };
+      if (overrideExpiresAt.trim()) payload.expires_at = overrideExpiresAt.trim();
+      await client.change(
+        `orgs/${encodeURIComponent(overrideTarget.org_id)}/override-plan`,
+        payload,
+        crypto.randomUUID(),
+      );
+      const updatedId = overrideTarget.org_id;
+      setOverrideTarget(null);
+      setOverrideReason("");
+      setNotice(`Updated plan override to ${overridePlan} (${seats} seats) for ${updatedId}.`);
+      loadOrgs(searchQuery, statusFilter);
+      if (orgState.kind === "ready" && orgState.data.org_id === updatedId) {
+        await inspectCommercialOrg(updatedId);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.denied) revoke?.();
+      else setNotice("Could not override plan.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRetryDodoCancel = async (orgId: string) => {
+    setBusy(true);
+    setNotice("");
+    try {
+      await client.change(
+        `orgs/${encodeURIComponent(orgId)}/retry-dodo-cancel`,
+        { reason: "Manual retry from Commercial Ops" },
+        crypto.randomUUID(),
+      );
+      setNotice(`Queued Dodo cancellation retry for ${orgId}.`);
+      loadOrgs(searchQuery, statusFilter);
+    } catch (err) {
+      if (err instanceof ApiError && err.denied) revoke?.();
+      else setNotice("Could not retry Dodo cancellation.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevealLeadEmail = async (leadId: string) => {
+    setBusy(true);
+    setNotice("");
+    try {
+      const res = await client.change(
+        `commercial/leads/${encodeURIComponent(leadId)}/reveal`,
+        { reason: "Admin commercial ops review" },
+        crypto.randomUUID(),
+      );
+      if (isRow(res) && typeof res.contact_email === "string") {
+        const revealed = res.contact_email;
+        setRevealedEmails((prev) => ({ ...prev, [leadId]: revealed }));
+        setNotice(`Revealed email for lead ${leadId} (audit logged).`);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.denied) revoke?.();
+      else setNotice("Could not reveal lead email.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLeadStatusChange = async (leadId: string, nextStatus: LeadStatus) => {
+    const patchFn = client.patch;
+    if (!patchFn) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      await patchFn(
+        `commercial/leads/${encodeURIComponent(leadId)}`,
+        { status: nextStatus },
+        crypto.randomUUID(),
+      );
+      setLeadsState((prev) =>
+        prev.kind === "ready"
+          ? {
+              kind: "ready",
+              data: prev.data.map((lead) =>
+                lead.id === leadId ? { ...lead, status: nextStatus } : lead,
+              ),
+            }
+          : prev,
+      );
+      setNotice(`Updated lead ${leadId} status to ${nextStatus}.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.denied) revoke?.();
+      else setNotice("Could not update lead status.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const parsedTrialDays = Number.parseInt(trialDays, 10);
+  const trialValid =
+    Number.isInteger(parsedTrialDays) &&
+    parsedTrialDays >= 1 &&
+    parsedTrialDays <= 90 &&
+    trialReason.trim().length >= 5;
+  const parsedOverrideSeats = Number.parseInt(overrideSeats, 10);
+  const overrideValid =
+    Number.isInteger(parsedOverrideSeats) &&
+    parsedOverrideSeats >= 1 &&
+    parsedOverrideSeats <= 200 &&
+    overrideReason.trim().length >= 5;
+
   return (
     <div style={{ display: "grid", gap: "18px" }}>
       {notice && (
@@ -336,273 +758,756 @@ export function W7CommercialOpsPanel({
         </p>
       )}
 
-      {/* Org Lookup */}
-      <section className="panel listPanel" aria-labelledby="w7-admin-lookup-heading">
+      {/* 5-step Live Product Funnel Summary Card */}
+      <section className="panel" aria-labelledby="commercial-funnel-summary-heading">
         <div className="panelHead">
           <div>
-            <p className="eyebrow">W7-6 COMMERCIAL OPS</p>
-            <h2 id="w7-admin-lookup-heading">Organization billing &amp; abuse lookup</h2>
+            <p className="eyebrow">PRODUCT FUNNEL</p>
+            <h2 id="commercial-funnel-summary-heading">5-step conversion summary</h2>
           </div>
-          {orgState.kind === "ready" && (
-            <div className="buttonRow">
-              <span className="softpill">{orgState.data.plan_code}</span>
-              <span className="softpill">{orgState.data.status}</span>
-              <span className="softpill">
-                {orgState.data.abuse_locked ? "Abuse locked" : "Open"}
-              </span>
-            </div>
-          )}
-        </div>
-
-        <form onSubmit={handleLookupSubmit} className="filters">
-          <label>
-            Organization ID
-            <input
-              value={orgIdInput}
-              onChange={(e) => setOrgIdInput(e.target.value)}
-              placeholder="org_..."
-              maxLength={128}
-            />
-          </label>
-          <button type="submit" className="primary" disabled={busy || !orgIdInput.trim()}>
-            Lookup Org
+          <button type="button" onClick={() => loadCommercialFunnel()}>
+            Refresh funnel
           </button>
-        </form>
-
-        {orgState.kind === "loading" && <p className="emptyText">Loading organization…</p>}
-        {orgState.kind === "disabled" && <p className="emptyText">Not enabled on this workspace</p>}
-        {orgState.kind === "error" && <p role="alert">{orgState.message}</p>}
-        {orgState.kind === "ready" && (
-          <div style={{ display: "grid", gap: "14px" }}>
-            <div className="detailRow">
-              <div>
-                <b>
-                  {orgState.data.org_id} · {orgState.data.plan_code} ({orgState.data.seat_quantity}{" "}
-                  seats)
-                </b>
-                <small>
-                  {orgState.data.abuse_locked
-                    ? `Locked: ${orgState.data.abuse_reason || "Abuse hold"}`
-                    : "No active abuse lock"}
-                </small>
-              </div>
-              <div className="buttonRow">
-                <input
-                  aria-label="Abuse lock reason"
-                  value={lockReason}
-                  onChange={(e) => setLockReason(e.target.value)}
-                  placeholder="Lock/unlock reason"
-                  maxLength={200}
-                />
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleAbuseLockToggle(!orgState.data.abuse_locked)}
-                >
-                  {orgState.data.abuse_locked ? "Unlock Org" : "Abuse Lock Org"}
-                </button>
-              </div>
-            </div>
-
-            {orgState.data.meters.length > 0 && (
-              <div role="region" aria-label="Org usage meters" className="tableWrap" tabIndex={0}>
-                <table>
-                  <thead>
-                    <tr>
-                      <th scope="col">Meter</th>
-                      <th scope="col">Used</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {orgState.data.meters.map((m) => (
-                      <tr key={m.metric}>
-                        <td>{humanize(m.metric)}</td>
-                        <td>{number(m.value)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {orgState.data.invoices.length > 0 && (
-              <div role="region" aria-label="Org invoices" className="tableWrap" tabIndex={0}>
-                <table>
-                  <thead>
-                    <tr>
-                      <th scope="col">Invoice</th>
-                      <th scope="col">Amount (cents)</th>
-                      <th scope="col">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {orgState.data.invoices.map((inv) => (
-                      <tr key={inv.id}>
-                        <td>{inv.id}</td>
-                        <td>{number(inv.amount_cents)}</td>
-                        <td>{inv.status}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {orgState.data.refund_notes.length > 0 && (
+        </div>
+        {commercialFunnel.length === 0 ? (
+          <p className="emptyText">No funnel metrics available yet.</p>
+        ) : (
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+              gap: "12px",
+            }}
+          >
+            {commercialFunnel.map((step) => (
               <div
-                role="region"
-                aria-label="Manual refund notes"
-                className="tableWrap"
-                tabIndex={0}
+                key={step.stage}
+                style={{
+                  padding: "12px",
+                  borderRadius: "10px",
+                  border: "1px solid var(--k-border)",
+                }}
               >
-                <table>
-                  <thead>
-                    <tr>
-                      <th scope="col">Invoice</th>
-                      <th scope="col">Dodo Ref</th>
-                      <th scope="col">Amount (cents)</th>
-                      <th scope="col">Reason</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {orgState.data.refund_notes.map((rn) => (
-                      <tr key={rn.id}>
-                        <td>{rn.invoice_id}</td>
-                        <td>{rn.dodo_reference}</td>
-                        <td>{number(rn.amount_cents)}</td>
-                        <td>{rn.reason}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <p className="eyebrow">{humanize(step.stage)}</p>
+                <strong style={{ fontSize: "1.4rem", display: "block" }}>
+                  {number(step.count)}
+                </strong>
+                {typeof step.conversion_from_prev_pct === "number" && (
+                  <small>{step.conversion_from_prev_pct}% from prior step</small>
+                )}
               </div>
-            )}
+            ))}
           </div>
         )}
       </section>
 
-      {/* Record-only Manual Refund Note */}
-      <section className="panel listPanel" aria-labelledby="w7-admin-refund-heading">
-        <div className="panelHead">
-          <div>
-            <p className="eyebrow">RECORD-ONLY REFUND LEDGER</p>
-            <h2 id="w7-admin-refund-heading">Manual refund note</h2>
-          </div>
-          <span className="softpill">Real funds execute in Dodo</span>
-        </div>
-        <form onSubmit={(e) => void handleRefundNoteSubmit(e)} className="filters">
-          <label>
-            Organization ID
-            <input
-              aria-label="Refund Organization ID"
-              value={refundOrgId}
-              onChange={(e) => setRefundOrgId(e.target.value)}
-              placeholder="org_..."
-              maxLength={128}
-            />
-          </label>
-          <label>
-            Invoice ID
-            <input
-              value={invoiceId}
-              onChange={(e) => setInvoiceId(e.target.value)}
-              placeholder="inv_..."
-              maxLength={128}
-            />
-          </label>
-          <label>
-            Dodo Reference
-            <input
-              value={dodoRef}
-              onChange={(e) => setDodoRef(e.target.value)}
-              placeholder="dodo_ref_..."
-              maxLength={128}
-            />
-          </label>
-          <label>
-            Amount (cents)
-            <input
-              type="number"
-              min={0}
-              value={amountCents}
-              onChange={(e) => setAmountCents(e.target.value)}
-            />
-          </label>
-          <label>
-            Reason
-            <input
-              value={refundReason}
-              onChange={(e) => setRefundReason(e.target.value)}
-              placeholder="14-day support refund"
-              maxLength={200}
-            />
-          </label>
-          <button
-            type="submit"
-            className="primary"
-            disabled={
-              busy ||
-              !(refundOrgId.trim() || (orgState.kind === "ready" && orgState.data.org_id)) ||
-              !invoiceId.trim() ||
-              !dodoRef.trim() ||
-              !refundReason.trim()
-            }
-          >
-            Record Refund Note
-          </button>
-        </form>
-      </section>
+      {/* Section tabs */}
+      <div role="tablist" aria-label="Commercial Ops sections" className="buttonRow">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "orgs"}
+          className={activeTab === "orgs" ? "primary" : undefined}
+          onClick={() => handleTabSwitch("orgs")}
+        >
+          Organizations &amp; Billing
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "leads"}
+          className={activeTab === "leads" ? "primary" : undefined}
+          onClick={() => handleTabSwitch("leads")}
+        >
+          Contact Sales Leads
+        </button>
+      </div>
 
-      {/* First-Party Privacy Funnel Analytics */}
-      <section className="panel listPanel" aria-labelledby="w7-admin-funnel-heading">
-        <div className="panelHead">
-          <div>
-            <p className="eyebrow">W7-7 PRIVACY ANALYTICS</p>
-            <h2 id="w7-admin-funnel-heading">Product funnel (hashed org buckets)</h2>
-          </div>
-          {funnelState.kind === "disabled" && (
-            <span className="softpill">Not enabled on this workspace</span>
-          )}
-          {funnelState.kind === "unavailable" && <span className="softpill">Unavailable</span>}
-        </div>
-        {funnelState.kind === "ready" &&
-          (funnelState.data.length === 0 ? (
-            <p className="emptyText">No funnel events recorded yet.</p>
-          ) : (
-            (() => {
-              const showUniqueOrgs = funnelState.data.some((row) => row.unique_orgs !== null);
-              return (
+      {activeTab === "orgs" && (
+        <>
+          {/* Org Lookup (form[0], input[0]) */}
+          <section className="panel listPanel" aria-labelledby="w7-admin-lookup-heading">
+            <div className="panelHead">
+              <div>
+                <p className="eyebrow">W7-6 COMMERCIAL OPS</p>
+                <h2 id="w7-admin-lookup-heading">Organization billing &amp; abuse lookup</h2>
+              </div>
+              {orgState.kind === "ready" && (
+                <div className="buttonRow">
+                  <span className="softpill">{orgState.data.plan_code}</span>
+                  <span className="softpill">{orgState.data.status}</span>
+                  <span className="softpill">
+                    {orgState.data.abuse_locked ? "Abuse locked" : "Open"}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <form onSubmit={handleLookupSubmit} className="filters">
+              <label>
+                Organization ID
+                <input
+                  value={orgIdInput}
+                  onChange={(e) => setOrgIdInput(e.target.value)}
+                  placeholder="org_..."
+                  maxLength={128}
+                />
+              </label>
+              <button type="submit" className="primary" disabled={busy || !orgIdInput.trim()}>
+                Lookup Org
+              </button>
+            </form>
+
+            {orgState.kind === "loading" && <p className="emptyText">Loading organization…</p>}
+            {orgState.kind === "disabled" && (
+              <p className="emptyText">Not enabled on this workspace</p>
+            )}
+            {orgState.kind === "error" && <p role="alert">{orgState.message}</p>}
+            {orgState.kind === "ready" && (
+              <div style={{ display: "grid", gap: "14px" }}>
+                <div className="detailRow">
+                  <div>
+                    <b>
+                      {orgState.data.org_id} · {orgState.data.plan_code} (
+                      {orgState.data.seat_quantity} seats)
+                    </b>
+                    <small>
+                      {orgState.data.abuse_locked
+                        ? `Locked: ${orgState.data.abuse_reason || "Abuse hold"}`
+                        : "No active abuse lock"}
+                      {orgState.data.owner_email ? ` · ${orgState.data.owner_email}` : ""}
+                    </small>
+                  </div>
+                  <div className="buttonRow">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        openTrialModal(
+                          orgState.data.org_id,
+                          orgState.data.name || orgState.data.org_id,
+                        )
+                      }
+                    >
+                      Grant Trial
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        openOverrideModal(
+                          orgState.data.org_id,
+                          orgState.data.name || orgState.data.org_id,
+                          orgState.data.plan_tier || orgState.data.plan_code,
+                          orgState.data.seat_quantity,
+                        )
+                      }
+                    >
+                      Override Plan
+                    </button>
+                    {orgState.data.dodo_cancel_pending === 1 && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRetryDodoCancel(orgState.data.org_id)}
+                      >
+                        Retry Dodo Cancel
+                      </button>
+                    )}
+                    <input
+                      aria-label="Abuse lock reason"
+                      value={lockReason}
+                      onChange={(e) => setLockReason(e.target.value)}
+                      placeholder="Lock/unlock reason"
+                      maxLength={200}
+                    />
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleAbuseLockToggle(!orgState.data.abuse_locked)}
+                    >
+                      {orgState.data.abuse_locked ? "Unlock Org" : "Abuse Lock Org"}
+                    </button>
+                  </div>
+                </div>
+
+                {orgState.data.meters.length > 0 && (
+                  <div
+                    role="region"
+                    aria-label="Org usage meters"
+                    className="tableWrap"
+                    tabIndex={0}
+                  >
+                    <table>
+                      <thead>
+                        <tr>
+                          <th scope="col">Meter</th>
+                          <th scope="col">Used</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {orgState.data.meters.map((m) => (
+                          <tr key={m.metric}>
+                            <td>{humanize(m.metric)}</td>
+                            <td>{number(m.value)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {orgState.data.invoices.length > 0 && (
+                  <div role="region" aria-label="Org invoices" className="tableWrap" tabIndex={0}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th scope="col">Invoice</th>
+                          <th scope="col">Amount (cents)</th>
+                          <th scope="col">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {orgState.data.invoices.map((inv) => (
+                          <tr key={inv.id}>
+                            <td>{inv.id}</td>
+                            <td>{number(inv.amount_cents)}</td>
+                            <td>{inv.status}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {orgState.data.refund_notes.length > 0 && (
+                  <div
+                    role="region"
+                    aria-label="Manual refund notes"
+                    className="tableWrap"
+                    tabIndex={0}
+                  >
+                    <table>
+                      <thead>
+                        <tr>
+                          <th scope="col">Invoice</th>
+                          <th scope="col">Dodo Ref</th>
+                          <th scope="col">Amount (cents)</th>
+                          <th scope="col">Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {orgState.data.refund_notes.map((rn) => (
+                          <tr key={rn.id}>
+                            <td>{rn.invoice_id}</td>
+                            <td>{rn.dodo_reference}</td>
+                            <td>{number(rn.amount_cents)}</td>
+                            <td>{rn.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Record-only Manual Refund Note (form[1]) */}
+          <section className="panel listPanel" aria-labelledby="w7-admin-refund-heading">
+            <div className="panelHead">
+              <div>
+                <p className="eyebrow">RECORD-ONLY REFUND LEDGER</p>
+                <h2 id="w7-admin-refund-heading">Manual refund note</h2>
+              </div>
+              <span className="softpill">Real funds execute in Dodo</span>
+            </div>
+            <form onSubmit={(e) => void handleRefundNoteSubmit(e)} className="filters">
+              <label>
+                Organization ID
+                <input
+                  aria-label="Refund Organization ID"
+                  value={refundOrgId}
+                  onChange={(e) => setRefundOrgId(e.target.value)}
+                  placeholder="org_..."
+                  maxLength={128}
+                />
+              </label>
+              <label>
+                Invoice ID
+                <input
+                  value={invoiceId}
+                  onChange={(e) => setInvoiceId(e.target.value)}
+                  placeholder="inv_..."
+                  maxLength={128}
+                />
+              </label>
+              <label>
+                Dodo Reference
+                <input
+                  value={dodoRef}
+                  onChange={(e) => setDodoRef(e.target.value)}
+                  placeholder="dodo_ref_..."
+                  maxLength={128}
+                />
+              </label>
+              <label>
+                Amount (cents)
+                <input
+                  type="number"
+                  min={0}
+                  value={amountCents}
+                  onChange={(e) => setAmountCents(e.target.value)}
+                />
+              </label>
+              <label>
+                Reason
+                <input
+                  value={refundReason}
+                  onChange={(e) => setRefundReason(e.target.value)}
+                  placeholder="14-day support refund"
+                  maxLength={200}
+                />
+              </label>
+              <button
+                type="submit"
+                className="primary"
+                disabled={
+                  busy ||
+                  !(refundOrgId.trim() || (orgState.kind === "ready" && orgState.data.org_id)) ||
+                  !invoiceId.trim() ||
+                  !dodoRef.trim() ||
+                  !refundReason.trim()
+                }
+              >
+                Record Refund Note
+              </button>
+            </form>
+          </section>
+
+          {/* Organizations Directory Search & Filter (form[2]) */}
+          <section className="panel listPanel" aria-labelledby="commercial-orgs-heading">
+            <div className="panelHead">
+              <div>
+                <p className="eyebrow">UNIFIED BILLING DIRECTORY</p>
+                <h2 id="commercial-orgs-heading">Search &amp; manage organizations</h2>
+              </div>
+              {orgsState.kind === "ready" && (
+                <span className="softpill">{number(orgsState.data.length)} shown</span>
+              )}
+            </div>
+
+            <form onSubmit={handleDirectorySearch} className="filters">
+              <label>
+                Search organizations
+                <input
+                  aria-label="Search organizations"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Name, slug, org_..., or owner email"
+                  maxLength={200}
+                />
+              </label>
+              <label>
+                Status
+                <select
+                  aria-label="Filter by status"
+                  value={statusFilter}
+                  onChange={(e) => handleStatusFilterChange(e.target.value as OrgStatusFilter)}
+                >
+                  <option value="all">All</option>
+                  <option value="active">Active</option>
+                  <option value="trialing">Trialing</option>
+                  <option value="past_due">Past due</option>
+                  <option value="free">Free</option>
+                </select>
+              </label>
+              <button type="submit" className="primary" disabled={busy}>
+                Search
+              </button>
+            </form>
+
+            {orgsState.kind === "loading" && <p className="emptyText">Loading organizations…</p>}
+            {orgsState.kind === "unavailable" && (
+              <p className="emptyText">Commercial directory unavailable.</p>
+            )}
+            {orgsState.kind === "ready" &&
+              (orgsState.data.length === 0 ? (
+                <p className="emptyText">No matching organizations found.</p>
+              ) : (
                 <div
                   role="region"
-                  aria-label="Product funnel table"
+                  aria-label="Commercial organizations table"
                   className="tableWrap"
                   tabIndex={0}
                 >
                   <table>
                     <thead>
                       <tr>
-                        <th scope="col">Stage</th>
-                        {showUniqueOrgs && <th scope="col">Unique orgs</th>}
-                        <th scope="col">{showUniqueOrgs ? "Events" : "Count"}</th>
+                        <th scope="col">Organization</th>
+                        <th scope="col">Owner</th>
+                        <th scope="col">Plan</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Actions</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {funnelState.data.map((row) => (
-                        <tr key={row.stage}>
-                          <td>{humanize(row.stage)}</td>
-                          {showUniqueOrgs && (
-                            <td>{row.unique_orgs !== null ? number(row.unique_orgs) : "—"}</td>
-                          )}
-                          <td>{number(row.count)}</td>
+                      {orgsState.data.map((org) => (
+                        <tr key={org.id}>
+                          <td>
+                            <b>{org.name}</b>
+                            <div>
+                              <small>{org.org_id}</small>
+                            </div>
+                          </td>
+                          <td>{org.owner_email || "—"}</td>
+                          <td>
+                            {humanize(org.plan_tier)} ({org.seats})
+                          </td>
+                          <td>
+                            <span className="softpill">{humanize(org.status)}</span>
+                            {org.locked && <span className="softpill">Locked</span>}
+                            {org.dodo_cancel_pending === 1 && (
+                              <span className="softpill">Cancel pending</span>
+                            )}
+                          </td>
+                          <td>
+                            <div className="buttonRow">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void inspectCommercialOrg(org.org_id)}
+                              >
+                                Inspect
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => openTrialModal(org.org_id, org.name)}
+                              >
+                                Grant Trial
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  openOverrideModal(org.org_id, org.name, org.plan_tier, org.seats)
+                                }
+                              >
+                                Override Plan
+                              </button>
+                              {org.dodo_cancel_pending === 1 && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleRetryDodoCancel(org.org_id)}
+                                >
+                                  Retry Dodo Cancel
+                                </button>
+                              )}
+                            </div>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-              );
-            })()
-          ))}
-      </section>
+              ))}
+          </section>
+
+          {/* Grant Trial Dialog */}
+          {trialTarget && (
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="grant-trial-title"
+              className="panel"
+            >
+              <div className="panelHead">
+                <div>
+                  <p className="eyebrow">GRANT TRIAL</p>
+                  <h3 id="grant-trial-title">
+                    Grant trial to {trialTarget.name} ({trialTarget.org_id})
+                  </h3>
+                </div>
+              </div>
+              <form onSubmit={(e) => void handleGrantTrialSubmit(e)} className="filters">
+                <label>
+                  Days (1–90)
+                  <input
+                    aria-label="Trial days"
+                    type="number"
+                    min={1}
+                    max={90}
+                    value={trialDays}
+                    onChange={(e) => setTrialDays(e.target.value)}
+                  />
+                </label>
+                <label>
+                  Plan tier
+                  <select
+                    aria-label="Trial plan tier"
+                    value={trialPlan}
+                    onChange={(e) => setTrialPlan(e.target.value as "pro" | "team")}
+                  >
+                    <option value="pro">Pro</option>
+                    <option value="team">Team</option>
+                  </select>
+                </label>
+                <label>
+                  Reason (required, min 5 chars)
+                  <input
+                    aria-label="Trial reason"
+                    value={trialReason}
+                    onChange={(e) => setTrialReason(e.target.value)}
+                    placeholder="Support goodwill extension"
+                    minLength={5}
+                    maxLength={500}
+                    required
+                  />
+                </label>
+                <button type="button" disabled={busy} onClick={() => setTrialTarget(null)}>
+                  Cancel
+                </button>
+                <button type="submit" className="primary" disabled={busy || !trialValid}>
+                  Confirm Grant Trial
+                </button>
+              </form>
+            </section>
+          )}
+
+          {/* Override Plan Dialog */}
+          {overrideTarget && (
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="override-plan-title"
+              className="panel"
+            >
+              <div className="panelHead">
+                <div>
+                  <p className="eyebrow">OVERRIDE PLAN</p>
+                  <h3 id="override-plan-title">
+                    Override plan for {overrideTarget.name} ({overrideTarget.org_id})
+                  </h3>
+                </div>
+              </div>
+              <form onSubmit={(e) => void handleOverridePlanSubmit(e)} className="filters">
+                <label>
+                  Plan tier
+                  <select
+                    aria-label="Override plan tier"
+                    value={overridePlan}
+                    onChange={(e) => setOverridePlan(e.target.value as "free" | "pro" | "team")}
+                  >
+                    <option value="free">Free</option>
+                    <option value="pro">Pro</option>
+                    <option value="team">Team</option>
+                  </select>
+                </label>
+                <label>
+                  Seats
+                  <input
+                    aria-label="Override seats"
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={overrideSeats}
+                    onChange={(e) => setOverrideSeats(e.target.value)}
+                  />
+                </label>
+                <label>
+                  Expires at (optional ISO)
+                  <input
+                    aria-label="Override expires at"
+                    value={overrideExpiresAt}
+                    onChange={(e) => setOverrideExpiresAt(e.target.value)}
+                    placeholder="2027-01-01T00:00:00Z"
+                  />
+                </label>
+                <label>
+                  Reason (required, min 5 chars)
+                  <input
+                    aria-label="Override reason"
+                    value={overrideReason}
+                    onChange={(e) => setOverrideReason(e.target.value)}
+                    placeholder="Comped partner workspace"
+                    minLength={5}
+                    maxLength={500}
+                    required
+                  />
+                </label>
+                <button type="button" disabled={busy} onClick={() => setOverrideTarget(null)}>
+                  Cancel
+                </button>
+                <button type="submit" className="primary" disabled={busy || !overrideValid}>
+                  Confirm Override Plan
+                </button>
+              </form>
+            </section>
+          )}
+
+          {/* First-Party Privacy Funnel Analytics */}
+          <section className="panel listPanel" aria-labelledby="w7-admin-funnel-heading">
+            <div className="panelHead">
+              <div>
+                <p className="eyebrow">W7-7 PRIVACY ANALYTICS</p>
+                <h2 id="w7-admin-funnel-heading">Product funnel (hashed org buckets)</h2>
+              </div>
+              {funnelState.kind === "disabled" && (
+                <span className="softpill">Not enabled on this workspace</span>
+              )}
+              {funnelState.kind === "unavailable" && <span className="softpill">Unavailable</span>}
+            </div>
+            {funnelState.kind === "ready" &&
+              (funnelState.data.length === 0 ? (
+                <p className="emptyText">No funnel events recorded yet.</p>
+              ) : (
+                (() => {
+                  const showUniqueOrgs = funnelState.data.some((row) => row.unique_orgs !== null);
+                  return (
+                    <div
+                      role="region"
+                      aria-label="Product funnel table"
+                      className="tableWrap"
+                      tabIndex={0}
+                    >
+                      <table>
+                        <thead>
+                          <tr>
+                            <th scope="col">Stage</th>
+                            {showUniqueOrgs && <th scope="col">Unique orgs</th>}
+                            <th scope="col">{showUniqueOrgs ? "Events" : "Count"}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {funnelState.data.map((row) => (
+                            <tr key={row.stage}>
+                              <td>{humanize(row.stage)}</td>
+                              {showUniqueOrgs && (
+                                <td>{row.unique_orgs !== null ? number(row.unique_orgs) : "—"}</td>
+                              )}
+                              <td>{number(row.count)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })()
+              ))}
+          </section>
+        </>
+      )}
+
+      {activeTab === "leads" && (
+        <section className="panel listPanel" aria-labelledby="commercial-leads-heading">
+          <div className="panelHead">
+            <div>
+              <p className="eyebrow">ENTERPRISE INTAKE</p>
+              <h2 id="commercial-leads-heading">Contact Sales leads</h2>
+            </div>
+            <div className="buttonRow">
+              <select
+                aria-label="Filter leads by status"
+                value={leadStatusFilter}
+                onChange={(e) => {
+                  const next = e.target.value as LeadStatusFilter;
+                  setLeadStatusFilter(next);
+                  loadLeads(next);
+                }}
+              >
+                <option value="all">All statuses</option>
+                {LEAD_STATUS_OPTIONS.map((st) => (
+                  <option key={st} value={st}>
+                    {humanize(st)}
+                  </option>
+                ))}
+              </select>
+              <button type="button" disabled={busy} onClick={() => loadLeads(leadStatusFilter)}>
+                Refresh leads
+              </button>
+            </div>
+          </div>
+
+          {leadsState.kind === "loading" && <p className="emptyText">Loading leads…</p>}
+          {leadsState.kind === "unavailable" && (
+            <p className="emptyText">Leads could not be loaded.</p>
+          )}
+          {leadsState.kind === "ready" &&
+            (leadsState.data.length === 0 ? (
+              <p className="emptyText">No contact sales leads found.</p>
+            ) : (
+              <div
+                role="region"
+                aria-label="Contact sales leads table"
+                className="tableWrap"
+                tabIndex={0}
+              >
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Contact</th>
+                      <th scope="col">Company</th>
+                      <th scope="col">Team size</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Email</th>
+                      <th scope="col">Created</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {leadsState.data.map((lead) => (
+                      <tr key={lead.id}>
+                        <td>
+                          <b>{lead.contact_name || "—"}</b>
+                          {lead.message && (
+                            <div>
+                              <small>{lead.message.slice(0, 120)}</small>
+                            </div>
+                          )}
+                        </td>
+                        <td>{lead.company || "—"}</td>
+                        <td>{number(lead.team_size)}</td>
+                        <td>
+                          <select
+                            aria-label={`Status for ${lead.id}`}
+                            value={lead.status}
+                            disabled={busy || !client.patch}
+                            onChange={(e) =>
+                              void handleLeadStatusChange(lead.id, e.target.value as LeadStatus)
+                            }
+                          >
+                            {LEAD_STATUS_OPTIONS.map((st) => (
+                              <option key={st} value={st}>
+                                {humanize(st)}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>
+                          {revealedEmails[lead.id] ? (
+                            <code>{revealedEmails[lead.id]}</code>
+                          ) : lead.has_encrypted_email ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRevealLeadEmail(lead.id)}
+                            >
+                              Reveal email
+                            </button>
+                          ) : (
+                            <span>Hash only</span>
+                          )}
+                        </td>
+                        <td>{lead.created_at}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ))}
+        </section>
+      )}
     </div>
   );
 }

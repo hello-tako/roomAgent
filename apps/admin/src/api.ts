@@ -76,6 +76,20 @@ export function adminApi(request: Fetcher = fetch) {
       const text = await r.text();
       return text ? (JSON.parse(text) as unknown) : undefined;
     },
+    async patch(route: string, body: Record<string, unknown>, key?: string): Promise<unknown> {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (key) headers["x-idempotency-key"] = key;
+      const r = await send(route, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify(body),
+      });
+      if (r.status === 204) return undefined;
+      if (!(r.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json"))
+        throw new Error("Change not confirmed");
+      const text = await r.text();
+      return text ? (JSON.parse(text) as unknown) : undefined;
+    },
     async remove(route: string, key: string): Promise<unknown> {
       const r = await send(route, {
         method: "DELETE",

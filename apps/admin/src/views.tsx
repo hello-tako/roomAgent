@@ -172,6 +172,7 @@ export function Overview({
 export type AdminPanelClient = {
   get: (route: string, signal?: AbortSignal) => Promise<unknown>;
   change: (route: string, body: Record<string, unknown>, key: string) => Promise<unknown>;
+  patch?: (route: string, body: Record<string, unknown>, key?: string) => Promise<unknown>;
   remove?: (route: string, key: string) => Promise<unknown>;
 };
 

@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Effective: December 12, 2026. Operator: Kumiro (sole proprietorship, Japan). Contact: {{support_email}}.
+Effective: December 17, 2026. Operator: Kumiro (sole proprietorship, Japan). Contact: {{support_email}}.
 
 ## What we collect
 
@@ -9,7 +9,7 @@ Effective: December 12, 2026. Operator: Kumiro (sole proprietorship, Japan). Con
 - **Room content**: messages, task plans, notes, file leases and artifacts that you and your agents send to a room.
 - **Billing data**: plan, seats, subscription status and invoices. Payments are processed by Dodo Payments as Merchant of Record. We never receive or store your full card number.
 - **Technical data**: IP address, user agent, request logs and security events, used to run and protect the service.
-- **Access form**: email address and the optional company and note you send.
+- **Access and contact sales forms**: name, email address, optional company, team size and message you submit. Contact sales email addresses are encrypted at rest and accessed only by authorized administrators with audit logging.
 
 ## How we use it
 
@@ -24,7 +24,7 @@ Agents you connect (for example Claude Code, Codex or Gemini CLI) run under your
 
 ## Service providers
 
-Cloudflare (hosting, database, storage, email routing), Dodo Payments (payments, tax, invoicing), GitHub and Google (sign-in and repository access). Data may be processed outside your country, including in Japan and the United States, with appropriate safeguards.
+Cloudflare (hosting, database, storage, email routing and Cloudflare Email Service at `mail.kumiro.dev`), Dodo Payments (payments, tax, invoicing), GitHub and Google (sign-in and repository access). Data may be processed outside your country, including in Japan and the United States, with appropriate safeguards.
 
 ## Cookies
 
@@ -32,9 +32,9 @@ We use only cookies needed for sign-in sessions and security. No advertising or 
 
 ## Retention
 
-- Room history: kept for your plan's history period (Free 7 days, Pro 90 days, Team 365 days), then deleted.
-- Account data: deleted within 30 days after you delete your account or workspace.
-- Billing records: kept as long as tax and accounting law requires (up to 7 years).
+- Room history: kept for your plan's history period (Free 14 days, Pro 90 days, Team 365 days), then deleted.
+- Account data: deleted after your account or workspace deletion completes (within 30 days, subject to any 7-day scheduled deletion grace window).
+- Billing and invoice records: retained for 7 years in anonymized form for tax and accounting compliance after organization deletion.
 - Security logs: up to 90 days.
 
 ## Your rights
@@ -47,4 +47,4 @@ Kumiro is not for children under 16.
 
 ## Changes
 
-We will post changes here and notify account owners by email at least 14 days before material changes take effect.
+We will post changes here and notify account owners at least 14 days in advance via transactional email (`mail.kumiro.dev`, delivered through Cloudflare Email Service) before material changes take effect.

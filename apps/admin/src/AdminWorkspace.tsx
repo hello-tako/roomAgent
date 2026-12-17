@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   ChevronRight,
+  CreditCard,
   Menu,
   RefreshCw,
   ShieldCheck,
@@ -36,6 +37,35 @@ type Resource =
   | { kind: "overview"; data: ReturnType<typeof overviewData> }
   | { kind: "list"; data: Row[] }
   | { kind: "detail"; data: Row };
+
+const COMMERCIAL_SECTION: (typeof sections)[number] = {
+  id: "commercial",
+  label: "Commercial Ops",
+  title: "Commercial operations",
+  hint: "Inspect org plans, usage meters, refund notes, abuse locks, and funnel analytics.",
+  group: "Platform",
+  icon: CreditCard,
+};
+
+function buildWorkspaceSections(): ReadonlyArray<(typeof sections)[number]> {
+  if (sections.some((s) => s.id === "commercial")) return sections;
+  const list = [...sections];
+  const cpIdx = list.findIndex((s) => s.id === "control-plane");
+  if (cpIdx >= 0) list.splice(cpIdx, 0, COMMERCIAL_SECTION);
+  else list.push(COMMERCIAL_SECTION);
+  return list;
+}
+
+const workspaceSections = buildWorkspaceSections();
+
+function resolveWorkspaceRoute(path: string): Route {
+  const parsed = parseRoute(path);
+  if (parsed) return parsed;
+  if (path.replace(/^\/+|\/+$/g, "") === "commercial") {
+    return { section: "commercial" };
+  }
+  return null;
+}
 
 export function Workspace({
   revoke,
@@ -118,8 +148,8 @@ export function Workspace({
       window.removeEventListener("keydown", key);
     };
   }, [open]);
-  const route = parseRoute(path),
-    section = sections.find((s) => s.id === route?.section);
+  const route = resolveWorkspaceRoute(path),
+    section = workspaceSections.find((s) => s.id === route?.section);
   const name = route?.org ? "Organization detail" : (section?.title ?? "Page not found");
   useEffect(() => {
     document.title = name + " · Kumiro Admin";
@@ -147,7 +177,7 @@ export function Workspace({
           {["Workspace", "Platform"].map((group) => (
             <div className="navGroup" key={group}>
               <p className="eyebrow">{group}</p>
-              {sections
+              {workspaceSections
                 .filter((s) => s.group === group)
                 .map((s) => (
                   <a
