@@ -35,6 +35,7 @@ const SupportRoute = lazy(() =>
   import("./landing/SupportPage").then((m) => ({ default: m.SupportPage })),
 );
 const W6PersonaRoute = lazy(() => import("./landing/W6PersonaPages"));
+const AgentGuideRoute = lazy(() => import("./landing/docs/agents/AgentGuidePage"));
 const W8DocsHubRoute = lazy(() => import("./landing/w8/W8DocsHubPage"));
 const W8StatusRoute = lazy(() => import("./landing/w8/W8StatusPage"));
 const W8ChangelogRoute = lazy(() => import("./landing/w8/W8ChangelogPage"));
@@ -136,6 +137,22 @@ export default function LandingApp() {
               <Navigate to="/" replace />
             )
           }
+        />
+        <Route
+          path="/docs/agents"
+          element={page(
+            <Suspense fallback={null}>
+              <AgentGuideRoute />
+            </Suspense>,
+          )}
+        />
+        <Route
+          path="/docs/agents/:slug"
+          element={page(
+            <Suspense fallback={null}>
+              <AgentGuideRoute />
+            </Suspense>,
+          )}
         />
         <Route
           path="/docs/*"
