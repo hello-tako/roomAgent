@@ -4,15 +4,34 @@ export type Controls = { locked: number; signup: number; memory: number; dag: nu
 
 const PLATFORM_CONTROL_CACHE_TTL_MS = 10_000;
 const PLATFORM_CONTROL_CACHE_MAX_ENTRIES = 500;
-const platformControlCache = new Map<
-  string,
-  { db: D1Database; value: Controls; expiresAt: number }
->();
+const platformControlCache = new Map<string, { value: Controls; expiresAt: number }>();
 
-/** Clears the in-isolate platform_org_controls cache (all orgs or a single org). */
+/** Derives a plain-string cache namespace from environment/database tags without retaining bindings. */
+export function resolveCacheNamespace(env: unknown): string {
+  const rec = env && typeof env === "object" ? (env as Record<string, unknown>) : null;
+  const envName =
+    (typeof rec?.ENV === "string" && rec.ENV.trim()) ||
+    (typeof rec?.ENVIRONMENT === "string" && rec.ENVIRONMENT.trim()) ||
+    "default";
+  const dbName =
+    (typeof rec?.D1_DATABASE_NAME === "string" && rec.D1_DATABASE_NAME.trim()) ||
+    (typeof rec?.DATABASE_NAME === "string" && rec.DATABASE_NAME.trim()) ||
+    (typeof rec?.DB_NAME === "string" && rec.DB_NAME.trim()) ||
+    (typeof rec?.D1_DATABASE_ID === "string" && rec.D1_DATABASE_ID.trim()) ||
+    (typeof rec?.DATABASE_ID === "string" && rec.DATABASE_ID.trim()) ||
+    "DB";
+  return `${envName}:${dbName}`;
+}
+
+/** Clears the in-isolate platform_org_controls cache (all orgs or a single org across namespaces). */
 export function clearPlatformControlCache(org?: string): void {
   if (org !== undefined) {
-    platformControlCache.delete(org);
+    const suffix = `\0${org}`;
+    for (const key of [...platformControlCache.keys()]) {
+      if (key.endsWith(suffix)) {
+        platformControlCache.delete(key);
+      }
+    }
     return;
   }
   platformControlCache.clear();
@@ -20,37 +39,43 @@ export function clearPlatformControlCache(org?: string): void {
 
 export async function controls(db: D1Database, org: string, env?: unknown): Promise<Controls> {
   const useCache = isUltraFlagEnabled(env, "V9_EDGE_PERF_ENABLED");
+  const cacheKey = useCache ? `${resolveCacheNamespace(env)}\0${org}` : "";
   if (useCache) {
     const now = Date.now();
-    const hit = platformControlCache.get(org);
-    if (hit && hit.db === db && hit.expiresAt > now) {
-      return hit.value;
+    const hit = platformControlCache.get(cacheKey);
+    if (hit && hit.expiresAt > now) {
+      return { ...hit.value };
     }
     if (hit) {
-      platformControlCache.delete(org);
+      platformControlCache.delete(cacheKey);
     }
   }
   const resolved = (await db
     .prepare("SELECT locked,signup,memory,dag FROM platform_org_controls WHERE org_id=?")
     .bind(org)
     .first<Controls>()) ?? { locked: 0, signup: 1, memory: 1, dag: 1 };
+  const snapshot: Controls = {
+    locked: resolved.locked,
+    signup: resolved.signup,
+    memory: resolved.memory,
+    dag: resolved.dag,
+  };
   if (useCache) {
     if (
       platformControlCache.size >= PLATFORM_CONTROL_CACHE_MAX_ENTRIES &&
-      !platformControlCache.has(org)
+      !platformControlCache.has(cacheKey)
     ) {
       const oldestKey = platformControlCache.keys().next().value;
       if (oldestKey !== undefined) {
         platformControlCache.delete(oldestKey);
       }
     }
-    platformControlCache.set(org, {
-      db,
-      value: resolved,
+    platformControlCache.set(cacheKey, {
+      value: snapshot,
       expiresAt: Date.now() + PLATFORM_CONTROL_CACHE_TTL_MS,
     });
   }
-  return resolved;
+  return { ...snapshot };
 }
 export async function digest(value: string) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));

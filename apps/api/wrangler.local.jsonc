@@ -6,6 +6,7 @@
   "compatibility_date": "2026-10-08",
   // Local product fixture only. Do not deploy this config.
   "vars": {
+    "ENV": "local",
     "LOCAL_PRODUCT_FIXTURE": "enabled",
     "WEB_ORIGIN": "http://127.0.0.1:5173",
   },

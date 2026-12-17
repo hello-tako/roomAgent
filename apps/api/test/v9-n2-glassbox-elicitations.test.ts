@@ -513,6 +513,7 @@ describe("Wave N2: Glass-Box Agent Thought, Tool-Call & 1-Tap Human Elicitation 
   it("handles durable agent.elicitation.requested (REST & MCP), human 1-tap respond (cookie+CSRF & Bearer hum_), wakes room_wait, blocks agent self-approval (403), double-answer (409), expiry (410), and abuse lock (403)", async () => {
     const ws = await seedGlassBoxWorkspace("N2 Elicitation Flow");
     const gbEnv = withEnv({
+      ENV: "test",
       V7_GATEWAY_ENABLED: "1",
       W1_SECURITY_HARDENING_ENABLED: "1",
       V9_EDGE_PERF_ENABLED: "1",
@@ -1273,8 +1274,6 @@ describe("Wave N2: Glass-Box Agent Thought, Tool-Call & 1-Tap Human Elicitation 
       },
       { token: ws.observerSession.token, employeeId: ws.observer.id },
     );
-    expect(
-      suspendedMcpCheck.status === 401 || suspendedMcpCheck.json.result?.isError === true,
-    ).toBe(true);
+    expect(suspendedMcpCheck.status).toBe(403);
   });
 });

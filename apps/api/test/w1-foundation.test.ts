@@ -741,7 +741,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       actorId: org.createdByUserId,
       ttlSeconds: 3600,
     });
-    const onEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "0" });
+    const onEnv = w1Env({ ENV: "test", W1_RATE_LIMIT_ENABLED: "0" });
 
     // HIGH-1: Cookie issue -> cookie auth works -> logout WITHOUT x-csrf-token MUST return 403 -> logout WITH CSRF succeeds.
     const cookieIssue = await worker.fetch(
@@ -992,7 +992,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
 
   it("verifies Wave W1 backend audit fixes (C-1, C-3, C-4, C-5, C-6, C-7, C-8, M-2, M-3)", async () => {
     const adminJwt = await signAdminJwt(ADMIN_EMAIL);
-    const onEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "0" });
+    const onEnv = w1Env({ ENV: "test", W1_RATE_LIMIT_ENABLED: "0" });
 
     // ── [C-3] & CORS Hardening ──────────────────────────────────────────────────────────────────
     for (const surface of ["landing", "console", "admin"] as const) {
@@ -2036,12 +2036,13 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     );
     expect(replayRes.status).toBe(409);
 
-    // 5 failed attempts across TOTP + recovery codes trigger 15-minute user lockout (429).
+    // Replay above consumes attempt 1/5; 2 bad TOTP codes (2-3/5) + 1 bad recovery (4/5) +
+    // 1 bad disable (5/5) trigger the 15-minute user lockout (429).
     const currentValidCode = await generateTotpCode(base32Decode(setup.secret_base32), baseSec);
     const wrongDigitCode =
       currentValidCode === "000000" || stepMinus1Code === "000000" ? "999999" : "000000";
 
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 2; i += 1) {
       const badTotp = await worker.fetch(
         new Request("https://placeholder-api.test/me/2fa/totp/verify", {
           method: "POST",

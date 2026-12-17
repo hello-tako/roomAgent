@@ -48,6 +48,8 @@ describe("T010: sandbox and worktree runtime fail-closed before paywall", () => 
       "production",
       "staging",
       "dark",
+      "dev",
+      "Dev",
       "",
       "   ",
     ]) {
@@ -72,7 +74,7 @@ describe("T010: sandbox and worktree runtime fail-closed before paywall", () => 
       } as unknown as Env),
     ).toBe(true);
 
-    for (const local of ["local", "test", "development", "dev", "vitest", "LOCAL", "Dev"]) {
+    for (const local of ["local", "test", "development", "vitest", "LOCAL"]) {
       expect(isDeployedWorktreeEnv({ ENV: local } as unknown as Env), `ENV=${local}`).toBe(false);
     }
     expect(isDeployedWorktreeEnv({ ENV: "local", ENVIRONMENT: "" } as unknown as Env)).toBe(false);
@@ -254,7 +256,7 @@ describe("T010: sandbox and worktree runtime fail-closed before paywall", () => 
     );
     expect(paywallRes.status).toBe(402);
 
-    // Local/dev ENV keeps mock runner working without CF_SANDBOX
+    // Local ENV keeps mock runner working without CF_SANDBOX
     const localRes = await worker.fetch(
       new Request(`https://api.kumiro.test/orgs/${org.id}/rooms/${room.id}/sandbox/runs`, {
         method: "POST",
@@ -264,7 +266,7 @@ describe("T010: sandbox and worktree runtime fail-closed before paywall", () => 
         },
         body: JSON.stringify({ command: "pwd" }),
       }),
-      makeSandboxEnv({ ENV: "dev", CF_SANDBOX: undefined }),
+      makeSandboxEnv({ ENV: "local", CF_SANDBOX: undefined }),
       ctx,
     );
     expect(localRes.status).toBe(201);

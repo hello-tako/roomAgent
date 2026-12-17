@@ -141,7 +141,10 @@ async function fetchKeys(teamDomain: string, callerSignal?: AbortSignal): Promis
       headers: { accept: "application/json" },
       signal,
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
     body = await response.json();
   } catch {
     return null;

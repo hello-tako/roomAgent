@@ -515,11 +515,12 @@ async function switchWorkspace(c: Ctx) {
   ) {
     return error(c, "CSRF_INVALID", 403);
   }
-  const verified = await c.env.ORGANIZATION.getByName(`org:${creds.orgId}`).verifyHumanSession({
+  const sourceStub = c.env.ORGANIZATION.getByName(`org:${creds.orgId}`);
+  const verified = await sourceStub.verifyHumanSession({
     orgId: creds.orgId,
     token: creds.token,
   });
-  if (verified.decision !== "ALLOW" || !verified.userId) {
+  if (verified.decision !== "ALLOW" || !verified.userId || !verified.sessionId) {
     if (verified.reason === "TOTP_CHECK_FAILED" || verified.reason === "STORAGE_ERROR") {
       return error(c, verified.reason, 503);
     }
@@ -549,25 +550,34 @@ async function switchWorkspace(c: Ctx) {
   if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
-  // Carry over verified TOTP posture when switching workspaces from an already-verified session.
-  try {
-    const factor = await c.env.DB.prepare(
-      `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
+  // Re-verify the source session after minting in the target org to close TOCTOU revocation/TOTP races.
+  const recheck = await sourceStub.verifyHumanSession({
+    orgId: creds.orgId,
+    token: creds.token,
+  });
+  if (recheck.decision !== "ALLOW" || recheck.userId !== verified.userId) {
+    await targetStub
+      .revokeHumanSessionToken({ orgId: targetOrgId, token: issued.token })
+      .catch(() => null);
+    await c.env.DB.prepare(
+      `UPDATE human_sessions SET revoked_at = ?
+       WHERE org_id = ? AND id = ? AND user_id = ? AND revoked_at IS NULL`,
     )
-      .bind(verified.userId)
-      .first<{ active: number }>();
-    if (factor?.active) {
-      await targetStub.markHumanSessionTotpVerified({
-        orgId: targetOrgId,
-        sessionId: issued.sessionId,
-        userId: verified.userId,
-      });
+      .bind(new Date().toISOString(), targetOrgId, issued.sessionId, verified.userId)
+      .run()
+      .catch(() => null);
+    if (recheck.reason === "TOTP_CHECK_FAILED" || recheck.reason === "STORAGE_ERROR") {
+      return error(c, recheck.reason, 503);
     }
-  } catch (err) {
-    const deployed = isDeployedEnv((c.env as Bindings & { ENV?: string }).ENV);
-    if (deployed || !isNoSuchTableError(err, "human_totp_factors")) {
-      return error(c, "TOTP_CHECK_FAILED", 503);
-    }
+    return error(c, "SESSION_INVALID", 401);
+  }
+  // Carry over verified TOTP posture only when the source session itself passed TOTP verification.
+  if (verified.totpVerified === true && recheck.totpVerified === true) {
+    await targetStub.markHumanSessionTotpVerified({
+      orgId: targetOrgId,
+      sessionId: issued.sessionId,
+      userId: verified.userId,
+    });
   }
   await recordSensitiveAuditIfEnabled(c.env, {
     orgId: targetOrgId,
@@ -816,6 +826,7 @@ async function exchangeCode(
       grant_type: "authorization_code",
       code_verifier: verifier,
     }),
+    signal: AbortSignal.timeout(5_000),
   }).catch(() => null);
   if (!response?.ok) return null;
   const body = (await response.json().catch(() => null)) as { access_token?: unknown } | null;
@@ -835,7 +846,7 @@ async function profileFor(provider: Provider, token: string): Promise<Profile | 
     provider === "google"
       ? "https://openidconnect.googleapis.com/v1/userinfo"
       : "https://api.github.com/user",
-    { headers },
+    { headers, signal: AbortSignal.timeout(5_000) },
   ).catch(() => null);
   if (!profileResponse?.ok) return null;
   const profile = (await profileResponse.json().catch(() => null)) as Record<
@@ -863,9 +874,10 @@ async function profileFor(provider: Provider, token: string): Promise<Profile | 
         ? profile.id
         : "";
   if (!subject) return null;
-  const emailsResponse = await fetch("https://api.github.com/user/emails", { headers }).catch(
-    () => null,
-  );
+  const emailsResponse = await fetch("https://api.github.com/user/emails", {
+    headers,
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => null);
   if (!emailsResponse?.ok) return null;
   const emails = (await emailsResponse.json().catch(() => null)) as unknown;
   if (!Array.isArray(emails)) return null;

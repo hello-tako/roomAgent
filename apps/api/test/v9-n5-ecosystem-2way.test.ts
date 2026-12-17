@@ -1279,7 +1279,7 @@ describe("Wave N5-A: 2-Way Ecosystem & Remote OAuth 2.1 MCP Tool Routers", () =>
 
   it("enforces __Host-kumiro_session cookie + CSRF double-submit, 413 PAYLOAD_TOO_LARGE, 403 ORG_ABUSE_LOCKED / ORG_LOCKED, and D1 read session bookmarks", async () => {
     const ws = await seedEcosystemWorkspace("N5A Governance Baseline");
-    const onEnv = n5EcosystemEnv();
+    const onEnv = n5EcosystemEnv({ ENV: "test" });
 
     // 1. Cookie + CSRF double-submit parity
     const cookieLogin = await worker.fetch(

@@ -46,9 +46,10 @@ function isDisallowedGatewayOrDpopAuth(authorization: string | undefined): boole
   if (!authorization) return false;
   const trimmed = authorization.trim();
   if (!trimmed) return false;
-  if (/^dpop\s+/i.test(trimmed)) return true;
-  if (trimmed.startsWith("Bearer ")) {
-    const cred = trimmed.slice(7).trim();
+  if (/^dpop\s+(\S+)$/i.test(trimmed)) return true;
+  const bearerMatch = /^bearer\s+(\S+)$/i.exec(trimmed);
+  if (bearerMatch?.[1]) {
+    const cred = bearerMatch[1];
     if (
       isGatewayBearerToken(cred) ||
       cred.startsWith("kmr_at_") ||
@@ -204,7 +205,7 @@ async function checkTotpUserLockout(
   return { locked: false, retryAfterSeconds: 0 };
 }
 
-async function claimTotpAttempt(
+export async function claimTotpAttempt(
   db: D1Database,
   userId: string,
   nowMs: number = Date.now(),
@@ -262,15 +263,19 @@ async function claimTotpAttempt(
   };
 }
 
-async function releaseTotpAttemptSlot(db: D1Database, userId: string): Promise<void> {
+export async function releaseTotpAttemptSlot(
+  db: D1Database,
+  userId: string,
+  anchorIso: string,
+): Promise<void> {
   await db
     .prepare(
       `UPDATE rate_limit_events
        SET hits = CASE WHEN hits > 0 THEN hits - 1 ELSE 0 END,
            blocked_hits = CASE WHEN hits - 1 >= ? THEN 1 ELSE 0 END
-       WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?`,
+       WHERE window_key = ? AND scope_type = 'token' AND scope_id = ? AND updated_at = ?`,
     )
-    .bind(TOTP_MAX_FAILURES, TOTP_LOCKOUT_WINDOW_KEY, `totp_user:${userId}`)
+    .bind(TOTP_MAX_FAILURES, TOTP_LOCKOUT_WINDOW_KEY, `totp_user:${userId}`, anchorIso)
     .run();
 }
 
@@ -915,7 +920,9 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         secretBase32 = await revealTotpSecret(c.env, factor.secret_enc);
       } catch (err) {
         if (err instanceof TotpEncryptionKeyMissingError) {
-          await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
+          await releaseTotpAttemptSlot(c.env.DB, caller.userId, claim.anchorIso).catch(
+            () => undefined,
+          );
           return errorJson(
             c,
             503,
@@ -955,7 +962,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       }
 
       if (factor.last_used_step !== null && matchedStep <= factor.last_used_step) {
-        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         await recordSensitiveAuditIfEnabled(c.env, {
           orgId: caller.orgId,
           actorType: "human",
@@ -987,7 +993,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         .run();
 
       if ((updated.meta?.changes ?? 0) !== 1) {
-        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         await recordSensitiveAuditIfEnabled(c.env, {
           orgId: caller.orgId,
           actorType: "human",
@@ -1052,7 +1057,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         .bind(JSON.stringify(remaining), nowIso, caller.userId, factor.recovery_codes_hash_json)
         .run();
       if ((updated.meta?.changes ?? 0) !== 1) {
-        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         return errorJson(c, 409, "RECOVERY_CODE_ALREADY_USED", "Recovery code was already used.");
       }
     }
@@ -1061,45 +1065,33 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (factor.status === "pending") {
       const keepSessionId = caller.sessionId ?? "";
       const keepCookieHash = caller.cookieSessionHash ?? "";
-      const [otherSessionsRes, otherCookieOrgsRes] = await Promise.all([
-        c.env.DB.prepare(
-          `SELECT id, org_id FROM human_sessions
-           WHERE user_id = ? AND revoked_at IS NULL AND id != ?
-           LIMIT 500`,
-        )
-          .bind(caller.userId, keepSessionId)
-          .all<{ id: string; org_id: string }>(),
-        c.env.DB.prepare(
-          `SELECT DISTINCT org_id FROM human_cookie_sessions
-           WHERE user_id = ? AND revoked_at IS NULL AND session_id != ?
-           LIMIT 200`,
-        )
-          .bind(caller.userId, keepCookieHash)
-          .all<{ org_id: string }>(),
-      ]);
-      const otherSessions = otherSessionsRes.results ?? [];
+      const revokeNowIso = new Date().toISOString();
       await c.env.DB.batch([
         c.env.DB.prepare(
           `UPDATE human_sessions
            SET revoked_at = ?
-           WHERE user_id = ? AND revoked_at IS NULL AND id != ?`,
-        ).bind(nowIso, caller.userId, keepSessionId),
+           WHERE user_id = ? AND id != ? AND revoked_at IS NULL`,
+        ).bind(revokeNowIso, caller.userId, keepSessionId),
         c.env.DB.prepare(
           `UPDATE human_cookie_sessions
            SET revoked_at = ?
-           WHERE user_id = ? AND revoked_at IS NULL AND session_id != ?`,
-        ).bind(nowIso, caller.userId, keepCookieHash),
+           WHERE user_id = ? AND session_id != ? AND revoked_at IS NULL`,
+        ).bind(revokeNowIso, caller.userId, keepCookieHash),
       ]);
+      const affectedOrgsRes = await c.env.DB.prepare(
+        `SELECT DISTINCT org_id FROM organization_human_memberships WHERE user_id = ? AND status = 'active'
+         UNION
+         SELECT id AS org_id FROM organizations WHERE created_by_user_id = ? AND status = 'active'
+         UNION
+         SELECT DISTINCT org_id FROM human_sessions WHERE user_id = ?
+         UNION
+         SELECT DISTINCT org_id FROM human_cookie_sessions WHERE user_id = ? AND (revoked_at IS NULL OR revoked_at = ?)`,
+      )
+        .bind(caller.userId, caller.userId, caller.userId, caller.userId, revokeNowIso)
+        .all<{ org_id: string }>();
       const affectedOrgs = new Set<string>([caller.orgId]);
-      const revokedByOrg = new Map<string, string[]>();
-      for (const s of otherSessions) {
-        affectedOrgs.add(s.org_id);
-        const list = revokedByOrg.get(s.org_id) ?? [];
-        list.push(s.id);
-        revokedByOrg.set(s.org_id, list);
-      }
-      for (const row of otherCookieOrgsRes.results ?? []) {
-        affectedOrgs.add(row.org_id);
+      for (const row of affectedOrgsRes.results ?? []) {
+        if (row.org_id) affectedOrgs.add(row.org_id);
       }
       await Promise.all(
         [...affectedOrgs].map((targetOrgId) =>
@@ -1107,32 +1099,45 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             orgId: targetOrgId,
             userId: caller.userId,
             keepSessionId: targetOrgId === caller.orgId ? caller.sessionId : null,
-            revokedAt: nowIso,
+            revokedAt: revokeNowIso,
           }),
         ),
       );
-      if (c.env.ROOM && revokedByOrg.size > 0) {
+      if (c.env.ROOM) {
+        const MAX_ROOMS_PER_ORG = 200;
         const socketCloses: Array<Promise<unknown>> = [];
-        for (const [targetOrgId, sessionIds] of revokedByOrg.entries()) {
+        for (const targetOrgId of affectedOrgs) {
           const roomsRes = await c.env.DB.prepare(
-            `SELECT id FROM rooms WHERE org_id = ? AND status = 'active' LIMIT 200`,
+            `SELECT id FROM rooms WHERE org_id = ? AND status = 'active' ORDER BY id ASC LIMIT ?`,
           )
-            .bind(targetOrgId)
+            .bind(targetOrgId, MAX_ROOMS_PER_ORG + 1)
             .all<{ id: string }>()
             .catch(() => ({ results: [] as { id: string }[] }));
-          for (const room of roomsRes.results ?? []) {
-            for (const revokedSessionId of sessionIds) {
-              socketCloses.push(
-                c.env.ROOM.getByName(`room:${targetOrgId}:${room.id}`).revokeActorSockets({
-                  orgId: targetOrgId,
-                  roomId: room.id,
-                  actorType: "human",
-                  actorId: caller.userId,
-                  sessionId: revokedSessionId,
-                  reason: "SESSION_REVOKED",
-                }),
-              );
-            }
+          const allRooms = roomsRes.results ?? [];
+          const rooms = allRooms.slice(0, MAX_ROOMS_PER_ORG);
+          if (allRooms.length > MAX_ROOMS_PER_ORG) {
+            console.warn(
+              JSON.stringify({
+                level: "warn",
+                scope: "totp_verify_socket_revoke",
+                event: "rooms_truncated",
+                org_id: targetOrgId,
+                user_id: caller.userId,
+                limit: MAX_ROOMS_PER_ORG,
+              }),
+            );
+          }
+          for (const room of rooms) {
+            socketCloses.push(
+              c.env.ROOM.getByName(`room:${targetOrgId}:${room.id}`).revokeActorSockets({
+                orgId: targetOrgId,
+                roomId: room.id,
+                actorType: "human",
+                actorId: caller.userId,
+                excludeSessionId: targetOrgId === caller.orgId ? caller.sessionId : null,
+                reason: "SESSION_REVOKED",
+              }),
+            );
           }
         }
         if (socketCloses.length > 0) {
@@ -1293,7 +1298,9 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         secretBase32 = await revealTotpSecret(c.env, factor.secret_enc);
       } catch (err) {
         if (err instanceof TotpEncryptionKeyMissingError) {
-          await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
+          await releaseTotpAttemptSlot(c.env.DB, caller.userId, claim.anchorIso).catch(
+            () => undefined,
+          );
           return errorJson(
             c,
             503,
@@ -1331,7 +1338,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         return errorJson(c, 401, "TOTP_INVALID", "Invalid TOTP verification code.");
       }
       if (factor.last_used_step !== null && matchedStep <= factor.last_used_step) {
-        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         await recordSensitiveAuditIfEnabled(c.env, {
           orgId: caller.orgId,
           actorType: "human",
@@ -1355,7 +1361,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         .run();
 
       if ((updated.meta?.changes ?? 0) !== 1) {
-        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         return errorJson(c, 409, "TOTP_REPLAY", "TOTP code has already been used.");
       }
     } else {
@@ -1409,7 +1414,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         .run();
 
       if ((updated.meta?.changes ?? 0) !== 1) {
-        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         return errorJson(c, 409, "RECOVERY_CODE_ALREADY_USED", "Recovery code was already used.");
       }
     }
@@ -1836,7 +1840,9 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             secretBase32 = await revealTotpSecret(c.env, activeFactor.secret_enc);
           } catch (err) {
             if (err instanceof TotpEncryptionKeyMissingError) {
-              await releaseTotpAttemptSlot(c.env.DB, userId).catch(() => undefined);
+              await releaseTotpAttemptSlot(c.env.DB, userId, claim.anchorIso).catch(
+                () => undefined,
+              );
               return errorJson(
                 c,
                 503,
@@ -1873,7 +1879,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             return errorJson(c, 401, "TOTP_INVALID", "Invalid or replayed TOTP verification code.");
           }
           if (activeFactor.last_used_step !== null && matchedStep <= activeFactor.last_used_step) {
-            await releaseTotpAttemptSlot(c.env.DB, userId).catch(() => undefined);
             await recordSensitiveAuditIfEnabled(c.env, {
               orgId,
               actorType: "human",
@@ -1895,7 +1900,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             .bind(matchedStep, factorNowIso, userId, matchedStep)
             .run();
           if ((stepUpdate.meta?.changes ?? 0) !== 1) {
-            await releaseTotpAttemptSlot(c.env.DB, userId).catch(() => undefined);
             return errorJson(c, 401, "TOTP_INVALID", "TOTP code has already been used.");
           }
         } else {
@@ -1951,7 +1955,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             )
             .run();
           if ((recoveryUpdate.meta?.changes ?? 0) !== 1) {
-            await releaseTotpAttemptSlot(c.env.DB, userId).catch(() => undefined);
             return errorJson(c, 401, "TOTP_INVALID", "Recovery code was already used.");
           }
         }
@@ -2110,7 +2113,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     };
 
     const cookieHeader = c.req.header("cookie");
-    const headerCsrf = c.req.header("x-csrf-token");
+    const headerCsrf = c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf");
     const sessionToken = extractCookieSessionToken(cookieHeader);
     const csrfCookie = extractCsrfCookieToken(cookieHeader);
     const hasCookieCredentials = Boolean(sessionToken || csrfCookie);

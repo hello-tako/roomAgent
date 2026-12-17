@@ -193,7 +193,7 @@ describe("Wave V9 N5-C: DLP-Sanitized Public Room Replay & 1-Click Fork Pack Vir
       departmentId: null,
     });
     const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
-    const activeEnv = n5cEnv();
+    const activeEnv = n5cEnv({ ENV: "test" });
 
     // 1. Agent caller attempting to publish a public replay is rejected with 403 FORBIDDEN
     const agent = await setupRoomAgent(store, org.id, org.createdByUserId, room.id, "Claude Coder");
@@ -813,7 +813,7 @@ describe("Wave V9 N5-C: DLP-Sanitized Public Room Replay & 1-Click Fork Pack Vir
       .run();
     const approverAToken = await issueHumanToken(orgA.id, approverA.id);
 
-    const activeEnv = n5cEnv();
+    const activeEnv = n5cEnv({ ENV: "test" });
 
     // Approver A publishes a replay pack from Workspace A
     const publishARes = await worker.fetch(

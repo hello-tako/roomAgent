@@ -23,7 +23,7 @@ const BRANCH_NAME_RE = /^[A-Za-z0-9._/-]{1,120}$/;
 const SHA1_HEX_RE = /^[0-9a-fA-F]{40}$/;
 const WORKTREE_ID_RE = /^wkt_[0-9a-f]{32}$/;
 
-const LOCAL_WORKTREE_ENVS = new Set(["local", "test", "development", "dev", "vitest"]);
+const LOCAL_WORKTREE_ENVS = new Set(["local", "test", "development", "vitest"]);
 
 export class WorktreeRuntimeUnconfiguredError extends Error {
   readonly code = "WORKTREE_RUNTIME_UNCONFIGURED" as const;

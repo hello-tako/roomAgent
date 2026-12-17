@@ -337,7 +337,7 @@ describe("Wave N3-B: 4-Layer Zero-Trust Multi-Agent Firewall", () => {
 
   it("enforces __Host-kumiro_session cookie + CSRF parity, RBAC boundaries, and 403 ORG_ABUSE_LOCKED", async () => {
     const ws = await seedFirewallWorkspace("N3 Cookie & Abuse Lock");
-    const onEnv = firewallEnv();
+    const onEnv = firewallEnv({ ENV: "test" });
 
     const cookieLogin = await worker.fetch(
       new Request(`https://api.kumiro.test/orgs/${ws.org.id}/human-sessions/cookie`, {

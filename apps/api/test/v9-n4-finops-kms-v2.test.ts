@@ -265,7 +265,7 @@ describe("Wave N4-B: FinOps Microcent Ledger, Real-Time Model Router, Circuit-Br
 
   it("enforces __Host-kumiro_session cookie + CSRF parity, 403 ORG_ABUSE_LOCKED, 413 PAYLOAD_TOO_LARGE, and D1 read session bookmarks", async () => {
     const ws = await seedFinopsWorkspace("N4B Cookie CSRF Abuse");
-    const onEnv = n4FinopsKmsEnv();
+    const onEnv = n4FinopsKmsEnv({ ENV: "test" });
 
     const cookieLogin = await worker.fetch(
       new Request(`https://api.kumiro.test/orgs/${ws.org.id}/human-sessions/cookie`, {

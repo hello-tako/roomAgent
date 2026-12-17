@@ -648,6 +648,7 @@ describe("Kumiro V9 Wave N0 Security Hotfixes", () => {
   it("N0-4: enables __Host-kumiro_session HttpOnly cookie + CSRF parity across approval-policy, budget, webhooks, and Bot PAT endpoints while rejecting missing CSRF and agent tokens", async () => {
     const ws = await seedWorkspace("V9 N0-4 Cookie Parity");
     const cookieEnv = withEnv({
+      ENV: "test",
       V7_GATEWAY_ENABLED: "1",
       W1_SECURITY_HARDENING_ENABLED: "1",
       WEBHOOK_ENCRYPTION_KEY: TEST_ENC_KEY,

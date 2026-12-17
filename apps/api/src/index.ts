@@ -116,6 +116,17 @@ function requestIdFrom(header: string | undefined): string {
   return `req_${crypto.randomUUID().replaceAll("-", "")}`;
 }
 
+function isPublicV1AccessExemptPath(path: string): boolean {
+  return (
+    path.startsWith("/v1/public/") ||
+    path === "/v1/status/public" ||
+    path === "/v1/changelog/public" ||
+    path === "/v1/openapi.json" ||
+    path === "/v1/openapi-gpt.json" ||
+    path.startsWith("/v1/shares/")
+  );
+}
+
 app.use("*", async (c, next) => {
   const requestId = requestIdFrom(c.req.header("x-request-id"));
   c.set("requestId", requestId);
@@ -140,6 +151,9 @@ app.use("*", async (c, next) => {
   if (
     (c.env as Env & { ENV?: string }).ENV === "prod-kumiro" &&
     (/^\/orgs(?:\/|$)/.test(c.req.path) ||
+      (/^\/v1(?:\/|$)/.test(c.req.path) && !isPublicV1AccessExemptPath(c.req.path)) ||
+      /^\/me(?:\/|$)/.test(c.req.path) ||
+      /^\/acp(?:\/|$)/.test(c.req.path) ||
       c.req.path === "/mcp" ||
       c.req.path === "/access/organizations")
   ) {
@@ -231,7 +245,11 @@ app.use("*", async (c, next) => {
     }
   }
   if (execCtx && typeof execCtx.waitUntil === "function") {
-    execCtx.waitUntil(runTelemetry());
+    execCtx.waitUntil(
+      runTelemetry().catch((err) =>
+        console.error(JSON.stringify({ level: "error", scope: "telemetry", error: String(err) })),
+      ),
+    );
   } else {
     await runTelemetry();
   }
@@ -1287,7 +1305,17 @@ export default {
     if (isV7GatewayEnabled(env)) {
       ctx.waitUntil(dispatchRoomNotifications(env, event.scheduledTime));
       ctx.waitUntil(purgeDeletedRooms(env, event.scheduledTime));
-      ctx.waitUntil(purgeExpiredMcpOAuthClients(env, event.scheduledTime));
+      ctx.waitUntil(
+        purgeExpiredMcpOAuthClients(env, event.scheduledTime).catch((err) =>
+          console.error(
+            JSON.stringify({
+              level: "error",
+              scope: "purge_expired_mcp_oauth_clients",
+              error: String(err),
+            }),
+          ),
+        ),
+      );
       ctx.waitUntil(runDailySummaries(env, event.scheduledTime));
     }
     if (isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {

@@ -1088,6 +1088,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         userId: null,
         sessionId: null,
         expiresAt: null as string | null,
+        totpVerified: false,
       };
     }
     let row: { id: string; user_id: string; expires_at: string; created_at: string } | null;
@@ -1118,6 +1119,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         userId: null,
         sessionId: null,
         expiresAt: null as string | null,
+        totpVerified: false,
       };
     }
     if (!row || this.isSessionSupersededByRevocation(row.user_id, row.id, row.created_at)) {
@@ -1127,9 +1129,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         userId: null,
         sessionId: null,
         expiresAt: null as string | null,
+        totpVerified: false,
       };
     }
 
+    let totpVerified = false;
     if (!command.allowTotpPending) {
       let hasActiveTotp: boolean;
       try {
@@ -1149,6 +1153,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
             userId: null,
             sessionId: null,
             expiresAt: null as string | null,
+            totpVerified: false,
           };
         }
       }
@@ -1168,8 +1173,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
             userId: null,
             sessionId: null,
             expiresAt: null as string | null,
+            totpVerified: false,
           };
         }
+        totpVerified = true;
       }
     }
 
@@ -1179,6 +1186,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       userId: row.user_id,
       sessionId: row.id,
       expiresAt: row.expires_at,
+      totpVerified,
     };
   }
 

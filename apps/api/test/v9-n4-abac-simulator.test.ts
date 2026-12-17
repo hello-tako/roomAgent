@@ -228,7 +228,7 @@ describe("Wave N4-A: 4-Tier ABAC Policy Engine, Capability Sandboxes & 10,000-Ev
   it("enforces __Host-kumiro_session cookie + CSRF double-submit parity, 413/400 body limits, non-admin/agent 403, cross-tenant 404, and 403 ORG_ABUSE_LOCKED", async () => {
     const wsA = await seedAbacWorkspace("N4-A Auth Org A");
     const wsB = await seedAbacWorkspace("N4-A Auth Org B");
-    const onEnv = abacEnv();
+    const onEnv = abacEnv({ ENV: "test" });
 
     // Issue __Host-kumiro_session + __Host-kumiro_csrf cookie pair for Org A owner
     const cookieLogin = await worker.fetch(

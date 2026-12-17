@@ -632,7 +632,7 @@ describe("Wave N3-A: FIDO2 / WebAuthn Passkeys & RFC 9470 Hardware-Backed Transa
       await env.DB.prepare(`DELETE FROM w7_org_abuse_locks WHERE org_id = ?`).bind(org.id).run();
     });
 
-    const onEnv = withEnv();
+    const onEnv = withEnv({ ENV: "test" });
 
     // Employee/agent actor must be rejected with 403 FORBIDDEN
     const agentAttempt = await api(onEnv, `/orgs/${org.id}/security/webauthn/register/options`, {
@@ -862,7 +862,7 @@ describe("Wave N3-A: FIDO2 / WebAuthn Passkeys & RFC 9470 Hardware-Backed Transa
 
   it("enforces RFC 9470 transaction-bound step-up on approve-merge (blocks missing receipt, SHA mutation, replay, clone, missing UV, wrong rpIdHash; succeeds with DER & P1363)", async () => {
     const fx = await createMergeArtifactFixture("N3 Merge Step-Up Org");
-    const onEnv = withEnv(fx.githubEnvOverrides);
+    const onEnv = withEnv({ ENV: "test", ...fx.githubEnvOverrides });
 
     // Register real P-256 hardware key with initial signCount = 5
     const regOptRes = await api(onEnv, `/orgs/${fx.orgId}/security/webauthn/register/options`, {

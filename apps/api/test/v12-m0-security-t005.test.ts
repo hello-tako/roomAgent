@@ -4,14 +4,26 @@ import { Hono } from "hono";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setTestOtpDeliveryHook } from "../src/email-otp-route";
 import { generateGatewayToken } from "../src/gateway-auth";
-import { isDeployedEnv } from "../src/http-principal";
+import { isDeployedEnv, verifyCookieMutationOrigin } from "../src/http-principal";
 import worker from "../src/index";
 import { registerOAuthRoutes } from "../src/oauth-route";
-import { clearRateLimitPolicyCache, consumeRateLimit } from "../src/w1-rate-limit";
+import { clearPlatformControlCache, controls } from "../src/platform-control";
+import platformControlSource from "../src/platform-control.ts?raw";
+import {
+  clearAdminTenantThrottleCache,
+  clearRateLimitPolicyCache,
+  consumeRateLimit,
+  getCachedActiveAdminTenantThrottle,
+} from "../src/w1-rate-limit";
 import w1RateLimitSource from "../src/w1-rate-limit.ts?raw";
-import { base32Decode, generateTotpCode } from "../src/w1-security";
+import {
+  base32Decode,
+  claimTotpAttempt,
+  generateTotpCode,
+  releaseTotpAttemptSlot,
+} from "../src/w1-security";
 import type { OrganizationDO } from "@ai-company/organization";
-import { createStudio, organizationStub } from "./helpers";
+import { createStudio, hire, organizationStub, roomStub } from "./helpers";
 
 const ctx = {
   waitUntil: () => {},
@@ -1100,5 +1112,528 @@ describe("V12 M0-T005 security hardening", () => {
         })
       ).decision,
     ).toBe("ALLOW");
+  });
+
+  it("Gate E H1: verifyHumanSession exposes totpVerified and switchWorkspace never copies TOTP from pre-TOTP sessions or keeps sessions when source is revoked", async () => {
+    const { store, org: orgA } = await createStudio("GateE H1 OrgA");
+    const orgB = await store.createOrganization({
+      name: "GateE H1 OrgB",
+      createdByUserId: orgA.createdByUserId,
+    });
+    const stubA = organizationStub(orgA.id);
+    const stubB = organizationStub(orgB.id);
+    const preTotp = await stubA.issueHumanSession({
+      orgId: orgA.id,
+      actorType: "human",
+      actorId: orgA.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    expect(preTotp.decision).toBe("ALLOW");
+    const initialVerify = await stubA.verifyHumanSession({
+      orgId: orgA.id,
+      token: preTotp.token!,
+    });
+    expect(initialVerify).toMatchObject({ decision: "ALLOW", totpVerified: false });
+
+    // Subcase 1: TOTP becomes active in D1 right after initial verify of pre-TOTP session ->
+    // markHumanSessionTotpVerified is NOT called, new session in orgB is revoked, and 401 is returned.
+    let markCalls = 0;
+    let verifyCount = 0;
+    let mintedInB: string | null = null;
+    const nowIso = new Date().toISOString();
+    const wrapOrgNs = (hooks: {
+      onAfterFirstVerifyA?: () => Promise<void>;
+      onAfterIssueB?: (sessionId: string) => Promise<void>;
+    }) =>
+      new Proxy(env.ORGANIZATION, {
+        get(target, prop, receiver) {
+          if (prop === "getByName") {
+            return (name: string) => {
+              const real = target.getByName(name);
+              return new Proxy(real, {
+                get(sTarget, sProp) {
+                  if (name === `org:${orgA.id}` && sProp === "verifyHumanSession") {
+                    return async (cmd: { orgId: string; token: string }) => {
+                      verifyCount += 1;
+                      const res = await sTarget.verifyHumanSession(cmd);
+                      if (verifyCount === 1 && hooks.onAfterFirstVerifyA) {
+                        await hooks.onAfterFirstVerifyA();
+                      }
+                      return res;
+                    };
+                  }
+                  if (name === `org:${orgB.id}` && sProp === "issueHumanSession") {
+                    return async (cmd: Parameters<typeof sTarget.issueHumanSession>[0]) => {
+                      const res = await sTarget.issueHumanSession(cmd);
+                      if (res.sessionId) {
+                        mintedInB = res.sessionId;
+                        if (hooks.onAfterIssueB) await hooks.onAfterIssueB(res.sessionId);
+                      }
+                      return res;
+                    };
+                  }
+                  if (name === `org:${orgB.id}` && sProp === "markHumanSessionTotpVerified") {
+                    return async (
+                      cmd: Parameters<typeof sTarget.markHumanSessionTotpVerified>[0],
+                    ) => {
+                      markCalls += 1;
+                      return sTarget.markHumanSessionTotpVerified(cmd);
+                    };
+                  }
+                  if (name === `org:${orgB.id}` && sProp === "revokeHumanSessionToken") {
+                    return async (cmd: Parameters<typeof sTarget.revokeHumanSessionToken>[0]) =>
+                      sTarget.revokeHumanSessionToken(cmd);
+                  }
+                  if (sProp === "then") return undefined;
+                  return Reflect.get(sTarget, sProp, sTarget);
+                },
+              });
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+    const raceEnv = makeEnv({
+      ORGANIZATION: wrapOrgNs({
+        onAfterFirstVerifyA: async () => {
+          await env.DB.prepare(
+            `INSERT INTO human_totp_factors (user_id, secret_enc, recovery_codes_hash_json, status, verified_at, created_at, updated_at)
+             VALUES (?, ?, '[]', 'active', ?, ?, ?)`,
+          )
+            .bind(orgA.createdByUserId, "totp:enc:v1:placeholder", nowIso, nowIso, nowIso)
+            .run();
+        },
+      }),
+    });
+    const raceRes = await worker.fetch(
+      new Request("https://api.example.test/auth/switch-workspace", {
+        method: "POST",
+        headers: {
+          authorization: bearer(preTotp.token!),
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.180",
+        },
+        body: JSON.stringify({ from_org_id: orgA.id, workspace_id: orgB.id }),
+      }),
+      raceEnv,
+      ctx,
+    );
+    expect(raceRes.status).toBe(401);
+    expect(((await raceRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "SESSION_INVALID",
+    );
+    expect(raceRes.headers.get("set-cookie")).toBeNull();
+    expect(markCalls).toBe(0);
+    expect(mintedInB).toBeTruthy();
+    const revokedRaceRow = await env.DB.prepare(
+      `SELECT revoked_at FROM human_sessions WHERE id = ?`,
+    )
+      .bind(mintedInB!)
+      .first<{ revoked_at: string | null }>();
+    expect(revokedRaceRow?.revoked_at).toBeTruthy();
+
+    // Subcase 2: Verified TOTP session switches cleanly and carries totpVerified=true to orgB.
+    await stubA.markHumanSessionTotpVerified({
+      orgId: orgA.id,
+      sessionId: preTotp.sessionId!,
+      userId: orgA.createdByUserId,
+    });
+    expect(await stubA.verifyHumanSession({ orgId: orgA.id, token: preTotp.token! })).toMatchObject(
+      { decision: "ALLOW", totpVerified: true },
+    );
+    verifyCount = 0;
+    markCalls = 0;
+    const okSwitchEnv = makeEnv({ ORGANIZATION: wrapOrgNs({}) });
+    const okRes = await worker.fetch(
+      new Request("https://api.example.test/auth/switch-workspace", {
+        method: "POST",
+        headers: {
+          authorization: bearer(preTotp.token!),
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.181",
+        },
+        body: JSON.stringify({ from_org_id: orgA.id, workspace_id: orgB.id }),
+      }),
+      okSwitchEnv,
+      ctx,
+    );
+    expect(okRes.status).toBe(200);
+    expect(markCalls).toBe(1);
+    const okBody = (await okRes.json()) as { token: string };
+    expect(await stubB.verifyHumanSession({ orgId: orgB.id, token: okBody.token })).toMatchObject({
+      decision: "ALLOW",
+      totpVerified: true,
+    });
+
+    // Subcase 3: If S_old is revoked after issueHumanSession, switchWorkspace revokes S_new and returns 401.
+    verifyCount = 0;
+    markCalls = 0;
+    mintedInB = null;
+    const revokeRaceEnv = makeEnv({
+      ORGANIZATION: wrapOrgNs({
+        onAfterIssueB: async () => {
+          await env.DB.prepare(`UPDATE human_sessions SET revoked_at = ? WHERE id = ?`)
+            .bind(new Date().toISOString(), preTotp.sessionId!)
+            .run();
+        },
+      }),
+    });
+    const revokeRes = await worker.fetch(
+      new Request("https://api.example.test/auth/switch-workspace", {
+        method: "POST",
+        headers: {
+          authorization: bearer(preTotp.token!),
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.182",
+        },
+        body: JSON.stringify({ from_org_id: orgA.id, workspace_id: orgB.id }),
+      }),
+      revokeRaceEnv,
+      ctx,
+    );
+    expect(revokeRes.status).toBe(401);
+    expect(markCalls).toBe(0);
+    expect(revokeRes.headers.get("set-cookie")).toBeNull();
+    const revokedRow = await env.DB.prepare(`SELECT revoked_at FROM human_sessions WHERE id = ?`)
+      .bind(mintedInB!)
+      .first<{ revoked_at: string | null }>();
+    expect(revokedRow?.revoked_at).toBeTruthy();
+  });
+
+  it("Gate E H2: verifyCookieMutationOrigin fails closed when both ENV and WEB_ORIGIN are unset or blank and Origin/Referer are absent", () => {
+    expect(verifyCookieMutationOrigin({} as Env, {})).toBe(false);
+    expect(verifyCookieMutationOrigin({ ENV: "", WEB_ORIGIN: "" } as unknown as Env, {})).toBe(
+      false,
+    );
+    expect(verifyCookieMutationOrigin({ ENV: "   ", WEB_ORIGIN: "  " } as unknown as Env, {})).toBe(
+      false,
+    );
+    expect(verifyCookieMutationOrigin({ ENV: "prod-kumiro" } as unknown as Env, {})).toBe(false);
+    expect(verifyCookieMutationOrigin({ ENV: "dev" } as unknown as Env, {})).toBe(false);
+    expect(verifyCookieMutationOrigin({ ENV: "test" } as unknown as Env, {})).toBe(true);
+    expect(verifyCookieMutationOrigin({ ENV: "local" } as unknown as Env, {})).toBe(true);
+  });
+
+  it("Gate E M1/L1/L2: stale anchorIso release does not unlock newer lockout row, lowercase gateway/DPoP auth is rejected, and x-kumiro-csrf works on cookie logout", async () => {
+    const { org } = await createStudio("GateE M1 L1 L2");
+    const t0 = Date.parse("2026-12-17T15:00:00.000Z");
+    const first = await claimTotpAttempt(env.DB, org.createdByUserId, t0);
+    expect(first.claimed).toBe(true);
+    if (!first.claimed) throw new Error("expected first claim");
+
+    let lastAnchor = first.anchorIso;
+    for (let i = 1; i < 5; i += 1) {
+      const next = await claimTotpAttempt(env.DB, org.createdByUserId, t0 + i * 1000);
+      expect(next.claimed).toBe(true);
+      if (next.claimed) lastAnchor = next.anchorIso;
+    }
+
+    // Stale anchorIso must not decrement hits or clear lockout.
+    await releaseTotpAttemptSlot(env.DB, org.createdByUserId, first.anchorIso);
+    const lockedRow = await env.DB.prepare(
+      `SELECT hits, blocked_hits FROM rate_limit_events WHERE window_key = 'totp_lockout_v1' AND scope_type = 'token' AND scope_id = ?`,
+    )
+      .bind(`totp_user:${org.createdByUserId}`)
+      .first<{ hits: number; blocked_hits: number }>();
+    expect(lockedRow).toEqual({ hits: 5, blocked_hits: 1 });
+    expect((await claimTotpAttempt(env.DB, org.createdByUserId, t0 + 6000)).claimed).toBe(false);
+
+    // Matching anchorIso decrements the slot.
+    await releaseTotpAttemptSlot(env.DB, org.createdByUserId, lastAnchor);
+    const releasedRow = await env.DB.prepare(
+      `SELECT hits, blocked_hits FROM rate_limit_events WHERE window_key = 'totp_lockout_v1' AND scope_type = 'token' AND scope_id = ?`,
+    )
+      .bind(`totp_user:${org.createdByUserId}`)
+      .first<{ hits: number; blocked_hits: number }>();
+    expect(releasedRow).toEqual({ hits: 4, blocked_hits: 0 });
+
+    // L1: case-insensitive Bearer / DPoP gateway credentials are rejected with 403 HUMAN_SESSION_REQUIRED.
+    const onEnv = makeEnv({ ENV: "test", WEB_ORIGIN });
+    for (const authHeader of [
+      ["bearer", ["kmr", "at", "c".repeat(64)].join("_")].join(" "),
+      ["dpop", ["kmr", "ett", "d".repeat(48)].join("_")].join(" "),
+    ]) {
+      const res = await worker.fetch(
+        new Request("https://api.example.test/me/2fa/totp/status", {
+          headers: { authorization: authHeader },
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "HUMAN_SESSION_REQUIRED",
+      );
+    }
+
+    // L2: x-kumiro-csrf header is accepted on /human-sessions/cookie/logout.
+    const sess = await organizationStub(org.id).issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const issuedCookie = await worker.fetch(
+      new Request(`https://api.example.test/orgs/${org.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: { authorization: bearer(sess.token!), "cf-connecting-ip": "198.51.100.185" },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(issuedCookie.status).toBe(200);
+    const { csrf_token: csrfVal } = (await issuedCookie.json()) as { csrf_token: string };
+    const sessionCookie = extractSetCookieVal(issuedCookie, "__Host-kumiro_session");
+    const logoutRes = await worker.fetch(
+      new Request(`https://api.example.test/orgs/${org.id}/human-sessions/cookie/logout`, {
+        method: "POST",
+        headers: {
+          cookie: `__Host-kumiro_session=${sessionCookie}; __Host-kumiro_csrf=${csrfVal}`,
+          "x-kumiro-csrf": csrfVal,
+          origin: WEB_ORIGIN,
+          "cf-connecting-ip": "198.51.100.186",
+        },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(logoutRes.status).toBe(200);
+  });
+
+  it("Gate E M3: email-otp/verify 503 TOTP_CHECK_FAILED returns no Set-Cookie and inserts no human_sessions row", async () => {
+    const { org } = await createStudio("GateE M3 EmailOTP");
+    const email = "gate-e-m3@example.invalid";
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO email_verified_identities (email, user_id, verified_at, last_login_at) VALUES (?, ?, ?, ?)`,
+    )
+      .bind(email, org.createdByUserId, nowIso, nowIso)
+      .run();
+
+    let capturedCode = "";
+    let capturedChallengeId = "";
+    setTestOtpDeliveryHook((payload) => {
+      capturedCode = payload.code;
+      capturedChallengeId = payload.challengeId;
+    });
+    const otpEnv = makeEnv({
+      ENV: "test",
+      EMAIL_OTP_ENABLED: "1",
+      EMAIL_OTP_HMAC_SECRET: OTP_TEST_KEY,
+    });
+    const reqRes = await worker.fetch(
+      new Request("https://api.example.test/auth/email-otp/request", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.190" },
+        body: JSON.stringify({ email }),
+      }),
+      otpEnv,
+      ctx,
+    );
+    expect(reqRes.status).toBe(201);
+    expect(capturedCode).toMatch(/^\d{6}$/);
+
+    const faultEnv = makeEnv({
+      ENV: "test",
+      EMAIL_OTP_ENABLED: "1",
+      EMAIL_OTP_HMAC_SECRET: OTP_TEST_KEY,
+      DB: wrapDbWithFault(env.DB, (sql) =>
+        sql.includes("human_totp_factors") ? new Error("D1_ERROR: transient timeout") : null,
+      ),
+    });
+    const verifyRes = await worker.fetch(
+      new Request("https://api.example.test/auth/email-otp/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.191" },
+        body: JSON.stringify({
+          challenge_id: capturedChallengeId,
+          email,
+          code: capturedCode,
+          workspace_id: org.id,
+        }),
+      }),
+      faultEnv,
+      ctx,
+    );
+    expect(verifyRes.status).toBe(503);
+    expect(((await verifyRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "TOTP_CHECK_FAILED",
+    );
+    expect(verifyRes.headers.get("set-cookie")).toBeNull();
+    expect(verifyRes.headers.getSetCookie?.() ?? []).toEqual([]);
+
+    const sessionCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM human_sessions WHERE user_id = ?`,
+    )
+      .bind(org.createdByUserId)
+      .first<{ cnt: number }>();
+    expect(sessionCount?.cnt ?? 0).toBe(0);
+  });
+
+  it("Gate E M16: getCachedActiveAdminTenantThrottle does not cache D1 errors as null and platformControlCache retains no D1Database", async () => {
+    const { org } = await createStudio("GateE M16 Cache");
+    const ns = "test:gate-e-m16";
+    clearAdminTenantThrottleCache(org.id);
+
+    const t0 = Date.parse("2026-12-17T15:10:00.000Z");
+    const expiresAt = new Date(t0 + 60_000).toISOString();
+    const updatedAt = new Date(t0).toISOString();
+    let shouldFail = true;
+    let queries = 0;
+    const flakyDb = wrapDbWithFault(env.DB, (sql) => {
+      if (sql.includes("v9_admin_tenant_throttles")) {
+        queries += 1;
+        if (shouldFail) return new Error("D1_ERROR: unavailable");
+      }
+      return null;
+    });
+
+    // D1 error returns null WITHOUT populating cache.
+    expect(await getCachedActiveAdminTenantThrottle(flakyDb, org.id, ns, t0)).toBeNull();
+    expect(queries).toBe(1);
+
+    await env.DB.prepare(
+      `INSERT INTO v9_admin_tenant_throttles (org_id, max_rpm, reason, expires_at, throttled_by_admin, updated_at)
+       VALUES (?, 5, 'abuse', ?, 'ops@example.invalid', ?)`,
+    )
+      .bind(org.id, expiresAt, updatedAt)
+      .run();
+
+    // Next call retries D1 immediately and sees the active throttle.
+    shouldFail = false;
+    const loaded = await getCachedActiveAdminTenantThrottle(flakyDb, org.id, ns, t0 + 100);
+    expect(loaded?.max_rpm).toBe(5);
+    expect(queries).toBe(2);
+
+    // After the 5s cache TTL expires, a D1 error retains the still-unexpired throttle fail-closed without extending TTL.
+    shouldFail = true;
+    const retained1 = await getCachedActiveAdminTenantThrottle(flakyDb, org.id, ns, t0 + 6_000);
+    expect(retained1?.max_rpm).toBe(5);
+    expect(queries).toBe(3);
+    const retained2 = await getCachedActiveAdminTenantThrottle(flakyDb, org.id, ns, t0 + 7_000);
+    expect(retained2?.max_rpm).toBe(5);
+    expect(queries).toBe(4);
+
+    // Once the throttle itself expires, it is no longer returned.
+    expect(await getCachedActiveAdminTenantThrottle(flakyDb, org.id, ns, t0 + 65_000)).toBeNull();
+
+    // platformControlCache does not store D1Database objects and isolates by namespace string.
+    expect(platformControlSource).not.toMatch(/db:\s*D1Database;\s*value:\s*Controls/);
+    clearPlatformControlCache();
+    let ctrlQueries = 0;
+    const countingDb = wrapDbWithFault(env.DB, (sql) => {
+      if (sql.includes("platform_org_controls")) ctrlQueries += 1;
+      return null;
+    });
+    await controls(countingDb, org.id, { V9_EDGE_PERF_ENABLED: "1", ENV: "ns-a" });
+    await controls(countingDb, org.id, { V9_EDGE_PERF_ENABLED: "1", ENV: "ns-a" });
+    expect(ctrlQueries).toBe(1);
+    await controls(countingDb, org.id, { V9_EDGE_PERF_ENABLED: "1", ENV: "ns-b" });
+    expect(ctrlQueries).toBe(2);
+    clearPlatformControlCache(org.id);
+    await controls(countingDb, org.id, { V9_EDGE_PERF_ENABLED: "1", ENV: "ns-a" });
+    expect(ctrlQueries).toBe(3);
+  });
+
+  it("Gate E M17/M14/L12: prod-kumiro Access gate protects /v1, /me, /acp when !oauthOnly while exempting public /v1 paths; RoomDO delivery filter & webhook mentions work", async () => {
+    const prodClosed = makeEnv({
+      ENV: "prod-kumiro",
+      OAUTH_ENABLED: "0",
+      ACCESS_AUD: "",
+      W8_PUBLIC_STATUS_ENABLED: "1",
+      W8_DOCS_V2_ENABLED: "1",
+      V9_PUBLIC_REPLAY_PLG_ENABLED: "1",
+      W3_SHARE_EXPORT_ENABLED: "1",
+    });
+
+    for (const [method, path] of [
+      ["GET", "/v1/rooms"],
+      ["GET", "/v1/status"],
+      ["POST", "/v1/invites/accept"],
+      ["GET", "/me"],
+      ["GET", "/me/2fa/totp/status"],
+      ["GET", "/acp"],
+      ["GET", "/acp/v1/capabilities"],
+    ] as const) {
+      const res = await worker.fetch(
+        new Request(`https://api.example.test${path}`, { method }),
+        prodClosed,
+        ctx,
+      );
+      expect(res.status, `${method} ${path}`).toBe(401);
+      expect(((await res.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "ACCESS_REQUIRED",
+      );
+    }
+
+    for (const path of [
+      "/v1/public/replays/demo",
+      "/v1/status/public",
+      "/v1/changelog/public",
+      "/v1/openapi.json",
+      "/v1/shares/tok_demo",
+    ]) {
+      const res = await worker.fetch(
+        new Request(`https://api.example.test${path}`),
+        prodClosed,
+        ctx,
+      );
+      const body = (await res.json().catch(() => ({}))) as { error?: { code?: string } };
+      expect(body.error?.code, path).not.toBe("ACCESS_REQUIRED");
+    }
+
+    // M14: listDeliveries validates employeeId and filters cleanly.
+    const { store, org } = await createStudio("GateE RoomDO");
+    const room = await store.createRoom(org.id, { name: "GateE Room", departmentId: null });
+    const rStub = roomStub(org.id, room.id);
+    const badDeliv = await rStub.listDeliveries({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: "not-an-employee",
+    });
+    expect(badDeliv.decision).toBe("DENY");
+    expect(badDeliv.reason).toBe("INVALID_INPUT");
+
+    const okDeliv = await rStub.listDeliveries({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: `emp_${"1".repeat(32)}`,
+    });
+    expect(okDeliv.decision).toBe("ALLOW");
+    expect(okDeliv.deliveries).toEqual([]);
+
+    // L12: postInboundWebhookMessage allows >10 resolved mentions without rejecting as INVALID_INPUT.
+    const empIds: string[] = [];
+    const joinedAt = new Date().toISOString();
+    for (let i = 0; i < 11; i += 1) {
+      const emp = await hire(store, org.id, `WebhookBot${i}`);
+      await env.DB.prepare(
+        `INSERT INTO room_memberships (id, org_id, room_id, employee_id, status, joined_at, left_at)
+         VALUES (?, ?, ?, ?, 'active', ?, NULL)`,
+      )
+        .bind(`rmem_${i.toString(16).padStart(32, "a")}`, org.id, room.id, emp.id, joinedAt)
+        .run();
+      empIds.push(emp.id);
+    }
+    const webhookRes = await rStub.postInboundWebhookMessage({
+      orgId: org.id,
+      roomId: room.id,
+      hookId: "hook_gatee_1",
+      hookName: "CI",
+      createdBy: org.createdByUserId,
+      body: `[CI] hello ${empIds.map((id) => `@${id}`).join(" ")}`,
+      messagePrefix: "[CI] ",
+      mentionsJson: JSON.stringify(empIds),
+      idempotencyKey: "gatee-l12-1",
+    });
+    expect(webhookRes.decision).toBe("ALLOW");
+    const resolvedMentions = JSON.parse(String(webhookRes.event?.data.mentions_json)) as string[];
+    expect(resolvedMentions).toHaveLength(11);
   });
 });

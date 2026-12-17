@@ -599,6 +599,7 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
     const ws = await seedWorkspace("N1 Starter Agent");
     const flagOffEnv = withEnv({ V9_STARTER_AGENT_ENABLED: "0" });
     const starterEnv = withEnv({
+      ENV: "test",
       V9_STARTER_AGENT_ENABLED: "1",
       W1_SECURITY_HARDENING_ENABLED: "1",
     });

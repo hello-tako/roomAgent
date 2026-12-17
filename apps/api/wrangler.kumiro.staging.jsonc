@@ -14,10 +14,10 @@
   "vars": {
     "ENV": "staging-kumiro",
     "OAUTH_REDIRECT_BASE": "https://api-staging.kumiro.dev",
+    "API_ORIGIN": "https://api-staging.kumiro.dev",
     "WEB_ORIGIN": "https://console-staging.kumiro.dev",
     "ADMIN_ORIGIN": "https://admin-staging.kumiro.dev",
     "LANDING_ORIGIN": "https://staging.kumiro.dev",
-    "CORS_ORIGINS": "https://console-staging.kumiro.dev,https://admin-staging.kumiro.dev",
     "KUMIRO_FIRST_OWNER": "disabled",
     "PLATFORM_BREAK_GLASS": "disabled",
     "OBSERVABILITY_LOGS": "enabled",

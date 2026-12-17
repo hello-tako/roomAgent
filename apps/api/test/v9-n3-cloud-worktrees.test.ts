@@ -179,7 +179,7 @@ describe("Wave N3-C: Kumiro Cloud Worktrees & Sandbox Verified Receipts", () => 
   });
 
   it("enforces Free 402 PLAN_UPGRADE_REQUIRED, ORG_ABUSE_LOCKED 403, Pro/Team 201, and cookie + double-submit CSRF parity", async () => {
-    const onEnv = worktreeEnv();
+    const onEnv = worktreeEnv({ ENV: "test" });
 
     // 1. Free workspace -> 402 PLAN_UPGRADE_REQUIRED
     const freeWs = await createStudio("N3-C Free Plan Org");

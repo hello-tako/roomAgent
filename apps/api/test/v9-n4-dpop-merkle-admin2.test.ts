@@ -414,7 +414,7 @@ describe("Wave N4-C: RFC 9449 DPoP + Ephemeral Task Tokens, RFC 9162 Merkle WORM
       "apps/api/src/**",
       "packages/domain/src/lease.ts",
     ]);
-    const activeEnv = n4cEnv();
+    const activeEnv = n4cEnv({ ENV: "test" });
     const dpopKey1 = await generateDpopKeyPair();
     const dpopKey2 = await generateDpopKeyPair();
 

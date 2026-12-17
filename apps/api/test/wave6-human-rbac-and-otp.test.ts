@@ -1185,6 +1185,11 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
     )
       .bind(a2aId, org.id, room.id, taskId, emp.id, now, now)
       .run();
+    const publicDohFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ Answer: [{ type: 1, data: "93.184.216.34" }] }), {
+        status: 200,
+        headers: { "content-type": "application/dns-json" },
+      });
     const a2aTimeoutRes = await dispatchA2APushNotifications(
       env,
       org.id,
@@ -1193,6 +1198,7 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
       { ok: true },
       hangingFetch,
       50,
+      publicDohFetch,
     );
     expect(a2aTimeoutRes.attempted).toBe(1);
     expect(a2aTimeoutRes.delivered).toBe(0);

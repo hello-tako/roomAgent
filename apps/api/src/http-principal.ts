@@ -18,15 +18,10 @@ export function isDeployedEnv(envValue: unknown): boolean {
   return !LOCAL_DEV_ENVS.has(normalized);
 }
 
-function isExplicitDeployedEnv(envValue: unknown): boolean {
-  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
-  return normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized);
-}
-
 /**
  * Enforces Origin === WEB_ORIGIN (or matching Referer origin when Origin is absent) on
  * cookie-authenticated mutations. Rejects absent Origin+Referer whenever WEB_ORIGIN is configured
- * or an explicit deployed ENV is set.
+ * or ENV is deployed (including unset or blank).
  */
 export function verifyCookieMutationOrigin(
   env: Env,
@@ -51,7 +46,7 @@ export function verifyCookieMutationOrigin(
   if (webOrigin !== null) {
     return false;
   }
-  return !isExplicitDeployedEnv((env as unknown as { ENV?: unknown }).ENV);
+  return !isDeployedEnv((env as unknown as { ENV?: unknown }).ENV);
 }
 
 export const COOKIE_SESSION_NAME = "__Host-kumiro_session";

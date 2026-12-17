@@ -584,6 +584,26 @@ export function registerEmailOtpRoutes(app: App): void {
     const targetOrgId =
       requestedWorkspaceId ?? (workspaces.length === 1 ? (workspaces[0]?.id ?? null) : null);
 
+    if (targetOrgId && !workspaces.some((w) => w.id === targetOrgId)) {
+      return otpError(c, "WORKSPACE_FORBIDDEN", "User is not a member of this workspace.", 403);
+    }
+
+    let totpRequired: boolean;
+    try {
+      const factor = await c.env.DB.prepare(
+        `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
+      )
+        .bind(userId)
+        .first<{ active: number }>();
+      totpRequired = Boolean(factor?.active);
+    } catch (err) {
+      if (!deployed && isNoSuchTableError(err, "human_totp_factors")) {
+        totpRequired = false;
+      } else {
+        return otpError(c, "TOTP_CHECK_FAILED", "Unable to verify two-factor status.", 503);
+      }
+    }
+
     let sessionPayload: {
       workspace_id: string;
       session_id: string;
@@ -593,10 +613,6 @@ export function registerEmailOtpRoutes(app: App): void {
     } | null = null;
 
     if (targetOrgId) {
-      const allowed = workspaces.some((w) => w.id === targetOrgId);
-      if (!allowed) {
-        return otpError(c, "WORKSPACE_FORBIDDEN", "User is not a member of this workspace.", 403);
-      }
       const issued = await c.env.ORGANIZATION.getByName(`org:${targetOrgId}`).issueOtpHumanSession({
         orgId: targetOrgId,
         userId,
@@ -622,22 +638,6 @@ export function registerEmailOtpRoutes(app: App): void {
         `${HUMAN_SESSION_COOKIE}=${encodeURIComponent(`${targetOrgId}.${issued.token}`)}; Path=/; Max-Age=${OTP_SESSION_TTL_SECONDS}; HttpOnly; Secure; SameSite=Lax`,
         { append: true },
       );
-    }
-
-    let totpRequired: boolean;
-    try {
-      const factor = await c.env.DB.prepare(
-        `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
-      )
-        .bind(userId)
-        .first<{ active: number }>();
-      totpRequired = Boolean(factor?.active);
-    } catch (err) {
-      if (!deployed && isNoSuchTableError(err, "human_totp_factors")) {
-        totpRequired = false;
-      } else {
-        return otpError(c, "TOTP_CHECK_FAILED", "Unable to verify two-factor status.", 503);
-      }
     }
 
     c.header("cache-control", "no-store");

@@ -172,7 +172,11 @@ type RoomAckDeliveryCommand = ActorCommand & {
   status: "seen" | "working" | "done" | "failed";
   detail?: string | null;
 };
-type RoomListDeliveriesCommand = ActorCommand & { seq?: number | null; limit?: number };
+type RoomListDeliveriesCommand = ActorCommand & {
+  seq?: number | null;
+  limit?: number;
+  employeeId?: string;
+};
 type RoomConfigureSlaCommand = ActorCommand & { seenSlaSeconds?: number; autoReassign?: boolean };
 
 export interface RoomMessageCommand extends ActorCommand {
@@ -589,25 +593,34 @@ export class RoomDO extends DurableObject<RoomEnv> {
     actorType: "human" | "employee" | "all";
     actorId?: string;
     sessionId?: string;
+    excludeSessionId?: string | null;
     reason?: string;
   }): Promise<number> {
     const bound = this.bound();
     if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) return 0;
     const reason = input.reason ?? "SESSION_REVOKED";
+    const excludeSessionId =
+      typeof input.excludeSessionId === "string" && input.excludeSessionId.length > 0
+        ? input.excludeSessionId
+        : null;
     let closed = 0;
     for (const socket of this.ctx.getWebSockets()) {
       const hum = readHumanAttachment(socket);
       const emp = hum ? null : readAttachment(socket);
       const matches =
         input.actorType === "all"
-          ? !!(hum || emp)
+          ? !!(hum || emp) &&
+            (!excludeSessionId ||
+              (hum ? hum.sessionId !== excludeSessionId : emp?.sessionId !== excludeSessionId))
           : input.actorType === "human"
             ? !!hum &&
               (!input.actorId || hum.userId === input.actorId) &&
-              (!input.sessionId || hum.sessionId === input.sessionId)
+              (!input.sessionId || hum.sessionId === input.sessionId) &&
+              (!excludeSessionId || hum.sessionId !== excludeSessionId)
             : !!emp &&
               (!input.actorId || emp.employeeId === input.actorId) &&
-              (!input.sessionId || emp.sessionId === input.sessionId);
+              (!input.sessionId || emp.sessionId === input.sessionId) &&
+              (!excludeSessionId || emp.sessionId !== excludeSessionId);
       if (!matches) continue;
       this.send(socket, envelope("session.revoked", createId("evt"), this.seq(), { reason }));
       try {
@@ -1399,6 +1412,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     command:
       RoomMessageCommand | RoomExternalBridgeMessageCommand | RoomInboundWebhookMessageCommand,
     body: string,
+    options?: { enforceMentionLimit?: boolean },
   ) {
     const prefix =
       "platform" in command
@@ -1425,7 +1439,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         .all<{ id: string; displayName: string }>()
     ).results;
     const mentions = resolveRoomMentions(text, members, explicit);
-    if (mentions && mentions.length > 10) return null;
+    if (options?.enforceMentionLimit !== false && mentions && mentions.length > 10) return null;
     const eligible = (id: string) =>
       !this.isAgentMuted(id) &&
       !("actorType" in command && command.actorType === "employee" && id === command.actorId);
@@ -1774,7 +1788,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
       return { ...allow(existing.seq), event: existing, duplicate: true };
     }
     const nowMs = Date.now();
-    const audience = await this.messageAudience(command, body);
+    // Inbound webhooks discard targets and never deliver/wake agents, so >10 mentions are not rejected.
+    const audience = await this.messageAudience(command, body, { enforceMentionLimit: false });
     if (!audience) return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
     const { mentionsJson } = audience;
     const data: RoomData = {
@@ -2390,12 +2405,19 @@ export class RoomDO extends DurableObject<RoomEnv> {
         deliveries: [] as RoomDeliveryRecord[],
         sla: { seenSlaSeconds: 30, autoReassign: false },
       };
+    if (command.employeeId !== undefined && !isId(command.employeeId, "emp"))
+      return {
+        ...deny("INVALID_INPUT", this.seq()),
+        deliveries: [] as RoomDeliveryRecord[],
+        sla: { seenSlaSeconds: 30, autoReassign: false },
+      };
     const sla = this.readSlaConfig();
     return {
       ...allow(this.seq()),
       deliveries: this.readDeliveries({
         seq: command.seq ?? null,
         limit: Math.max(1, Math.min(200, command.limit ?? 100)),
+        employeeId: command.employeeId ?? null,
       }),
       sla: { seenSlaSeconds: sla.seenSlaSeconds, autoReassign: sla.autoReassign === 1 },
     };
@@ -3833,8 +3855,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return { seenSlaSeconds: r?.seen_sla_seconds ?? 30, autoReassign: r?.auto_reassign ?? 0 };
   }
 
-  private readDeliveries(filter: { seq?: number | null; limit: number }): RoomDeliveryRecord[] {
-    const sql = `SELECT seq, event_id, employee_id, status, detail, sla_deadline_ms, sla_breached_at_ms, reassigned_to, updated_at FROM message_deliveries WHERE (?1 IS NULL OR seq = ?1) ORDER BY seq DESC, employee_id ASC LIMIT ?2`;
+  private readDeliveries(filter: {
+    seq?: number | null;
+    limit: number;
+    employeeId?: string | null;
+  }): RoomDeliveryRecord[] {
+    const sql = `SELECT seq, event_id, employee_id, status, detail, sla_deadline_ms, sla_breached_at_ms, reassigned_to, updated_at FROM message_deliveries WHERE (?1 IS NULL OR seq = ?1) AND (?3 IS NULL OR employee_id = ?3) ORDER BY seq DESC, employee_id ASC LIMIT ?2`;
     const rows = this.sqlAll<{
       seq: number;
       event_id: string;
@@ -3845,7 +3871,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
       sla_breached_at_ms: number | null;
       reassigned_to: string | null;
       updated_at: string;
-    }>(sql, typeof filter.seq === "number" ? filter.seq : null, filter.limit);
+    }>(
+      sql,
+      typeof filter.seq === "number" ? filter.seq : null,
+      filter.limit,
+      typeof filter.employeeId === "string" && isId(filter.employeeId, "emp")
+        ? filter.employeeId
+        : null,
+    );
     return rows.map((r) => ({
       seq: r.seq,
       eventId: r.event_id,

@@ -4,7 +4,7 @@ import { isGatewayBearerToken, randomHex } from "./gateway-auth";
 import { securityHeaders } from "./http-guard";
 import { extractCookieSessionToken, resolveHttpPrincipalDetails } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
-import { bumped } from "./platform-control";
+import { bumped, resolveCacheNamespace } from "./platform-control";
 import { type AnalyticsEngineDataset, tenantIdFromPath } from "./telemetry";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { getActiveAdminTenantThrottle, type AdminTenantThrottleRow } from "./v9-dpop-merkle-admin2";
@@ -100,22 +100,6 @@ interface PolicySnapshotCacheState {
 
 const policySnapshotCache = new Map<string, PolicySnapshotCacheState>();
 
-function resolveCacheNamespace(env: unknown): string {
-  const rec = env && typeof env === "object" ? (env as Record<string, unknown>) : null;
-  const envName =
-    (typeof rec?.ENV === "string" && rec.ENV.trim()) ||
-    (typeof rec?.ENVIRONMENT === "string" && rec.ENVIRONMENT.trim()) ||
-    "default";
-  const dbName =
-    (typeof rec?.D1_DATABASE_NAME === "string" && rec.D1_DATABASE_NAME.trim()) ||
-    (typeof rec?.DATABASE_NAME === "string" && rec.DATABASE_NAME.trim()) ||
-    (typeof rec?.DB_NAME === "string" && rec.DB_NAME.trim()) ||
-    (typeof rec?.D1_DATABASE_ID === "string" && rec.D1_DATABASE_ID.trim()) ||
-    (typeof rec?.DATABASE_ID === "string" && rec.DATABASE_ID.trim()) ||
-    "DB";
-  return `${envName}:${dbName}`;
-}
-
 /** Immediately invalidates the 30-second in-isolate rate_limit_policies cache. */
 export function clearRateLimitPolicyCache(): void {
   policyCacheGeneration += 1;
@@ -143,7 +127,7 @@ export function clearAdminTenantThrottleCache(orgId?: string): void {
   adminTenantThrottleCache.clear();
 }
 
-async function getCachedActiveAdminTenantThrottle(
+export async function getCachedActiveAdminTenantThrottle(
   db: D1Database,
   orgId: string,
   cacheNamespace: string,
@@ -152,16 +136,24 @@ async function getCachedActiveAdminTenantThrottle(
   const nowIso = new Date(nowMs).toISOString();
   const cacheKey = `${cacheNamespace}\0${orgId}`;
   const cached = adminTenantThrottleCache.get(cacheKey);
-  if (cached && cached.expiresAtMs > nowMs) {
-    if (cached.value && cached.value.expires_at <= nowIso) {
-      adminTenantThrottleCache.delete(cacheKey);
-    } else {
-      return cached.value ? { ...cached.value } : null;
-    }
-  } else if (cached) {
+  if (cached && cached.value && cached.value.expires_at <= nowIso) {
     adminTenantThrottleCache.delete(cacheKey);
+  } else if (cached && cached.expiresAtMs > nowMs) {
+    return cached.value ? { ...cached.value } : null;
   }
-  const active = await getActiveAdminTenantThrottle(db, orgId, nowIso).catch(() => null);
+  const staleActive =
+    cached?.value && cached.value.expires_at > nowIso ? { ...cached.value } : null;
+  let active: AdminTenantThrottleRow | null;
+  try {
+    active = await getActiveAdminTenantThrottle(db, orgId, nowIso);
+  } catch {
+    // Do not cache transient D1 errors as null; retain a still-unexpired prior throttle without
+    // extending expiresAtMs so subsequent requests continue retrying D1.
+    if (!staleActive) {
+      adminTenantThrottleCache.delete(cacheKey);
+    }
+    return staleActive;
+  }
   const snapshot = active ? { ...active } : null;
   if (
     adminTenantThrottleCache.size >= ADMIN_TENANT_THROTTLE_CACHE_MAX_ENTRIES &&

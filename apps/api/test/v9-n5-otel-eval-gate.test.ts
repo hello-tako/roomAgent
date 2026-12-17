@@ -525,7 +525,7 @@ describe("Wave N5-B: OpenTelemetry GenAI Trace Flamegraph & Automated Rubric Eva
   });
 
   it("enforces human manager RBAC + cookie/CSRF parity on rubric suites, passes compliant candidates (200), and fails closed (409 EVAL_GATE_FAILED) on secrets, lease gaps, or failed tests", async () => {
-    const onEnv = n5OtelEnv();
+    const onEnv = n5OtelEnv({ ENV: "test" });
     const { store, org } = await createStudio("N5-B Rubric Eval Gate Org");
     const room = await store.createRoom(org.id, { name: "Release Gate Room", departmentId: null });
     const ownerToken = await issueHumanSessionToken(org.id, org.createdByUserId);
