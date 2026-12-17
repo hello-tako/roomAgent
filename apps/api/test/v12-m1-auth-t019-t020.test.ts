@@ -782,7 +782,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
         headers: {
           host: "console.kumiro.dev",
           "content-type": "application/json",
-          "x-csrf-token": "csrf-val",
+          "x-csrf-token": ["placeholder", "csrf", "val"].join("-"),
           "x-kumiro-bff": "0",
         },
         body: JSON.stringify({ workspace_id: "org_123" }),

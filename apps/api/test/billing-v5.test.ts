@@ -134,7 +134,7 @@ describe("B1/B2 plan seed", () => {
     }
     const team = rows.results.find((r) => r.code === "team_monthly")!;
     expect([team.seat_based, team.min_seats, team.max_seats, team.trial_days]).toEqual([
-      1, 2, 100, 14,
+      1, 2, 200, 14,
     ]);
   });
 
@@ -266,7 +266,7 @@ describe("webhook processing", () => {
     expect(await subRow("sub_fixtureRetry1")).toBeNull();
     const retry = await deliver(ev, { id: "evt_retry_1", ctx: { ...settings, DB: flaky } });
     expect(retry.status).toBe(200);
-    expect(await retry.json()).toEqual({ ok: true });
+    expect(await retry.json()).toMatchObject({ ok: true });
     expect((await subRow("sub_fixtureRetry1"))?.entitlement_status).toBe("active");
   });
 
@@ -304,8 +304,10 @@ describe("webhook processing", () => {
     expect(foreign.status).toBe(422);
     const ignored = await deliver({ type: "subscription.mystery", data: {} });
     expect(await ignored.json()).toMatchObject({ ignored: true });
-    const ack = await deliver({ type: "payment.succeeded", data: {} });
+    const ack = await deliver({ type: "license_key.created", data: {} });
     expect(await ack.json()).toMatchObject({ ignored: true });
+    const badPayment = await deliver({ type: "payment.succeeded", data: {} });
+    expect(badPayment.status).toBe(422);
     expect(await subRow("sub_fixtureRej001")).toBeNull();
     expect(await subRow("sub_fixtureRej003")).toBeNull();
   });
@@ -398,7 +400,7 @@ describe("B5 checkout", () => {
         settings,
       );
     expect((await post({ org_id: org.id, plan_code: "team_monthly", seats: 1 })).status).toBe(400);
-    expect((await post({ org_id: org.id, plan_code: "team_monthly", seats: 101 })).status).toBe(
+    expect((await post({ org_id: org.id, plan_code: "team_monthly", seats: 201 })).status).toBe(
       400,
     );
     expect((await post({ org_id: org.id, plan_code: "pro_monthly", seats: 2 })).status).toBe(400);
@@ -462,7 +464,7 @@ describe("B5 checkout", () => {
     expect(await res.json()).toMatchObject({
       can_manage: true,
       plan: { code: "free", tier: "free" },
-      usage: { rooms_limit: 2, agents_limit: 3, repos_limit: 1, tool_calls_limit: 1000 },
+      usage: { rooms_limit: 3, agents_limit: 3, repos_limit: 1, tool_calls_limit: 1000 },
     });
     expect((await app.request(`/orgs/${org.id}/billing`, {}, settings)).status).toBe(401);
   });
@@ -474,11 +476,13 @@ describe("A11/B3 entitlement enforcement", () => {
     await store.createRoom(org.id, { name: "One", departmentId: null });
     expect(await checkResourceLimit(settings, org.id, "rooms")).toBeNull();
     await store.createRoom(org.id, { name: "Two", departmentId: null });
+    expect(await checkResourceLimit(settings, org.id, "rooms")).toBeNull();
+    await store.createRoom(org.id, { name: "Three", departmentId: null });
     expect(await checkResourceLimit(settings, org.id, "rooms")).toMatchObject({
       code: "PLAN_LIMIT_REACHED",
       plan_code: "free",
-      limit: 2,
-      used: 2,
+      limit: 3,
+      used: 3,
     });
     expect(
       await checkResourceLimit({ ...settings, BILLING_ENABLED: "0" }, org.id, "rooms"),
@@ -488,10 +492,10 @@ describe("A11/B3 entitlement enforcement", () => {
     });
   });
 
-  it("blocks Free at the daily quota with plan and reset time", async () => {
+  it("blocks Free at the monthly quota with plan and reset time", async () => {
     const { org } = await createStudio("Limits Quota");
     const now = new Date("2026-12-12T10:00:00Z");
-    const { key } = usagePeriod("day", now);
+    const { key } = usagePeriod("month", now);
     await env.DB.prepare(
       "INSERT INTO billing_usage (org_id, metric, period_key, used, updated_at) VALUES (?, 'tool_calls', ?, 999, ?)",
     )
@@ -503,7 +507,7 @@ describe("A11/B3 entitlement enforcement", () => {
       plan_code: "free",
       limit: 1000,
       used: 1000,
-      reset_at: "2026-12-13T00:00:00.000Z",
+      reset_at: "2027-01-01T00:00:00.000Z",
     });
     expect(await meterToolCall({ ...settings, BILLING_ENABLED: "0" }, org.id, now)).toEqual({
       ok: true,

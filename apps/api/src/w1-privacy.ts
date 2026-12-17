@@ -1,5 +1,11 @@
 import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import {
+  cancelDodoSubscriptionImmediate,
+  enqueueDomainQueueMessage,
+  isRealUpstreamDodoSubId,
+  type BillingEnv,
+} from "./billing-service";
 import { isGatewayBearerToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
@@ -7,7 +13,7 @@ import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
-type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 500;
+type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 500 | 503;
 
 const RETENTION_DEFAULT_DAYS = 365;
 const MESSAGE_RETENTION_MIN = 7;
@@ -40,9 +46,14 @@ export type OrgDeletionExecutionResult =
     }
   | {
       ok: false;
-      status: 404 | 409;
-      code: "NOT_FOUND" | "DELETION_NOT_SCHEDULED" | "DELETION_COOLING_OFF_ACTIVE";
+      status: 404 | 409 | 503;
+      code:
+        | "NOT_FOUND"
+        | "DELETION_NOT_SCHEDULED"
+        | "DELETION_COOLING_OFF_ACTIVE"
+        | "DODO_CANCEL_FAILED";
       message: string;
+      deletion_status?: "deletion_retry_pending";
     };
 
 /** Returns true only when W1_PRIVACY_LIFECYCLE_ENABLED is set to "1". */
@@ -73,7 +84,18 @@ export async function executeOrgDeletion(
   db: D1Database,
   orgId: string,
   nowMs: number = Date.now(),
-  env?: Partial<Pick<Env, "ORGANIZATION" | "ARTIFACTS">>,
+  env?: Partial<
+    Pick<
+      BillingEnv,
+      | "ORGANIZATION"
+      | "ARTIFACTS"
+      | "DOMAIN_EVENTS"
+      | "ENV"
+      | "DODO_API_BASE"
+      | "DODO_PAYMENTS_API_BASE"
+      | "DODO_PAYMENTS_API_KEY"
+    >
+  >,
 ): Promise<OrgDeletionExecutionResult> {
   if (!isId(orgId, "org")) {
     return {
@@ -129,6 +151,83 @@ export async function executeOrgDeletion(
   }
 
   const nowIso = new Date(nowMs).toISOString();
+
+  // T016: Cancel any active/trialing/past_due Dodo subscription BEFORE deleting the org.
+  // If Dodo fails (5xx / network error), abort deletion and enqueue a retry so a customer
+  // is never billed after deleting their workspace.
+  const activeSubsRes = await db
+    .prepare(
+      `SELECT dodo_subscription_id
+       FROM billing_subscriptions
+       WHERE org_id = ?
+         AND dodo_subscription_id NOT LIKE 'legacy_v2:%'
+         AND (status IN ('trialing', 'active', 'past_due', 'dunning')
+              OR entitlement_status IN ('active', 'grace'))`,
+    )
+    .bind(orgId)
+    .all<{ dodo_subscription_id: string }>();
+
+  const hasDodoApiKey = Boolean(env?.DODO_PAYMENTS_API_KEY?.trim());
+  if (hasDodoApiKey) {
+    for (const row of activeSubsRes.results ?? []) {
+      const subId = row.dodo_subscription_id;
+      if (!isRealUpstreamDodoSubId(subId)) continue;
+      const cancelRes = await cancelDodoSubscriptionImmediate(
+        env,
+        orgId,
+        subId,
+        `org-delete-cancel:${orgId}:${subId}`,
+      );
+      if (!cancelRes.ok) {
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE organizations
+               SET deletion_status = 'deletion_retry_pending', updated_at = ?
+               WHERE id = ?`,
+            )
+            .bind(nowIso, orgId),
+          db
+            .prepare(
+              `UPDATE billing_subscriptions
+               SET dodo_cancel_pending = 1, updated_at = ?
+               WHERE org_id = ?`,
+            )
+            .bind(nowIso, orgId),
+        ]);
+        await enqueueDomainQueueMessage(env, {
+          kind: "v12_dodo_cancel_retry",
+          org_id: orgId,
+          dodo_subscription_id: subId,
+        });
+        console.warn(
+          JSON.stringify({
+            event: "org_deletion.dodo_cancel_failed",
+            org_id: orgId,
+            dodo_subscription_id: subId,
+            status: cancelRes.status,
+          }),
+        );
+        return {
+          ok: false,
+          status: 503,
+          code: "DODO_CANCEL_FAILED",
+          deletion_status: "deletion_retry_pending",
+          message:
+            "Could not cancel active billing subscription before deleting organization; deletion deferred for retry.",
+        };
+      }
+      await db
+        .prepare(
+          `UPDATE billing_subscriptions
+           SET dodo_cancel_pending = 0, updated_at = ?
+           WHERE dodo_subscription_id = ? AND org_id = ?`,
+        )
+        .bind(nowIso, subId, orgId)
+        .run();
+    }
+  }
+
   const kmsShredReceiptSha256 = await sha256Hex(
     JSON.stringify({ event: "org_deletion_kms_shred", org_id: orgId, shredded_at: nowIso }),
   );

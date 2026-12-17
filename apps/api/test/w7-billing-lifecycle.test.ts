@@ -11,7 +11,6 @@ import {
   registerW7MeteringBillingRoutes,
   resolveW7HistoryDays,
   type AppEnv,
-  type W7DodoClient,
 } from "../src/w7-metering-billing";
 import { createStudio, hire, openBrowserSession, organizationStub } from "./helpers";
 
@@ -35,6 +34,7 @@ const ALL_W7_FLAGS_ON: Record<string, string> = {
   DODO_API_BASE: "https://test.dodopayments.com",
   DODO_PAYMENTS_API_KEY: "placeholder_dodo_test_api_key_0001",
   DODO_PAYMENTS_WEBHOOK_KEY: PLACEHOLDER_WEBHOOK_SECRET,
+  WEB_ORIGIN: "https://console.example.test",
   DODO_PRODUCT_PRO_MONTHLY: "pdt_placeholderW7ProMonthly",
   DODO_PRODUCT_PRO_YEARLY: "pdt_placeholderW7ProYearly",
   DODO_PRODUCT_TEAM_MONTHLY: "pdt_placeholderW7TeamMonthly",
@@ -57,26 +57,43 @@ function w7Env(overrides: Record<string, string | undefined> = {}): Env {
   return base as unknown as Env;
 }
 
-function createDefaultMockDodoClient(): W7DodoClient {
-  return {
-    async syncSubscription({ action, dodoSubscriptionId }) {
-      const id =
-        dodoSubscriptionId ?? `sub_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      return {
-        dodo_subscription_id: id,
-        dodo_invoice_id: `pay_${action}_${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`,
-      };
-    },
-    async cancelSubscription() {},
-    async refundPayment() {
-      return { dodo_refund_id: `dref_${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}` };
-    },
+function createDefaultMockDodoFetcher(
+  onCall?: (info: { url: string; method: string; body: Record<string, unknown> | null }) => void,
+): typeof fetch {
+  let seq = 0;
+  return async (input, init) => {
+    const url =
+      typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
+    const method = init?.method ?? "GET";
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+    onCall?.({ url, method, body });
+    if (url.endsWith("/checkouts")) {
+      seq += 1;
+      const sid = `cks_w7_mock_${seq}`;
+      return new Response(
+        JSON.stringify({
+          session_id: sid,
+          checkout_url: `https://test.checkout.dodopayments.com/session/${sid}`,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/change-plan")) {
+      return new Response(JSON.stringify({ status: "accepted" }), { status: 202 });
+    }
+    if (url.endsWith("/refunds")) {
+      seq += 1;
+      return new Response(JSON.stringify({ refund_id: `dref_w7_mock_${seq}` }), { status: 200 });
+    }
+    if (method === "PATCH") {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: "unexpected_dodo_path" }), { status: 404 });
   };
 }
 
 function createW7TestApp(
-  dodoClient?: W7DodoClient,
-  extra: { fetcher?: typeof fetch; disableDefaultClient?: boolean } = {},
+  extra: { fetcher?: typeof fetch; disableDefaultFetcher?: boolean } = {},
 ): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   app.use("*", async (c, next) => {
@@ -88,13 +105,10 @@ function createW7TestApp(
     c.set("requestId", requestId);
     await next();
   });
-  const effectiveClient = extra.disableDefaultClient
-    ? dodoClient
-    : (dodoClient ?? createDefaultMockDodoClient());
-  registerW7MeteringBillingRoutes(app, {
-    ...(effectiveClient ? { dodoClient: effectiveClient } : {}),
-    ...(extra.fetcher ? { fetcher: extra.fetcher } : {}),
-  });
+  const fetcher = extra.disableDefaultFetcher
+    ? extra.fetcher
+    : (extra.fetcher ?? createDefaultMockDodoFetcher());
+  registerW7MeteringBillingRoutes(app, fetcher ? { fetcher } : {});
   return app;
 }
 
@@ -353,30 +367,35 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(rec2!.recorded_ledger.length).toBe(2);
   });
 
-  it("W7-2 E2E: trial -> paid Team monthly (2 seats $40) -> yearly -> +1 seat ($600) -> payment.failed dunning -> replay ignored -> payment.succeeded -> cancel -> 14d 100% refund", async () => {
+  it("W7-2 E2E: trial -> paid Team monthly (2 seats $40) -> yearly -> +1 seat ($600) -> payment.failed past_due -> replay ignored -> payment.succeeded -> cancel -> 14d 100% refund", async () => {
     const { org } = await createStudio("W7 Lifecycle E2E Org");
     const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
     const dodoCalls: string[] = [];
     const app = createW7TestApp({
-      syncSubscription: async (input) => {
+      fetcher: createDefaultMockDodoFetcher(({ url, method, body }) => {
+        const path = new URL(url).pathname;
         dodoCalls.push(
-          `sync:${input.action}:${input.planCode}:${input.billingInterval}:${input.seatQuantity}:${input.amountCents}`,
+          `${method} ${path}${body?.cancel_at_next_billing_date === true ? ":eop" : ""}`,
         );
-        return { dodo_subscription_id: `sub_sim_${org.id.slice(-8)}` };
-      },
-      cancelSubscription: async (input) => {
-        dodoCalls.push(`cancel:${input.immediate}`);
-      },
-      refundPayment: async (input) => {
-        dodoCalls.push(`refund:${input.amountCents}`);
-        return { dodo_refund_id: "ref_sim_001" };
-      },
+      }),
     });
     const testEnv = w7Env();
 
-    // 0. Public plan catalog keeps standard pricing only
+    // 0. Public plan catalog derives from canonical packages/domain/src/plans.ts
     const initialGet = await apiJson<{
-      available_plans: Array<{ plan_code: string; monthly_cents: number; yearly_cents: number }>;
+      available_plans: Array<{
+        plan_code: string;
+        monthly_cents: number;
+        yearly_cents: number;
+        min_seats: number;
+        max_seats: number;
+        limits: {
+          rooms: number | null;
+          rooms_per_seat: boolean;
+          packs: number | null;
+          integrations: number | null;
+        };
+      }>;
       dodo: { host: string; mode: string };
       subscription: { status: string; plan_code: string };
     }>(app, testEnv, "GET", `/orgs/${org.id}/billing/v2`, ownerToken);
@@ -388,37 +407,49 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       "pro",
       "team",
     ]);
-    expect(initialGet.data.available_plans.find((p) => p.plan_code === "pro")?.monthly_cents).toBe(
-      800,
-    );
-    expect(initialGet.data.available_plans.find((p) => p.plan_code === "team")?.monthly_cents).toBe(
-      2000,
-    );
+    const proPlan = initialGet.data.available_plans.find((p) => p.plan_code === "pro")!;
+    const teamPlan = initialGet.data.available_plans.find((p) => p.plan_code === "team")!;
+    expect(proPlan.monthly_cents).toBe(800);
+    expect(proPlan.limits.packs).toBe(4);
+    expect(proPlan.limits.integrations).toBe(10);
+    expect(teamPlan.monthly_cents).toBe(2000);
+    expect(teamPlan.min_seats).toBe(2);
+    expect(teamPlan.max_seats).toBe(200);
+    expect(teamPlan.limits.rooms).toBe(50);
+    expect(teamPlan.limits.rooms_per_seat).toBe(true);
 
-    // 1. Start 14-day trial
+    // 1. Start 14-day trial via unified POST /checkouts + signed webhook (never local NULL trial)
     const trialRes = await apiJson<{
-      subscription: {
-        status: string;
-        plan_code: string;
-        trial_started_at: string;
-        trial_ends_at: string;
-      };
-      invoice: { amount_cents: number; status: string; currency: string };
+      status: string;
+      checkout_url: string | null;
+      session_id: string | null;
+      invoice: null;
     }>(app, testEnv, "POST", `/orgs/${org.id}/billing/v2/trial`, ownerToken, {
       plan_code: "team",
       billing_interval: "monthly",
       seat_quantity: 2,
     });
-    expect(trialRes.status).toBe(201);
-    expect(trialRes.data.subscription.status).toBe("trialing");
-    expect(trialRes.data.invoice.amount_cents).toBe(0);
-    expect(trialRes.data.invoice.currency).toBe("USD");
-    const trialDurationDays = Math.round(
-      (Date.parse(trialRes.data.subscription.trial_ends_at) -
-        Date.parse(trialRes.data.subscription.trial_started_at)) /
-        86_400_000,
-    );
-    expect(trialDurationDays).toBe(14);
+    expect(trialRes.status).toBe(202);
+    expect(trialRes.data.checkout_url).toContain("dodopayments.com");
+    expect(trialRes.data.invoice).toBeNull();
+
+    const simSubId = `sub_sim_${org.id.slice(-8)}`;
+    const trialEndIso = new Date(Date.now() + 14 * 86_400_000).toISOString();
+    const trialWh = await deliverV2Webhook(app, testEnv, {
+      type: "subscription.active",
+      data: {
+        subscription_id: simSubId,
+        product_id: "pdt_placeholderW7TeamMonthly",
+        status: "trialing",
+        quantity: 2,
+        trial_end: trialEndIso,
+        next_billing_date: trialEndIso,
+        customer: { customer_id: "cus_w7_e2e_01" },
+        metadata: { org_id: org.id },
+      },
+    });
+    expect(trialWh.status).toBe(200);
+    expect(trialWh.data.status).toBe("trialing");
 
     // Second trial must fail with 409 TRIAL_ALREADY_USED
     const trialDup = await apiJson<{ error: { code: string } }>(
@@ -432,36 +463,20 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(trialDup.status).toBe(409);
     expect(trialDup.data.error.code).toBe("TRIAL_ALREADY_USED");
 
-    // 2. Convert trial -> paid Team monthly * 2 seats ($20/seat/mo * 2 = 4000 cents) via pending sync + signed webhook
-    const simSubId = `sub_sim_${org.id.slice(-8)}`;
-    const subActivate = await apiJson<{
-      status: string;
-      subscription: { status: string };
-      invoice: null;
-      amount_cents: number;
-    }>(app, testEnv, "POST", `/orgs/${org.id}/billing/v2/subscription`, ownerToken, {
-      plan_code: "team",
-      billing_interval: "monthly",
-      seat_quantity: 2,
-      action: "activate",
-    });
-    expect(subActivate.status).toBe(202);
-    expect(subActivate.data.status).toBe("pending");
-    expect(subActivate.data.amount_cents).toBe(4000);
-    expect(subActivate.data.invoice).toBeNull();
-
-    const actWh = await deliverV2Webhook(app, testEnv, {
-      type: "subscription.active",
+    // 2. Payment succeeds -> converts trialing -> active and records invoice ($40)
+    const pay1Wh = await deliverV2Webhook(app, testEnv, {
+      type: "payment.succeeded",
       data: {
         subscription_id: simSubId,
-        product_id: "pdt_placeholderW7TeamMonthly",
-        quantity: 2,
         payment_id: "pay_w7_e2e_1",
-        amount_cents: 4000,
+        total_amount: 4000,
+        tax: 0,
+        currency: "USD",
         metadata: { org_id: org.id },
       },
     });
-    expect(actWh.status).toBe(200);
+    expect(pay1Wh.status).toBe(200);
+    expect(pay1Wh.data.status).toBe("active");
 
     // 3. Switch interval to yearly ($200/seat/yr * 2 = 40000 cents)
     const switchYearly = await apiJson<{
@@ -482,8 +497,6 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
         subscription_id: simSubId,
         product_id: "pdt_placeholderW7TeamYearly",
         quantity: 2,
-        payment_id: "pay_w7_e2e_2",
-        amount_cents: 40000,
         metadata: { org_id: org.id },
       },
     });
@@ -508,12 +521,22 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
         subscription_id: simSubId,
         product_id: "pdt_placeholderW7TeamYearly",
         quantity: 3,
-        payment_id: "pay_w7_e2e_3",
-        amount_cents: 60000,
         metadata: { org_id: org.id },
       },
     });
     expect(seatWh.status).toBe(200);
+
+    const pay3Wh = await deliverV2Webhook(app, testEnv, {
+      type: "payment.succeeded",
+      data: {
+        subscription_id: simSubId,
+        payment_id: "pay_w7_e2e_3",
+        total_amount: 60000,
+        currency: "USD",
+        metadata: { org_id: org.id },
+      },
+    });
+    expect(pay3Wh.status).toBe(200);
 
     const seatBilling = await apiJson<{
       invoices: Array<{ id: string; dodo_invoice_id: string | null; amount_cents: number }>;
@@ -523,24 +546,24 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     );
     expect(addSeatInvoice?.amount_cents).toBe(60000);
 
-    // 5. Failed payment webhook -> dunning (grace preserves team entitlement!)
+    // 5. Failed payment webhook -> past_due (grace preserves team entitlement!)
     const failEvent = await deliverV2Webhook(
       app,
       testEnv,
       {
         type: "payment.failed",
         data: {
-          subscription_id: `sub_sim_${org.id.slice(-8)}`,
+          subscription_id: simSubId,
+          payment_id: "pay_w7_e2e_fail_1",
           metadata: { org_id: org.id },
         },
       },
       { id: "evt_w7_fail_001" },
     );
     expect(failEvent.status).toBe(200);
-    expect(failEvent.data.status).toBe("dunning");
+    expect(failEvent.data.status).toBe("past_due");
     expect(failEvent.data.dunning_attempt).toBe(1);
 
-    // Verify grace window preserves team limits during dunning
     const dunningEnt = await evaluateW7ResourceCreation(testEnv, org.id, "rooms");
     expect(dunningEnt.allow).toBe(true);
     expect(dunningEnt.current_plan).toBe("team");
@@ -552,7 +575,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       {
         type: "payment.failed",
         data: {
-          subscription_id: `sub_sim_${org.id.slice(-8)}`,
+          subscription_id: simSubId,
+          payment_id: "pay_w7_e2e_fail_1",
           metadata: { org_id: org.id },
         },
       },
@@ -564,18 +588,18 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       subscription: { dunning_attempt: number; status: string };
     }>(app, testEnv, "GET", `/orgs/${org.id}/billing/v2`, ownerToken);
     expect(afterReplay.data.subscription.dunning_attempt).toBe(1);
-    expect(afterReplay.data.subscription.status).toBe("dunning");
+    expect(afterReplay.data.subscription.status).toBe("past_due");
 
-    // 7. Payment succeeded webhook -> recovers from dunning back to active
+    // 7. Payment succeeded webhook -> recovers from past_due back to active
     const recoverEvent = await deliverV2Webhook(
       app,
       testEnv,
       {
         type: "payment.succeeded",
         data: {
-          subscription_id: `sub_sim_${org.id.slice(-8)}`,
+          subscription_id: simSubId,
           payment_id: "pay_w7_e2e_3",
-          amount_cents: 60000,
+          total_amount: 60000,
           metadata: { org_id: org.id },
         },
       },
@@ -585,7 +609,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(recoverEvent.data.status).toBe("active");
     expect(recoverEvent.data.recovered_from_dunning).toBe(true);
 
-    // 8. Cancel subscription -> falls back to free limits
+    // 8. Immediate cancel subscription -> status 'canceled'
     const cancelRes = await apiJson<{ subscription: { status: string } }>(
       app,
       testEnv,
@@ -595,7 +619,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       { immediate: true, reason: "Testing 14-day refund flow" },
     );
     expect(cancelRes.status).toBe(200);
-    expect(cancelRes.data.subscription.status).toBe("cancelled");
+    expect(cancelRes.data.subscription.status).toBe("canceled");
 
     // 9. 14-day 100% refund -> refunds 100% of 60000c paid invoice
     const refundRes = await apiJson<{
@@ -615,12 +639,11 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(refundRes.data.invoice.refunded_cents).toBe(60000);
 
     expect(dodoCalls).toEqual([
-      "sync:trial_start:team:monthly:2:0",
-      "sync:activate:team:monthly:2:4000",
-      "sync:change_interval:team:yearly:2:40000",
-      "sync:update_seats:team:yearly:3:60000",
-      "cancel:true",
-      "refund:60000",
+      "POST /checkouts",
+      `POST /subscriptions/${simSubId}/change-plan`,
+      `POST /subscriptions/${simSubId}/change-plan`,
+      `PATCH /subscriptions/${simSubId}`,
+      "POST /refunds",
     ]);
   });
 
@@ -629,9 +652,9 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
     const app = createW7TestApp();
     const testEnv = w7Env();
+    const subId = `sub_w7_edge_${org.id.slice(-8)}`;
 
-    // Request Pro monthly ($8 = 800c) -> pending until signed webhook
-    const subRes = await apiJson<{ amount_cents: number; dodo_subscription_id: string }>(
+    const subRes = await apiJson<{ amount_cents: number; checkout_url: string | null }>(
       app,
       testEnv,
       "POST",
@@ -641,24 +664,30 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     );
     expect(subRes.status).toBe(202);
     expect(subRes.data.amount_cents).toBe(800);
+    expect(subRes.data.checkout_url).toContain("dodopayments.com");
 
     await deliverV2Webhook(app, testEnv, {
       type: "subscription.active",
       data: {
-        subscription_id: subRes.data.dodo_subscription_id,
+        subscription_id: subId,
         product_id: "pdt_placeholderW7ProMonthly",
+        metadata: { org_id: org.id },
+      },
+    });
+    await deliverV2Webhook(app, testEnv, {
+      type: "payment.succeeded",
+      data: {
+        subscription_id: subId,
         payment_id: "pay_w7_edge_1",
+        total_amount: 800,
         metadata: { org_id: org.id },
       },
     });
 
-    // Backdate paid_started_at & refundable_until by 15 days
+    // Backdate first_paid_at by 15 days on unified billing_subscriptions
     const past15d = new Date(Date.now() - 15 * 86_400_000).toISOString();
-    const expired1d = new Date(Date.now() - 1 * 86_400_000).toISOString();
-    await env.DB.prepare(
-      `UPDATE w7_billing_subscriptions_v2 SET paid_started_at = ?, refundable_until = ? WHERE org_id = ?`,
-    )
-      .bind(past15d, expired1d, org.id)
+    await env.DB.prepare(`UPDATE billing_subscriptions SET first_paid_at = ? WHERE org_id = ?`)
+      .bind(past15d, org.id)
       .run();
 
     const refundExpired = await apiJson<{ error: { code: string } }>(
@@ -786,10 +815,9 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     const extWh = await deliverV2Webhook(app, extEnv, {
       type: "subscription.active",
       data: {
-        subscription_id: extOk.data.dodo_subscription_id,
+        subscription_id: `sub_ext_biz_${org.id.slice(-8)}`,
         product_id: "pdt_placeholderW7BusinessMonthly",
         quantity: 2,
-        payment_id: "pay_w7_ext_biz_1",
         metadata: { org_id: org.id },
       },
     });
@@ -824,9 +852,10 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     const testEnv = w7Env();
     const nowIso = new Date().toISOString();
 
-    // Free plan limits: 2 rooms / 3 agents / 7d history / 2 packs / 1 integration
+    // Free plan limits (canonical plans.ts): 3 rooms / 3 agents / 14d history / 2 packs / 2 integrations
     const r1 = await store.createRoom(org.id, { name: "Room 1", departmentId: null });
     const r2 = await store.createRoom(org.id, { name: "Room 2", departmentId: null });
+    await store.createRoom(org.id, { name: "Room 3", departmentId: null });
     await hire(store, org.id, "Agent 1");
     await hire(store, org.id, "Agent 2");
     await hire(store, org.id, "Agent 3");
@@ -873,6 +902,19 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
         nowIso,
       ),
       env.DB.prepare(
+        `INSERT INTO w5_tool_connectors (
+           id, org_id, room_id, provider, mode, target_ref, secret_enc, secret_hint,
+           config_json, status, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, 'figma', 'read_only', 'kumiro/file', 'enc_placeholder', '...8888', '{}', 'active', ?, ?, ?)`,
+      ).bind(
+        `tcon_${crypto.randomUUID().replaceAll("-", "")}`,
+        org.id,
+        r2.id,
+        org.createdByUserId,
+        nowIso,
+        nowIso,
+      ),
+      env.DB.prepare(
         `INSERT INTO tasks (
            id, org_id, title, objective, state, creator_type, creator_id, room_id,
            handoff_count, human_review_required, version, created_at, updated_at
@@ -896,11 +938,11 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(summary.status).toBe(200);
     expect(summary.data.effective_plan).toBe("free");
     expect(summary.data.limits).toEqual({
-      rooms: 2,
+      rooms: 3,
       agents: 3,
-      history_days: 7,
+      history_days: 14,
       packs: 2,
-      integrations: 1,
+      integrations: 2,
     });
     expect(summary.data.can_create).toEqual({
       rooms: false,
@@ -912,10 +954,10 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
 
     // Every new resource creation at quota returns 402 UPGRADE_REQUIRED
     for (const [resource, expectedLimit] of [
-      ["rooms", 2],
+      ["rooms", 3],
       ["agents", 3],
       ["packs", 2],
-      ["integrations", 1],
+      ["integrations", 2],
     ] as const) {
       const checkRes = await apiJson<{
         code: string;
@@ -967,7 +1009,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(crossTenant).toEqual({ allow: false, reason: "NOT_FOUND" });
 
     // Upgrade to Pro unlocks room creation (10 rooms / 10 agents / 90d / 8 packs / 5 integrations) once webhook activates
-    const upgradePro = await apiJson<{ dodo_subscription_id: string }>(
+    const w73SubId = `sub_w73_${org.id.slice(-8)}`;
+    const upgradePro = await apiJson<{ checkout_url: string | null }>(
       app,
       testEnv,
       "POST",
@@ -979,9 +1022,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     await deliverV2Webhook(app, testEnv, {
       type: "subscription.active",
       data: {
-        subscription_id: upgradePro.data.dodo_subscription_id,
+        subscription_id: w73SubId,
         product_id: "pdt_placeholderW7ProMonthly",
-        payment_id: "pay_w73_pro_1",
         metadata: { org_id: org.id },
       },
     });
@@ -993,7 +1035,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       expect(roomAfterUpgrade.limit).toBe(10);
     }
 
-    // Upgrade to Team with 2 seats -> 50 agents (25 * 2), unlimited rooms/packs/integrations
+    // Upgrade to Team with 2 seats -> 50 agents (25 * 2), 100 rooms (50 * 2), unlimited packs/integrations
     const upgradeTeam = await apiJson<{ dodo_subscription_id: string }>(
       app,
       testEnv,
@@ -1006,10 +1048,9 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     await deliverV2Webhook(app, testEnv, {
       type: "subscription.plan_changed",
       data: {
-        subscription_id: upgradePro.data.dodo_subscription_id,
+        subscription_id: w73SubId,
         product_id: "pdt_placeholderW7TeamMonthly",
         quantity: 2,
-        payment_id: "pay_w73_team_2",
         metadata: { org_id: org.id },
       },
     });
@@ -1027,7 +1068,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(teamSummary.status).toBe(200);
     expect(teamSummary.data.effective_plan).toBe("team");
     expect(teamSummary.data.limits).toEqual({
-      rooms: null,
+      rooms: 100,
       agents: 50,
       history_days: 365,
       packs: null,
@@ -1050,8 +1091,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     });
     const memberToken = await issueHumanToken(org.id, memberUser.id);
 
-    // 1. Fail closed 503 DODO_PROVIDER_UNCONFIGURED when no dodoClient and no API key configured
-    const unconfiguredApp = createW7TestApp(undefined, { disableDefaultClient: true });
+    // 1. Fail closed 503 BILLING_PROVIDER_UNCONFIGURED when API key is missing
+    const unconfiguredApp = createW7TestApp({ disableDefaultFetcher: true });
     const unconfiguredEnv = w7Env({ DODO_PAYMENTS_API_KEY: undefined });
     const noProviderRes = await apiJson<{ error: { code: string } }>(
       unconfiguredApp,
@@ -1062,9 +1103,9 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       { plan_code: "pro", billing_interval: "monthly" },
     );
     expect(noProviderRes.status).toBe(503);
-    expect(noProviderRes.data.error.code).toBe("DODO_PROVIDER_UNCONFIGURED");
+    expect(noProviderRes.data.error.code).toBe("BILLING_PROVIDER_UNCONFIGURED");
 
-    // 2. Real Dodo HTTP adapter uses fetcher + product env, prevents caller dodo_subscription_id spoofing, rolls back failed refund, and deduplicates double refund
+    // 2. Unified checkout uses POST /checkouts (never POST /subscriptions), prevents caller spoofing, rolls back failed refund, and deduplicates double refund
     const httpCalls: Array<{ url: string; method?: string; body: unknown }> = [];
     let failNextRefund = false;
     let subSeq = 0;
@@ -1085,14 +1126,14 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       subSeq += 1;
       return new Response(
         JSON.stringify({
-          subscription_id: `sub_http_verified_${subSeq}`,
-          invoice_id: `dinv_http_${subSeq}`,
+          session_id: `cks_http_${subSeq}`,
+          checkout_url: `https://test.checkout.dodopayments.com/session/cks_http_${subSeq}`,
         }),
         { status: 200 },
       );
     };
-    const httpApp = createW7TestApp(undefined, {
-      disableDefaultClient: true,
+    const httpApp = createW7TestApp({
+      disableDefaultFetcher: true,
       fetcher: mockFetcher,
     });
     const httpEnv = w7Env({
@@ -1101,7 +1142,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
 
     const httpSub = await apiJson<{
       status: string;
-      subscription: { dodo_subscription_id: string };
+      checkout_url: string | null;
+      subscription: { dodo_subscription_id: string | null };
       invoice: null;
     }>(httpApp, httpEnv, "POST", `/orgs/${org.id}/billing/v2/subscription`, ownerToken, {
       plan_code: "pro",
@@ -1109,20 +1151,32 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       dodo_subscription_id: "sub_caller_spoofed",
     });
     expect(httpSub.status).toBe(202);
-    expect(httpSub.data.subscription.dodo_subscription_id).toBe("sub_http_verified_1");
-    expect(httpCalls[0]?.url).toBe("https://test.dodopayments.com/subscriptions");
+    expect(httpSub.data.subscription.dodo_subscription_id).toBeNull();
+    expect(httpSub.data.checkout_url).toBe(
+      "https://test.checkout.dodopayments.com/session/cks_http_1",
+    );
+    expect(httpCalls[0]?.url).toBe("https://test.dodopayments.com/checkouts");
 
-    // Activate via signed webhook so paid invoice exists for refund testing
+    // Activate via signed webhooks so paid invoice with dodo_payment_id exists for refund testing
     const httpActWh = await deliverV2Webhook(httpApp, httpEnv, {
       type: "subscription.active",
       data: {
         subscription_id: "sub_http_verified_1",
         product_id: "pdt_placeholderProMonthly1",
-        payment_id: "pay_http_1",
         metadata: { org_id: org.id },
       },
     });
     expect(httpActWh.status).toBe(200);
+    const httpPayWh = await deliverV2Webhook(httpApp, httpEnv, {
+      type: "payment.succeeded",
+      data: {
+        subscription_id: "sub_http_verified_1",
+        payment_id: "pay_http_1",
+        total_amount: 800,
+        metadata: { org_id: org.id },
+      },
+    });
+    expect(httpPayWh.status).toBe(200);
     const httpBilling = await apiJson<{ invoices: Array<{ id: string }> }>(
       httpApp,
       httpEnv,
@@ -1179,7 +1233,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(mismatchWh.status).toBe(422);
     expect(mismatchWh.data).toMatchObject({ error: { code: "ORG_SUBSCRIPTION_MISMATCH" } });
 
-    // Unmapped product_id is logged and ignored with 200 without changing plan (R14-4)
+    // Unmapped product_id is rejected 422 UNKNOWN_PRODUCT_ID without changing plan (never swallowed 200)
     const productMismatchWh = await deliverV2Webhook(httpApp, httpEnv, {
       type: "subscription.active",
       data: {
@@ -1188,19 +1242,39 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
         metadata: { org_id: org.id, plan_code: "pro" },
       },
     });
-    expect(productMismatchWh.status).toBe(200);
-    expect(productMismatchWh.data.ignored).toBe(true);
+    expect(productMismatchWh.status).toBe(422);
+    expect(productMismatchWh.data).toMatchObject({ error: { code: "UNKNOWN_PRODUCT_ID" } });
 
-    // 4. Atomic trial concurrency prevents double trial activation / duplicate trialing invoice
-    const [t1, t2] = await Promise.all([
-      apiJson(httpApp, httpEnv, "POST", `/orgs/${otherOrg.id}/billing/v2/trial`, otherOwnerToken, {
-        plan_code: "pro",
-      }),
-      apiJson(httpApp, httpEnv, "POST", `/orgs/${otherOrg.id}/billing/v2/trial`, otherOwnerToken, {
-        plan_code: "pro",
-      }),
-    ]);
-    expect([t1.status, t2.status].sort((a, b) => a - b)).toEqual([201, 409]);
+    // 4. Trial checkout creates hosted checkout sessions; once webhook marks trial_used_at, second trial returns 409
+    const t1 = await apiJson<{ checkout_url: string }>(
+      httpApp,
+      httpEnv,
+      "POST",
+      `/orgs/${otherOrg.id}/billing/v2/trial`,
+      otherOwnerToken,
+      { plan_code: "pro" },
+    );
+    expect(t1.status).toBe(202);
+    expect(t1.data.checkout_url).toContain("dodopayments.com");
+    await deliverV2Webhook(httpApp, httpEnv, {
+      type: "subscription.active",
+      data: {
+        subscription_id: "sub_other_trial_1",
+        product_id: "pdt_placeholderProMonthly1",
+        status: "trialing",
+        trial_end: new Date(Date.now() + 14 * 86_400_000).toISOString(),
+        metadata: { org_id: otherOrg.id },
+      },
+    });
+    const t2 = await apiJson(
+      httpApp,
+      httpEnv,
+      "POST",
+      `/orgs/${otherOrg.id}/billing/v2/trial`,
+      otherOwnerToken,
+      { plan_code: "pro" },
+    );
+    expect(t2.status).toBe(409);
 
     // 5. allowInFlightWorkCompletion returns NOT_FOUND for non-existent & completed tasks; /check rejects non-task in_flight
     const missingTask = await allowInFlightWorkCompletion(
@@ -1274,21 +1348,27 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     }
   });
 
-  it("HIGH #2: createHttpDodoClient first-time POST /subscriptions without fake sub_*, omitted subscription_id 502, 5s timeout 502, offline trial NULL sub_id, and webhook sub replacement after trial/cancel/refund/free", async () => {
+  it("HIGH #2: first-time checkout hits POST /checkouts (never /subscriptions), omitted subscription_id on change-plan returns 202, missing API key blocks offline trial 503, downgrade-to-free schedules period end, and timeout returns 502", async () => {
     const { org } = await createStudio("W7 Dodo HTTP Audit Org");
     const { org: offlineOrg } = await createStudio("W7 Offline Trial Org");
     const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
     const offlineOwnerAuth = await issueHumanToken(offlineOrg.id, offlineOrg.createdByUserId);
 
-    const seenCalls: Array<{ url: string; method: string; redirect?: RequestInit["redirect"] }> =
-      [];
-    let mode: "ok_create" | "ok_change" | "omit_sub_id" | "hang" | "resub" = "ok_create";
+    const seenCalls: Array<{
+      url: string;
+      method: string;
+      redirect?: RequestInit["redirect"];
+      body?: Record<string, unknown> | null;
+    }> = [];
+    let mode: "ok" | "omit_sub_id" | "hang" = "ok";
+    let cksSeq = 0;
 
     const auditFetcher: typeof fetch = async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
       const method = init?.method ?? "GET";
-      seenCalls.push({ url, method, redirect: init?.redirect });
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+      seenCalls.push({ url, method, redirect: init?.redirect, body });
 
       if (mode === "hang") {
         return await new Promise<Response>((_resolve, reject) => {
@@ -1298,34 +1378,31 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
         });
       }
       if (method === "PATCH") {
-        return new Response(JSON.stringify({ status: "cancelled" }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
       if (url.endsWith("/refunds")) {
         return new Response(JSON.stringify({ refund_id: "dref_audit_1" }), { status: 200 });
       }
-      if (mode === "omit_sub_id") {
-        return new Response(JSON.stringify({ invoice_id: "dinv_missing_sub" }), { status: 200 });
+      if (url.endsWith("/change-plan")) {
+        if (mode === "omit_sub_id") {
+          return new Response(JSON.stringify({ invoice_id: "dinv_missing_sub" }), { status: 202 });
+        }
+        return new Response(JSON.stringify({ subscription_id: "sub_real_dodo_001" }), {
+          status: 200,
+        });
       }
-      if (mode === "ok_change") {
-        return new Response(
-          JSON.stringify({ subscription_id: "sub_real_dodo_001", invoice_id: "dinv_change_001" }),
-          { status: 200 },
-        );
-      }
-      if (mode === "resub") {
-        return new Response(
-          JSON.stringify({ subscription_id: "sub_real_dodo_002", invoice_id: "dinv_resub_002" }),
-          { status: 200 },
-        );
-      }
+      cksSeq += 1;
       return new Response(
-        JSON.stringify({ subscription_id: "sub_real_dodo_001", invoice_id: "dinv_create_001" }),
+        JSON.stringify({
+          session_id: `cks_audit_${cksSeq}`,
+          checkout_url: `https://test.checkout.dodopayments.com/session/cks_audit_${cksSeq}`,
+        }),
         { status: 200 },
       );
     };
 
-    const httpApp = createW7TestApp(undefined, {
-      disableDefaultClient: true,
+    const httpApp = createW7TestApp({
+      disableDefaultFetcher: true,
       fetcher: auditFetcher,
     });
     const httpEnv = w7Env({
@@ -1333,35 +1410,22 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       DODO_PRODUCT_TEAM_MONTHLY: "pdt_placeholderTeamMonthlyA",
     });
 
-    // 1. Offline trial (no Dodo API key and no injected dodoClient) writes dodo_subscription_id = NULL, never fake sub_<hex>
+    // 1. Missing API key fails closed 503 BILLING_PROVIDER_UNCONFIGURED (never fake local trial)
     const offlineEnv = w7Env({ DODO_PAYMENTS_API_KEY: undefined });
-    const offlineTrial = await apiJson<{
-      subscription: { status: string; dodo_subscription_id: string | null };
-    }>(httpApp, offlineEnv, "POST", `/orgs/${offlineOrg.id}/billing/v2/trial`, offlineOwnerAuth, {
-      plan_code: "pro",
-    });
-    expect(offlineTrial.status).toBe(201);
-    expect(offlineTrial.data.subscription.status).toBe("trialing");
-    expect(offlineTrial.data.subscription.dodo_subscription_id).toBeNull();
+    const offlineTrial = await apiJson<{ error: { code: string } }>(
+      httpApp,
+      offlineEnv,
+      "POST",
+      `/orgs/${offlineOrg.id}/billing/v2/trial`,
+      offlineOwnerAuth,
+      { plan_code: "pro" },
+    );
+    expect(offlineTrial.status).toBe(503);
+    expect(offlineTrial.data.error.code).toBe("BILLING_PROVIDER_UNCONFIGURED");
 
-    // Future paid webhook after trial replaces NULL dodo_subscription_id cleanly
-    const trialConvertWh = await deliverV2Webhook(httpApp, httpEnv, {
-      type: "subscription.active",
-      data: {
-        subscription_id: "sub_after_trial_wh_1",
-        product_id: "pdt_placeholderProMonthlyA",
-        metadata: { org_id: offlineOrg.id, plan_code: "pro", billing_interval: "monthly" },
-      },
-    });
-    expect(trialConvertWh.status).toBe(200);
-    const afterTrialWhGet = await apiJson<{
-      subscription: { status: string; dodo_subscription_id: string | null };
-    }>(httpApp, httpEnv, "GET", `/orgs/${offlineOrg.id}/billing/v2`, offlineOwnerAuth);
-    expect(afterTrialWhGet.data.subscription.status).toBe("active");
-    expect(afterTrialWhGet.data.subscription.dodo_subscription_id).toBe("sub_after_trial_wh_1");
-
-    // 2. First-time upgrade from free WITH action="change_plan" (web UI pattern) hits POST /subscriptions (NOT /change-plan!)
+    // 2. First-time upgrade from free hits POST /checkouts (NOT /subscriptions!)
     const firstUpgrade = await apiJson<{
+      checkout_url: string | null;
       subscription: { status: string; dodo_subscription_id: string | null };
     }>(httpApp, httpEnv, "POST", `/orgs/${org.id}/billing/v2/subscription`, ownerAuth, {
       plan_code: "pro",
@@ -1369,28 +1433,28 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       action: "change_plan",
     });
     expect(firstUpgrade.status).toBe(202);
-    expect(firstUpgrade.data.subscription.dodo_subscription_id).toBe("sub_real_dodo_001");
-    expect(seenCalls[0]).toEqual({
-      url: "https://test.dodopayments.com/subscriptions",
+    expect(firstUpgrade.data.checkout_url).toContain("dodopayments.com");
+    expect(seenCalls[0]).toMatchObject({
+      url: "https://test.dodopayments.com/checkouts",
       method: "POST",
       redirect: "manual",
     });
 
+    const periodEnd = new Date(Date.now() + 30 * 86_400_000).toISOString();
     await deliverV2Webhook(httpApp, httpEnv, {
       type: "subscription.active",
       data: {
         subscription_id: "sub_real_dodo_001",
         product_id: "pdt_placeholderProMonthlyA",
-        payment_id: "pay_high2_create_1",
+        next_billing_date: periodEnd,
         metadata: { org_id: org.id },
       },
     });
 
     // 3. Plan change on active upstream subscription hits POST /subscriptions/sub_real_dodo_001/change-plan
-    mode = "ok_change";
     const secondChange = await apiJson<{
       pending_plan_code: string;
-      subscription: { plan_code: string; dodo_subscription_id: string };
+      status: string;
     }>(httpApp, httpEnv, "POST", `/orgs/${org.id}/billing/v2/subscription`, ownerAuth, {
       plan_code: "team",
       billing_interval: "monthly",
@@ -1398,6 +1462,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       action: "change_plan",
     });
     expect(secondChange.status).toBe(202);
+    expect(secondChange.data.status).toBe("pending_webhook");
     expect(secondChange.data.pending_plan_code).toBe("team");
     expect(seenCalls[1]?.url).toBe(
       "https://test.dodopayments.com/subscriptions/sub_real_dodo_001/change-plan",
@@ -1409,14 +1474,14 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
         subscription_id: "sub_real_dodo_001",
         product_id: "pdt_placeholderTeamMonthlyA",
         quantity: 2,
-        payment_id: "pay_high2_change_2",
+        next_billing_date: periodEnd,
         metadata: { org_id: org.id },
       },
     });
 
-    // 4. Omitted subscription_id in Dodo JSON response NEVER falls back to dodoSubscriptionId -> 502 DODO_UPSTREAM_ERROR
+    // 4. Omitted subscription_id in Dodo 202 response on change-plan is accepted (202 pending_webhook)
     mode = "omit_sub_id";
-    const omittedSubRes = await apiJson<{ error: { code: string; message: string } }>(
+    const omittedSubRes = await apiJson<{ status: string }>(
       httpApp,
       httpEnv,
       "POST",
@@ -1428,8 +1493,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
         action: "change_plan",
       },
     );
-    expect(omittedSubRes.status).toBe(502);
-    expect(omittedSubRes.data.error.code).toBe("DODO_UPSTREAM_ERROR");
+    expect(omittedSubRes.status).toBe(202);
+    expect(omittedSubRes.data.status).toBe("pending_webhook");
 
     // 5. While status is 'active', a webhook with a different subscription_id for the same org is rejected 422
     const activeMismatchWh = await deliverV2Webhook(httpApp, httpEnv, {
@@ -1443,50 +1508,34 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(activeMismatchWh.status).toBe(422);
     expect(activeMismatchWh.data).toMatchObject({ error: { code: "ORG_SUBSCRIPTION_MISMATCH" } });
 
-    // 6. Downgrade to free cancels active upstream subscription and clears dodo_subscription_id = NULL
-    mode = "ok_create";
+    // 6. Downgrade to free schedules cancel_at_period_end (keeps entitlements until current_period_end)
+    mode = "ok";
     const downgradeFree = await apiJson<{
-      subscription: { status: string; plan_code: string; dodo_subscription_id: string | null };
+      status: string;
+      cancel_at_period_end: boolean;
+      subscription: {
+        status: string;
+        cancel_at_period_end: number;
+        dodo_subscription_id: string | null;
+      };
     }>(httpApp, httpEnv, "POST", `/orgs/${org.id}/billing/v2/subscription`, ownerAuth, {
       plan_code: "free",
       action: "change_plan",
     });
     expect(downgradeFree.status).toBe(200);
-    expect(downgradeFree.data.subscription.status).toBe("free");
-    expect(downgradeFree.data.subscription.dodo_subscription_id).toBeNull();
+    expect(downgradeFree.data.cancel_at_period_end).toBe(true);
+    expect(downgradeFree.data.subscription.status).toBe("active");
+    expect(downgradeFree.data.subscription.cancel_at_period_end).toBe(1);
     expect(
       seenCalls.some(
         (c) =>
           c.method === "PATCH" &&
-          c.url === "https://test.dodopayments.com/subscriptions/sub_real_dodo_001",
+          c.url === "https://test.dodopayments.com/subscriptions/sub_real_dodo_001" &&
+          c.body?.cancel_at_next_billing_date === true,
       ),
     ).toBe(true);
 
-    // Re-subscribe after free downgrade hits POST /subscriptions (not /change-plan)
-    mode = "resub";
-    const countBeforeResub = seenCalls.length;
-    const resubAfterFree = await apiJson<{
-      subscription: { status: string; dodo_subscription_id: string | null };
-    }>(httpApp, httpEnv, "POST", `/orgs/${org.id}/billing/v2/subscription`, ownerAuth, {
-      plan_code: "pro",
-      billing_interval: "monthly",
-      action: "change_plan",
-    });
-    expect(resubAfterFree.status).toBe(202);
-    expect(resubAfterFree.data.subscription.dodo_subscription_id).toBe("sub_real_dodo_002");
-    expect(seenCalls[countBeforeResub]?.url).toBe("https://test.dodopayments.com/subscriptions");
-
-    await deliverV2Webhook(httpApp, httpEnv, {
-      type: "subscription.active",
-      data: {
-        subscription_id: "sub_real_dodo_002",
-        product_id: "pdt_placeholderProMonthlyA",
-        payment_id: "pay_high2_resub_2",
-        metadata: { org_id: org.id },
-      },
-    });
-
-    // Cancel -> webhook with new subscription_id replaces cancelled dodo_subscription_id
+    // Immediate cancel -> webhook with new subscription_id replaces canceled subscription
     const cancelRes = await apiJson(
       httpApp,
       httpEnv,
@@ -1514,7 +1563,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(afterCancelWh.data.subscription.status).toBe("active");
     expect(afterCancelWh.data.subscription.dodo_subscription_id).toBe("sub_after_cancel_wh_3");
 
-    // 7. Hung upstream Dodo call times out at 5s and maps to 502 DODO_UPSTREAM_ERROR instead of 500
+    // 7. Hung upstream Dodo call times out at 10s (AbortSignal.timeout) and maps to 502 DODO_UPSTREAM_ERROR
     mode = "hang";
     const timeoutRes = await apiJson<{ error: { code: string } }>(
       httpApp,
@@ -1531,40 +1580,35 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     );
     expect(timeoutRes.status).toBe(502);
     expect(timeoutRes.data.error.code).toBe("DODO_UPSTREAM_ERROR");
-  }, 20_000);
+  }, 25_000);
 
-  it("HIGH #3 & LOW #18.2: refund calls cancelSubscription(immediate:true), refunds multi-invoice mid-window upgrades, blocks second 14-day refund window on re-subscribe, and locks dunning grace anchor against /cancel refresh", async () => {
-    const { org: multiOrg } = await createStudio("W7 Multi Invoice Refund Org");
-    const { org: splitOrg } = await createStudio("W7 Explicit Split Refund Org");
+  it("HIGH #3 & LOW #18.2: refund calls immediate cancel, blocks second 14-day refund window on re-subscribe, and locks grace_until against /cancel refresh", async () => {
+    const { org: multiOrg } = await createStudio("W7 Refund Audit Org");
     const { org: dunningOrg } = await createStudio("W7 Immutable Dunning Grace Org");
     const multiOwner = await issueHumanToken(multiOrg.id, multiOrg.createdByUserId);
-    const splitOwner = await issueHumanToken(splitOrg.id, splitOrg.createdByUserId);
     const dunningOwner = await issueHumanToken(dunningOrg.id, dunningOrg.createdByUserId);
 
     const calls: string[] = [];
-    let seq = 0;
     const app = createW7TestApp({
-      syncSubscription: async ({ action, planCode }) => {
-        seq += 1;
-        calls.push(`sync:${action}:${planCode}`);
-        return {
-          dodo_subscription_id: `sub_ref_audit_${seq}`,
-          dodo_invoice_id: `dinv_ref_audit_${seq}`,
-        };
-      },
-      cancelSubscription: async ({ dodoSubscriptionId, immediate }) => {
-        calls.push(`cancel:${dodoSubscriptionId}:${immediate}`);
-      },
-      refundPayment: async ({ dodoInvoiceId, amountCents }) => {
-        calls.push(`refund:${dodoInvoiceId}:${amountCents}`);
-        return { dodo_refund_id: `dref_${dodoInvoiceId}` };
-      },
+      fetcher: createDefaultMockDodoFetcher(({ url, method, body }) => {
+        calls.push(
+          `${method} ${new URL(url).pathname}${body?.status === "cancelled" ? ":now" : ""}`,
+        );
+      }),
     });
     const testEnv = w7Env();
+    const multiSubId = `sub_ref_audit_${multiOrg.id.slice(-8)}`;
 
     // Trial alone (0 paid invoices) must report refund_window.eligible = false
-    await apiJson(app, testEnv, "POST", `/orgs/${multiOrg.id}/billing/v2/trial`, multiOwner, {
-      plan_code: "pro",
+    await deliverV2Webhook(app, testEnv, {
+      type: "subscription.active",
+      data: {
+        subscription_id: multiSubId,
+        product_id: "pdt_placeholderW7ProMonthly",
+        status: "trialing",
+        trial_end: new Date(Date.now() + 14 * 86_400_000).toISOString(),
+        metadata: { org_id: multiOrg.id },
+      },
     });
     const duringTrial = await apiJson<{ refund_window: { eligible: boolean } }>(
       app,
@@ -1575,26 +1619,13 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     );
     expect(duringTrial.data.refund_window.eligible).toBe(false);
 
-    // 1. Mid-window upgrade creates 2 paid invoices ($8 Pro + $40 Team = 4800c) within the single 14-day window
-    const actProReq = await apiJson<{ dodo_subscription_id: string }>(
-      app,
-      testEnv,
-      "POST",
-      `/orgs/${multiOrg.id}/billing/v2/subscription`,
-      multiOwner,
-      {
-        plan_code: "pro",
-        billing_interval: "monthly",
-        action: "activate",
-      },
-    );
-    expect(actProReq.status).toBe(202);
+    // 1. First payment succeeds ($8 Pro = 800c)
     await deliverV2Webhook(app, testEnv, {
-      type: "subscription.active",
+      type: "payment.succeeded",
       data: {
-        subscription_id: actProReq.data.dodo_subscription_id,
-        product_id: "pdt_placeholderW7ProMonthly",
+        subscription_id: multiSubId,
         payment_id: "pay_multi_pro_1",
+        total_amount: 800,
         metadata: { org_id: multiOrg.id },
       },
     });
@@ -1606,121 +1637,47 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       };
     }>(app, testEnv, "GET", `/orgs/${multiOrg.id}/billing/v2`, multiOwner);
     const firstPaidStartedAt = actPro.data.subscription.paid_started_at;
-    const firstRefundableUntil = actPro.data.subscription.refundable_until;
+    expect(firstPaidStartedAt).toBeTruthy();
 
-    const upgTeamReq = await apiJson<{ dodo_subscription_id: string }>(
-      app,
-      testEnv,
-      "POST",
-      `/orgs/${multiOrg.id}/billing/v2/subscription`,
-      multiOwner,
-      {
-        plan_code: "team",
-        billing_interval: "monthly",
-        seat_quantity: 2,
-        action: "change_plan",
-      },
-    );
-    expect(upgTeamReq.status).toBe(202);
-    await deliverV2Webhook(app, testEnv, {
-      type: "subscription.plan_changed",
-      data: {
-        subscription_id: actPro.data.subscription.dodo_subscription_id,
-        product_id: "pdt_placeholderW7TeamMonthly",
-        quantity: 2,
-        payment_id: "pay_multi_team_2",
-        metadata: { org_id: multiOrg.id },
-      },
-    });
-    const upgTeam = await apiJson<{
-      subscription: {
-        paid_started_at: string;
-        refundable_until: string;
-        dodo_subscription_id: string;
-      };
-    }>(app, testEnv, "GET", `/orgs/${multiOrg.id}/billing/v2`, multiOwner);
-    expect(upgTeam.data.subscription.paid_started_at).toBe(firstPaidStartedAt);
-    expect(upgTeam.data.subscription.refundable_until).toBe(firstRefundableUntil);
-
-    // Schedule cancel_at_period_end = true first; refund must STILL call cancelSubscription(immediate: true) & reset cancel_at_period_end = 0
+    // Schedule cancel_at_period_end = true first; refund must STILL cancel upstream immediately & reset cancel_at_period_end = 0
     await apiJson(app, testEnv, "POST", `/orgs/${multiOrg.id}/billing/v2/cancel`, multiOwner, {
       cancel_at_period_end: true,
     });
     calls.length = 0;
 
-    // Calling /refund WITHOUT invoice_id refunds ALL unrefunded paid invoices (4000 + 800 = 4800c) and cancels upstream immediately!
-    const multiRefund = await apiJson<{
+    const refundRes = await apiJson<{
       refunded: boolean;
       refunded_cents: number;
       subscription: { status: string; cancel_at_period_end: number };
-      invoices: Array<{ status: string; refunded_cents: number }>;
     }>(app, testEnv, "POST", `/orgs/${multiOrg.id}/billing/v2/refund`, multiOwner, {});
-    expect(multiRefund.status).toBe(200);
-    expect(multiRefund.data.refunded).toBe(true);
-    expect(multiRefund.data.refunded_cents).toBe(4800);
-    expect(multiRefund.data.invoices.length).toBe(2);
-    expect(multiRefund.data.subscription.status).toBe("refunded");
-    expect(multiRefund.data.subscription.cancel_at_period_end).toBe(0);
-    expect(
-      calls.some((c) => c === `cancel:${upgTeam.data.subscription.dodo_subscription_id}:true`),
-    ).toBe(true);
-    expect(calls.filter((c) => c.startsWith("refund:")).length).toBe(2);
-
-    // After refunding all paid invoices, refund_window.eligible is false
-    const afterRefundGet = await apiJson<{ refund_window: { eligible: boolean } }>(
-      app,
-      testEnv,
-      "GET",
-      `/orgs/${multiOrg.id}/billing/v2`,
-      multiOwner,
-    );
-    expect(afterRefundGet.data.refund_window.eligible).toBe(false);
+    expect(refundRes.status).toBe(200);
+    expect(refundRes.data.refunded).toBe(true);
+    expect(refundRes.data.refunded_cents).toBe(800);
+    expect(refundRes.data.subscription.status).toBe("refunded");
+    expect(refundRes.data.subscription.cancel_at_period_end).toBe(0);
+    expect(calls).toEqual(["POST /refunds", `PATCH /subscriptions/${multiSubId}:now`]);
 
     // 2. Re-subscribing after a refund NEVER grants a second 14-day refund window!
-    const resubReq = await apiJson<{ dodo_subscription_id: string }>(
-      app,
-      testEnv,
-      "POST",
-      `/orgs/${multiOrg.id}/billing/v2/subscription`,
-      multiOwner,
-      {
-        plan_code: "pro",
-        billing_interval: "monthly",
-        action: "activate",
-      },
-    );
-    expect(resubReq.status).toBe(202);
-    const resubFutureIso = new Date(Date.now() + 2_000).toISOString();
+    const resubSubId = `sub_ref_resub_${multiOrg.id.slice(-8)}`;
     await deliverV2Webhook(app, testEnv, {
       type: "subscription.active",
-      timestamp: resubFutureIso,
+      timestamp: new Date(Date.now() + 2_000).toISOString(),
       data: {
-        subscription_id: resubReq.data.dodo_subscription_id,
+        subscription_id: resubSubId,
         product_id: "pdt_placeholderW7ProMonthly",
-        payment_id: "pay_multi_resub_3",
         metadata: { org_id: multiOrg.id },
       },
     });
-    const resubAfterRefund = await apiJson<{
-      subscription: {
-        status: string;
-        paid_started_at: string;
-        refundable_until: string | null;
-      };
-      invoices: Array<{
-        id: string;
-        dodo_invoice_id: string | null;
-        refundable_until: string | null;
-      }>;
-    }>(app, testEnv, "GET", `/orgs/${multiOrg.id}/billing/v2`, multiOwner);
-    expect(resubAfterRefund.data.subscription.status).toBe("active");
-    expect(resubAfterRefund.data.subscription.paid_started_at).toBe(firstPaidStartedAt);
-    expect(resubAfterRefund.data.subscription.refundable_until).toBeNull();
-    expect(
-      resubAfterRefund.data.invoices.find((i) => i.dodo_invoice_id === "pay_multi_resub_3")
-        ?.refundable_until,
-    ).toBeNull();
-
+    await deliverV2Webhook(app, testEnv, {
+      type: "payment.succeeded",
+      timestamp: new Date(Date.now() + 3_000).toISOString(),
+      data: {
+        subscription_id: resubSubId,
+        payment_id: "pay_multi_resub_3",
+        total_amount: 800,
+        metadata: { org_id: multiOrg.id },
+      },
+    });
     const resubBillingGet = await apiJson<{ refund_window: { eligible: boolean } }>(
       app,
       testEnv,
@@ -1741,130 +1698,41 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(blockedSecondRefund.status).toBe(409);
     expect(blockedSecondRefund.data.error.code).toBe("REFUND_WINDOW_EXPIRED");
 
-    // 3. Explicit invoice_id refund of invoice #2 still allows refunding remaining unrefunded invoice #1 within the same window
-    const s1Req = await apiJson<{ dodo_subscription_id: string }>(
-      app,
-      testEnv,
-      "POST",
-      `/orgs/${splitOrg.id}/billing/v2/subscription`,
-      splitOwner,
-      { plan_code: "pro", billing_interval: "monthly" },
-    );
+    // 3. Immutable dunning grace anchor on billing_subscriptions: /cancel cannot extend grace_until
+    const dunningSubId = `sub_dunning_${dunningOrg.id.slice(-8)}`;
     await deliverV2Webhook(app, testEnv, {
       type: "subscription.active",
       data: {
-        subscription_id: s1Req.data.dodo_subscription_id,
-        product_id: "pdt_placeholderW7ProMonthly",
-        payment_id: "pay_split_pro_1",
-        metadata: { org_id: splitOrg.id },
-      },
-    });
-    await apiJson(
-      app,
-      testEnv,
-      "POST",
-      `/orgs/${splitOrg.id}/billing/v2/subscription`,
-      splitOwner,
-      { plan_code: "team", billing_interval: "monthly", seat_quantity: 2, action: "change_plan" },
-    );
-    await deliverV2Webhook(app, testEnv, {
-      type: "subscription.plan_changed",
-      data: {
-        subscription_id: s1Req.data.dodo_subscription_id,
+        subscription_id: dunningSubId,
         product_id: "pdt_placeholderW7TeamMonthly",
         quantity: 2,
-        payment_id: "pay_split_team_2",
-        metadata: { org_id: splitOrg.id },
-      },
-    });
-    const splitBilling = await apiJson<{
-      invoices: Array<{ id: string; dodo_invoice_id: string | null }>;
-    }>(app, testEnv, "GET", `/orgs/${splitOrg.id}/billing/v2`, splitOwner);
-    const s1Inv = splitBilling.data.invoices.find((i) => i.dodo_invoice_id === "pay_split_pro_1")!;
-    const s2Inv = splitBilling.data.invoices.find((i) => i.dodo_invoice_id === "pay_split_team_2")!;
-
-    const r2 = await apiJson<{ refunded_cents: number; subscription: { status: string } }>(
-      app,
-      testEnv,
-      "POST",
-      `/orgs/${splitOrg.id}/billing/v2/refund`,
-      splitOwner,
-      { invoice_id: s2Inv.id },
-    );
-    expect(r2.status).toBe(200);
-    expect(r2.data.refunded_cents).toBe(4000);
-    expect(r2.data.subscription.status).toBe("refunded");
-
-    const midSplitGet = await apiJson<{ refund_window: { eligible: boolean } }>(
-      app,
-      testEnv,
-      "GET",
-      `/orgs/${splitOrg.id}/billing/v2`,
-      splitOwner,
-    );
-    expect(midSplitGet.data.refund_window.eligible).toBe(true);
-
-    const r1 = await apiJson<{ refunded_cents: number }>(
-      app,
-      testEnv,
-      "POST",
-      `/orgs/${splitOrg.id}/billing/v2/refund`,
-      splitOwner,
-      { invoice_id: s1Inv.id },
-    );
-    expect(r1.status).toBe(200);
-    expect(r1.data.refunded_cents).toBe(800);
-
-    // 4. Immutable dunning grace anchor: /cancel (cancel_at_period_end: true) refreshing updated_at CANNOT extend grace past current_period_end + 7d
-    const dunningSub = await apiJson<{
-      dodo_subscription_id: string;
-      subscription: { dodo_subscription_id: string };
-    }>(app, testEnv, "POST", `/orgs/${dunningOrg.id}/billing/v2/subscription`, dunningOwner, {
-      plan_code: "team",
-      billing_interval: "monthly",
-      seat_quantity: 2,
-    });
-    expect(dunningSub.status).toBe(202);
-    await deliverV2Webhook(app, testEnv, {
-      type: "subscription.active",
-      data: {
-        subscription_id: dunningSub.data.dodo_subscription_id,
-        product_id: "pdt_placeholderW7TeamMonthly",
-        quantity: 2,
-        payment_id: "pay_dunning_team_1",
         metadata: { org_id: dunningOrg.id },
       },
     });
 
-    // Simulate null current_period_end before payment.failed -> webhook populates current_period_end
-    await env.DB.prepare(
-      `UPDATE w7_billing_subscriptions_v2 SET current_period_end = NULL WHERE org_id = ?`,
-    )
-      .bind(dunningOrg.id)
-      .run();
-
     const failWh = await deliverV2Webhook(app, testEnv, {
       type: "payment.failed",
       data: {
-        subscription_id: dunningSub.data.subscription.dodo_subscription_id,
+        subscription_id: dunningSubId,
+        payment_id: "pay_dunning_fail_1",
         metadata: { org_id: dunningOrg.id },
       },
     });
     expect(failWh.status).toBe(200);
 
     const populatedSub = await env.DB.prepare(
-      `SELECT current_period_end FROM w7_billing_subscriptions_v2 WHERE org_id = ?`,
+      `SELECT grace_until FROM billing_subscriptions WHERE dodo_subscription_id = ?`,
     )
-      .bind(dunningOrg.id)
-      .first<{ current_period_end: string | null }>();
-    expect(populatedSub?.current_period_end).not.toBeNull();
+      .bind(dunningSubId)
+      .first<{ grace_until: string | null }>();
+    expect(populatedSub?.grace_until).not.toBeNull();
 
-    // Backdate current_period_end by 8 days (> 7d grace), then call /cancel (cancel_at_period_end: true) to refresh updated_at to NOW
-    const eightDaysAgo = new Date(Date.now() - 8 * 86_400_000).toISOString();
+    // Expire grace_until in billing_subscriptions, then call /cancel (cancel_at_period_end: true)
+    const expiredGrace = new Date(Date.now() - 86_400_000).toISOString();
     await env.DB.prepare(
-      `UPDATE w7_billing_subscriptions_v2 SET current_period_end = ? WHERE org_id = ?`,
+      `UPDATE billing_subscriptions SET grace_until = ? WHERE dodo_subscription_id = ?`,
     )
-      .bind(eightDaysAgo, dunningOrg.id)
+      .bind(expiredGrace, dunningSubId)
       .run();
 
     const cancelAtEndInDunning = await apiJson<{ subscription: { updated_at: string } }>(
@@ -1900,7 +1768,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(
       await resolveW7HistoryDays(w7Env({ W7_ENTITLEMENTS_V2_ENABLED: "0" }), org.id),
     ).toBeNull();
-    expect(await resolveW7HistoryDays(w7Env(), org.id)).toBe(7);
+    expect(await resolveW7HistoryDays(w7Env(), org.id)).toBe(14);
 
     // 2. MED #9: 0 ledger rows when BILLING_OVERAGE_ENABLED="0"
     const offEnv = w7Env({ BILLING_OVERAGE_ENABLED: "0" });
@@ -2071,7 +1939,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       },
     });
     expect(monthlyForYearlyWh.status).toBe(422);
-    expect(monthlyForYearlyWh.data).toMatchObject({ error: { code: "PRODUCT_PLAN_MISMATCH" } });
+    expect(monthlyForYearlyWh.data).toMatchObject({ error: { code: "PLAN_PRODUCT_MISMATCH" } });
 
     const freePaidWh = await deliverV2Webhook(app, rbacEnv, {
       type: "subscription.active",
@@ -2080,8 +1948,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
         metadata: { org_id: org.id, plan_code: "free" },
       },
     });
-    expect(freePaidWh.status).toBe(200);
-    expect(freePaidWh.data.ignored).toBe(true);
+    expect(freePaidWh.status).toBe(422);
+    expect(freePaidWh.data).toMatchObject({ error: { code: "UNKNOWN_PRODUCT_ID" } });
 
     // Valid Team Yearly product derives plan_code="team" & billing_interval="yearly" directly from mappedProduct
     const validTeamYearlyWh = await deliverV2Webhook(app, rbacEnv, {
@@ -2125,7 +1993,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       `/orgs/${org.id}/billing/v2`,
       ownerAuth,
     );
-    expect(afterStaleGet.data.subscription.status).toBe("cancelled");
+    expect(afterStaleGet.data.subscription.status).toBe("canceled");
 
     // 6. LOW #18.1: Abuse lock sets abuse_locked: true and all can_create booleans to false on GET /entitlements/v2
     await apiJson(app, rbacEnv, "POST", `/orgs/${org.id}/billing/v2/subscription`, ownerAuth, {
@@ -2359,12 +2227,12 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     );
     expect(v1First.status).toBe(200);
 
-    const v2MirrorRow = await env.DB.prepare(
-      `SELECT plan_code, status FROM w7_billing_subscriptions_v2 WHERE org_id = ?`,
+    const unifiedRow = await env.DB.prepare(
+      `SELECT plan_tier, status FROM billing_subscriptions WHERE org_id = ?`,
     )
       .bind(orgA.id)
-      .first<{ plan_code: string; status: string }>();
-    expect(v2MirrorRow).toEqual({ plan_code: "pro", status: "active" });
+      .first<{ plan_tier: string; status: string }>();
+    expect(unifiedRow).toEqual({ plan_tier: "pro", status: "active" });
 
     const v2ReplaySameId = await app.fetch(
       new Request("https://api.kumiro.example/billing/v2/webhook", {
@@ -2441,7 +2309,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(((await v1ReplaySameId.json()) as { duplicate?: boolean }).duplicate).toBe(true);
   });
 
-  it("R14-4 /billing/v2/webhook logs and returns 200 without changing plan when product_id is missing or unmapped", async () => {
+  it("R14-4 /billing/v2/webhook returns 422 UNKNOWN_PRODUCT_ID (and releases idempotency lock) when product_id is missing or unmapped", async () => {
     const { org } = await createStudio("R14-4 Unmapped Product Org");
     const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
     const app = createW7TestApp();
@@ -2464,7 +2332,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
           },
         },
       });
-      expect(unmappedWh.status).toBe(200);
+      expect(unmappedWh.status).toBe(422);
+      expect(unmappedWh.data).toMatchObject({ error: { code: "UNKNOWN_PRODUCT_ID" } });
       expect(warnSpy).toHaveBeenCalled();
 
       const missingProdWh = await deliverV2Webhook(app, testEnv, {
@@ -2478,7 +2347,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
           },
         },
       });
-      expect(missingProdWh.status).toBe(200);
+      expect(missingProdWh.status).toBe(422);
+      expect(missingProdWh.data).toMatchObject({ error: { code: "UNKNOWN_PRODUCT_ID" } });
 
       const billingState = await apiJson<{
         subscription: { plan_code: string; status: string };
@@ -2580,8 +2450,8 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(getMeters.data.meters.agent_messages).toBe(1);
   });
 
-  it("R14-6 enforces TEAM_MAX_SEATS (100) across trial, subscription, and v2 webhook", async () => {
-    const { org } = await createStudio("R14-6 Max Seats 100 Org");
+  it("R14-6 enforces TEAM_MAX_SEATS (200) across trial, subscription, and v2 webhook", async () => {
+    const { org } = await createStudio("R14-6 Max Seats 200 Org");
     const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
     const app = createW7TestApp();
     const testEnv = w7Env({
@@ -2594,7 +2464,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       "POST",
       `/orgs/${org.id}/billing/v2/trial`,
       ownerAuth,
-      { plan_code: "team", seat_quantity: 101 },
+      { plan_code: "team", seat_quantity: 201 },
     );
     expect(trialOver.status).toBe(400);
 
@@ -2604,7 +2474,7 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       "POST",
       `/orgs/${org.id}/billing/v2/subscription`,
       ownerAuth,
-      { plan_code: "team", seat_quantity: 101 },
+      { plan_code: "team", seat_quantity: 201 },
     );
     expect(subOver.status).toBe(400);
 
@@ -2626,22 +2496,17 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       `/orgs/${org.id}/billing/v2`,
       ownerAuth,
     );
-    expect(state.data.subscription.seat_quantity).toBe(100);
+    expect(state.data.subscription.seat_quantity).toBe(200);
   });
 
-  it("R14-10 never fabricates dinv_* invoice IDs when upstream payment_id is absent and blocks Dodo refund for null dodo_invoice_id", async () => {
+  it("R14-10 subscription.renewed does not create duplicate invoice and blocks Dodo refund when dodo_payment_id is absent", async () => {
     const { org } = await createStudio("R14-10 Null Provider Invoice Org");
     const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
     let refundCalled = false;
     const app = createW7TestApp({
-      async syncSubscription() {
-        return { dodo_subscription_id: "sub_r14_10_sync" };
-      },
-      async cancelSubscription() {},
-      async refundPayment() {
-        refundCalled = true;
-        return { dodo_refund_id: "dref_should_not_run" };
-      },
+      fetcher: createDefaultMockDodoFetcher(({ url }) => {
+        if (url.endsWith("/refunds")) refundCalled = true;
+      }),
     });
     const testEnv = w7Env({
       DODO_PRODUCT_PRO_MONTHLY: "pdt_placeholderR1410ProMonth",
@@ -2657,12 +2522,36 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     });
     expect(whNoPaymentId.status).toBe(200);
 
+    const stateAfterRenew = await apiJson<{ invoices: Array<{ id: string }> }>(
+      app,
+      testEnv,
+      "GET",
+      `/orgs/${org.id}/billing/v2`,
+      ownerAuth,
+    );
+    expect(stateAfterRenew.data.invoices).toHaveLength(0);
+
+    // payment.succeeded without payment_id never fabricates dinv_* and cannot be auto-refunded
+    await deliverV2Webhook(app, testEnv, {
+      type: "payment.succeeded",
+      data: {
+        subscription_id: "sub_r14_10_renew",
+        total_amount: 800,
+        metadata: { org_id: org.id },
+      },
+    });
+
     const state = await apiJson<{
-      invoices: Array<{ id: string; dodo_invoice_id: string | null; status: string }>;
+      invoices: Array<{
+        id: string;
+        dodo_invoice_id: string | null;
+        dodo_payment_id: string | null;
+      }>;
     }>(app, testEnv, "GET", `/orgs/${org.id}/billing/v2`, ownerAuth);
-    expect(state.data.invoices.length).toBeGreaterThanOrEqual(1);
+    expect(state.data.invoices).toHaveLength(1);
     const paidInv = state.data.invoices[0]!;
     expect(paidInv.dodo_invoice_id).toBeNull();
+    expect(paidInv.dodo_payment_id).toBeNull();
 
     const refundRes = await apiJson<{ error?: { code?: string } }>(
       app,
