@@ -449,6 +449,14 @@ async function bridgeFixture() {
   const bridgeId = crypto.randomUUID();
   const emp = (await hire(a.store, orgId, "placeholder-bot")).id;
   await sql(
+    `INSERT INTO room_memberships(id,org_id,room_id,employee_id,status,joined_at)
+ VALUES (?,?,?,?,'active',datetime('now'))`,
+    `rm_${crypto.randomUUID().replaceAll("-", "")}`,
+    orgId,
+    roomId,
+    emp,
+  );
+  await sql(
     `INSERT INTO chat_app_bridges(id,org_id,room_id,employee_id,platform,external_channel_id,bot_token_enc,webhook_secret_enc,bot_token_hint,created_by_user_id,created_at,updated_at)
  VALUES (?,?,?,?,'telegram','placeholder-channel','placeholder-bot','placeholder-hook','placeholder-hint',?,datetime('now'),datetime('now'))`,
     bridgeId,

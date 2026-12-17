@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   errorText,
   getRoom,
+  listEmployees,
   listLeases,
   listTasks,
   type EmployeeSummary,
@@ -35,6 +36,7 @@ import { useRoomCopy } from "./room-i18n";
 import {
   applyReactionDelta,
   buildPresenceMap,
+  buildSyntheticThread,
   groupReactionsBySeq,
   isPendingApprovalEvent,
   pendingFromEvent,
@@ -80,16 +82,11 @@ export function useRoomData(
   const [loading, setLoading] = useState(Boolean(roomId));
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const reqIdRef = useRef(0);
   const lastReadSentRef = useRef(0);
   const readTimerRef = useRef<number | null>(null);
   const tRef = useRef(t);
   tRef.current = t;
-
-  useEffect(() => {
-    return () => {
-      if (readTimerRef.current !== null) window.clearTimeout?.(readTimerRef.current);
-    };
-  }, []);
 
   // Single cleanup timer only while someone is actively typing.
   useEffect(() => {
@@ -116,8 +113,10 @@ export function useRoomData(
     async (seqs: number[]) => {
       const positive = seqs.filter((s) => s > 0).slice(-200);
       if (!orgId || !roomId || positive.length === 0) return;
+      const reqId = reqIdRef.current;
       try {
         const res = await listRoomReactions(orgId, roomId, { seqs: positive });
+        if (reqIdRef.current !== reqId) return;
         if (Array.isArray(res.items) && res.items.length > 0) {
           setReactionsBySeq((prev) => groupReactionsBySeq(res.items, prev));
         }
@@ -130,14 +129,17 @@ export function useRoomData(
 
   const refreshSidePanels = useCallback(async () => {
     if (!orgId || !roomId) return;
+    const reqId = reqIdRef.current;
     try {
-      const [roomRes, taskRes, boardMeta, leaseRes, memRes] = await Promise.all([
+      const [roomRes, taskRes, boardMeta, leaseRes, memRes, empRes] = await Promise.all([
         getRoom(orgId, roomId),
         listTasks(orgId, { roomId }),
         fetchRoomBoardMeta(orgId, roomId),
         listLeases(orgId, roomId),
         fetchRoomMemoryNotes(orgId, roomId),
+        listEmployees(orgId).catch(() => null),
       ]);
+      if (reqIdRef.current !== reqId) return;
       setDetail(roomRes);
       setTasks(
         (taskRes.items ?? []).map((item) => ({ ...item, ...(boardMeta.get(item.id) ?? {}) })),
@@ -145,12 +147,14 @@ export function useRoomData(
       setLeases(leaseRes.leases ?? []);
       setMemoryNotes(memRes.notes);
       setMemoryDisabled(memRes.disabled);
+      if (empRes) setOrgEmployees((empRes.items ?? []).filter((e) => e.status === "active"));
     } catch {
       // Non-fatal.
     }
   }, [orgId, roomId]);
 
   const loadRoom = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     if (!orgId || !roomId) {
       setLoading(false);
       return;
@@ -161,6 +165,7 @@ export function useRoomData(
     setTypingMap(new Map());
     try {
       const snap = await loadRoomSnapshot(orgId, roomId);
+      if (reqIdRef.current !== reqId) return;
       setDetail(snap.detail);
       setEvents(snap.events);
       setHasMore(snap.hasMore);
@@ -180,15 +185,48 @@ export function useRoomData(
       setLoadError(null);
       void loadReactionsForSeqs(snap.events.map((e) => e.seq));
     } catch (err: unknown) {
+      if (reqIdRef.current !== reqId) return;
       setLoadError(errorText(err, tRef.current("roomLoadErrorTitle")));
     } finally {
-      setLoading(false);
+      if (reqIdRef.current === reqId) setLoading(false);
     }
   }, [loadReactionsForSeqs, orgId, roomId]);
 
   useEffect(() => {
+    if (readTimerRef.current !== null) {
+      window.clearTimeout?.(readTimerRef.current);
+      readTimerRef.current = null;
+    }
+    lastReadSentRef.current = 0;
+    setDetail(null);
+    setEvents([]);
+    setHasMore(false);
+    setLoadingMore(false);
+    setLiveActivities([]);
+    setTasks([]);
+    setLeases([]);
+    setMemoryNotes([]);
+    setMemoryDisabled(false);
+    setHasLinkedRepos(false);
+    setRoomPackKind(null);
+    setReactionsBySeq(new Map());
+    setReadReceipts([]);
+    setThreads([]);
+    setTypingMap(new Map());
+    setPendingApprovals([]);
+    setElicitationAnswers({});
+    setIncomingThreadReply(null);
+    setIncomingTaskComment(null);
+    setLoadError(null);
     void loadRoom();
-  }, [loadRoom]);
+    return () => {
+      reqIdRef.current += 1;
+      if (readTimerRef.current !== null) {
+        window.clearTimeout?.(readTimerRef.current);
+        readTimerRef.current = null;
+      }
+    };
+  }, [loadRoom, orgId, roomId]);
 
   const handleLoadMore = useCallback(async () => {
     if (!orgId || !roomId || loadingMore || !hasMore) return;
@@ -200,12 +238,14 @@ export function useRoomData(
       setHasMore(false);
       return;
     }
+    const reqId = reqIdRef.current;
     setLoadingMore(true);
     try {
       const page = await listRoomMessagesPage(orgId, roomId, {
         before: oldest,
         limit: INITIAL_PAGE_LIMIT,
       });
+      if (reqIdRef.current !== reqId) return;
       setHasMore(page.has_more);
       if (page.events.length > 0) {
         setEvents((prev) => {
@@ -218,7 +258,7 @@ export function useRoomData(
     } catch {
       // Allow retry.
     } finally {
-      setLoadingMore(false);
+      if (reqIdRef.current === reqId) setLoadingMore(false);
     }
   }, [events, hasMore, loadReactionsForSeqs, loadingMore, orgId, roomId]);
 
@@ -286,18 +326,42 @@ export function useRoomData(
       } else if (ev.type === "task.comment.created") {
         setIncomingTaskComment(ev.comment);
       } else if (ev.type === "thread.reply.created") {
-        setIncomingThreadReply({
-          threadId: ev.thread_id,
-          rootSeq: ev.root_event_seq ?? ev.parent_seq,
-          message: ev.message,
+        const rootSeq = ev.root_event_seq ?? ev.parent_seq;
+        setIncomingThreadReply({ threadId: ev.thread_id, rootSeq, message: ev.message });
+        const ts =
+          (typeof ev.message.created_at === "string" && ev.message.created_at) ||
+          ev.ts ||
+          new Date().toISOString();
+        setThreads((prev) => {
+          if (prev.some((tr) => tr.id === ev.thread_id)) {
+            return prev.map((tr) =>
+              tr.id === ev.thread_id
+                ? {
+                    ...tr,
+                    message_count:
+                      ev.message_count > 0
+                        ? Math.max(tr.message_count, ev.message_count)
+                        : tr.message_count + 1,
+                    updated_at: ts,
+                  }
+                : tr,
+            );
+          }
+          return [
+            ...prev,
+            buildSyntheticThread({
+              id: ev.thread_id,
+              orgId,
+              roomId: ev.room_id || roomId,
+              rootEventSeq: rootSeq,
+              title: typeof ev.message.body === "string" ? ev.message.body : "",
+              messageCount: ev.message_count > 0 ? ev.message_count : 1,
+              authorType: ev.message.author_type,
+              authorId: typeof ev.message.author_id === "string" ? ev.message.author_id : "",
+              timestamp: ts,
+            }),
+          ];
         });
-        setThreads((prev) =>
-          prev.map((tr) =>
-            tr.id === ev.thread_id
-              ? { ...tr, message_count: Math.max(tr.message_count, ev.message_count) }
-              : tr,
-          ),
-        );
       } else if (ev.type === "message.pending_approval") {
         const d = ev.data;
         const id = String(d.id ?? d.draft_id ?? ev.event_id ?? `pend_${Date.now()}`);
@@ -312,7 +376,7 @@ export function useRoomData(
         setPendingApprovals((prev) => (prev.some((p) => p.id === id) ? prev : [...prev, item]));
       }
     },
-    [currentUserId],
+    [currentUserId, orgId, roomId],
   );
 
   const lastSeq = useMemo(
@@ -327,7 +391,7 @@ export function useRoomData(
   } = useRoomSocket({
     orgId,
     roomId,
-    enabled: Boolean(orgId && roomId && !loading),
+    enabled: Boolean(orgId && roomId && !loading && detail?.room.id === roomId),
     lastSeq,
     onEvents: mergeIncomingEvents,
     onStateChangeHint: () => void refreshSidePanels(),
@@ -338,8 +402,10 @@ export function useRoomData(
     (seq: number) => {
       if (!orgId || !roomId || seq <= lastReadSentRef.current) return;
       if (readTimerRef.current !== null) window.clearTimeout?.(readTimerRef.current);
+      const reqId = reqIdRef.current;
       readTimerRef.current = window.setTimeout(() => {
-        if (seq <= lastReadSentRef.current) return;
+        readTimerRef.current = null;
+        if (reqIdRef.current !== reqId || seq <= lastReadSentRef.current) return;
         lastReadSentRef.current = seq;
         void putRoomReadReceipt(orgId, roomId, seq).catch(() => undefined);
       }, 400);
@@ -350,6 +416,7 @@ export function useRoomData(
   const handleToggleReaction = useCallback(
     (seq: number, emoji: string) => {
       if (!orgId || !roomId) return;
+      const reqId = reqIdRef.current;
       const existing = (reactionsBySeq.get(seq) ?? []).find((g) => g.emoji === emoji);
       const action: "add" | "remove" = existing?.reacted ? "remove" : "add";
       setReactionsBySeq((prev) =>
@@ -360,6 +427,7 @@ export function useRoomData(
           ? addRoomReaction(orgId, roomId, seq, emoji)
           : removeRoomReaction(orgId, roomId, seq, emoji);
       void req.catch(() => {
+        if (reqIdRef.current !== reqId) return;
         setReactionsBySeq((prev) =>
           applyReactionDelta(
             prev,

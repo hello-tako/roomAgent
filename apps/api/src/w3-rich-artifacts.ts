@@ -1,6 +1,7 @@
 import { createId, isId, redactSecrets } from "@ai-company/domain";
 import type { Context } from "hono";
 import { assertEntitlement, planLimitResponse } from "./entitlements";
+import { limitedBody } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
@@ -110,6 +111,65 @@ interface ArtifactCommentRow {
 
 function makeCommentId(): string {
   return `cmt_${crypto.randomUUID().replaceAll("-", "")}`;
+}
+
+async function limitedBytes(req: Request, maxBytes: number): Promise<Uint8Array | null> {
+  const declared = req.headers.get("content-length");
+  if (declared !== null) {
+    const trimmed = declared.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const len = Number(trimmed);
+    if (!Number.isSafeInteger(len) || len > maxBytes) return null;
+  }
+  if (!req.body) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const pieces: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      pieces.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if stream reader is already released.
+    }
+  }
+  const all = new Uint8Array(size);
+  let offset = 0;
+  for (const piece of pieces) {
+    all.set(piece, offset);
+    offset += piece.byteLength;
+  }
+  return all;
+}
+
+function validateContentLength(c: Ctx, maxBytes: number): Response | null {
+  const declared = c.req.header("content-length");
+  if (declared === undefined) return null;
+  const trimmed = declared.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return jsonErr(
+      c,
+      400,
+      "INVALID_INPUT",
+      "Content-Length header must be a non-negative integer.",
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed > maxBytes) {
+    return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 10 MB limit.");
+  }
+  return null;
 }
 
 function jsonErr(
@@ -1121,14 +1181,34 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
 
       const rawContentType =
         (c.req.header("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+      const isJsonUpload =
+        rawContentType === "application/json" && c.req.header("x-kumiro-raw-media") !== "1";
+      const maxB64Chars = Math.ceil((MAX_MEDIA_BYTES * 4) / 3) + 16;
+      const maxJsonBytes = maxB64Chars + 4096;
+      const contentLengthError = validateContentLength(
+        c,
+        isJsonUpload ? maxJsonBytes : MAX_MEDIA_BYTES,
+      );
+      if (contentLengthError) return contentLengthError;
+
       let mimeType: string;
       let bytes: Uint8Array;
 
-      if (rawContentType === "application/json" && c.req.header("x-kumiro-raw-media") !== "1") {
-        const body = await readJsonObj(c);
-        if (!body) {
+      if (isJsonUpload) {
+        const rawJson = await limitedBody(c.req.raw, maxJsonBytes);
+        if (rawJson === null) {
+          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 10 MB limit.");
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawJson);
+        } catch {
           return jsonErr(c, 400, "INVALID_INPUT", "Request body must be a JSON object.");
         }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return jsonErr(c, 400, "INVALID_INPUT", "Request body must be a JSON object.");
+        }
+        const body = parsed as Record<string, unknown>;
         const candidateMime =
           typeof body.mime_type === "string"
             ? (body.mime_type.split(";")[0]?.trim().toLowerCase() ?? "")
@@ -1136,7 +1216,6 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         if (!ALLOWED_MEDIA_MIMES.has(candidateMime)) {
           return jsonErr(c, 400, "INVALID_MEDIA_TYPE", "Media MIME type is not allowed.");
         }
-        const maxB64Chars = Math.ceil((MAX_MEDIA_BYTES * 4) / 3) + 16;
         if (typeof body.data_b64 !== "string" || !body.data_b64.trim()) {
           return jsonErr(c, 400, "INVALID_INPUT", "data_b64 must be a non-empty base64 string.");
         }
@@ -1156,25 +1235,21 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         if (!ALLOWED_MEDIA_MIMES.has(rawContentType)) {
           return jsonErr(c, 400, "INVALID_MEDIA_TYPE", "Media MIME type is not allowed.");
         }
-        const declaredLen = c.req.header("content-length");
-        if (declaredLen !== undefined && /^\d+$/.test(declaredLen)) {
-          if (Number(declaredLen) > MAX_MEDIA_BYTES) {
-            return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 10 MB limit.");
-          }
+        const rawBytes = await limitedBytes(c.req.raw, MAX_MEDIA_BYTES);
+        if (rawBytes === null) {
+          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 10 MB limit.");
         }
-        bytes = new Uint8Array(await c.req.arrayBuffer());
+        bytes = rawBytes;
         if (bytes.byteLength === 0) {
           return jsonErr(c, 400, "INVALID_INPUT", "Media body must not be empty.");
-        }
-        if (bytes.byteLength > MAX_MEDIA_BYTES) {
-          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 10 MB limit.");
         }
         mimeType = rawContentType;
       }
 
+      const storageDelta = Math.max(0, bytes.byteLength - (existing.byte_size ?? 0));
       const storageCheck = await assertEntitlement(c.env, actor.orgId, {
         kind: "storage_bytes",
-        bytes: bytes.byteLength,
+        bytes: storageDelta,
       });
       if (!storageCheck.ok) {
         return planLimitResponse(c, storageCheck.denial);
@@ -1283,7 +1358,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         !existing.mime_type.startsWith("video/")
       ) {
         c.header("content-disposition", "attachment");
-        c.header("content-security-policy", "default-src 'none'; sandbox");
+        c.header("content-security-policy", "default-src 'none'; frame-ancestors 'none'; sandbox");
       }
       return c.body(obj.body);
     },

@@ -1,9 +1,11 @@
 import {
   addRoomMember,
+  allItems,
   ApiError,
   applyRoomControl,
   getRoom,
   issueAgentJoinCode,
+  listEmployees,
   makeIdempotencyKey,
   postRoomMessage,
   prepareOnboardingAgent,
@@ -13,6 +15,8 @@ import {
   type EmployeeSummary,
 } from "./kumiro";
 import { isFeatureDisabledError } from "./errors";
+import { formatConfirmResult, formatDrawerConfirmCopy } from "../console/agents/drawer-copy";
+import type { Locale } from "../shared/i18n";
 
 export type AgentKind = "personal" | "coding" | "byok" | "starter" | "bridge" | "custom";
 export type ModerationMode = "auto" | "approve_before_post" | "read_only";
@@ -44,25 +48,22 @@ export interface UpdateEmployeeInput {
   avatar_key?: string | null;
 }
 
+const enc = encodeURIComponent;
+const orgPath = (orgId: string, tail: string) => `/orgs/${enc(orgId)}/${tail}`;
+
 export function updateEmployee(orgId: string, employeeId: string, input: UpdateEmployeeInput) {
-  return requestJson<ExtendedEmployeeDetail>(
-    `/orgs/${encodeURIComponent(orgId)}/employees/${encodeURIComponent(employeeId)}`,
-    {
-      method: "PATCH",
-      body: input,
-      idempotencyKey: makeIdempotencyKey("emp_upd"),
-    },
-  );
+  return requestJson<ExtendedEmployeeDetail>(orgPath(orgId, `employees/${enc(employeeId)}`), {
+    method: "PATCH",
+    body: input,
+    idempotencyKey: makeIdempotencyKey("emp_upd"),
+  });
 }
 
 export function deleteEmployee(orgId: string, employeeId: string) {
-  return requestJson<{ ok: boolean; id?: string }>(
-    `/orgs/${encodeURIComponent(orgId)}/employees/${encodeURIComponent(employeeId)}`,
-    {
-      method: "DELETE",
-      idempotencyKey: makeIdempotencyKey("emp_del"),
-    },
-  );
+  return requestJson<{ ok: boolean; id?: string }>(orgPath(orgId, `employees/${enc(employeeId)}`), {
+    method: "DELETE",
+    idempotencyKey: makeIdempotencyKey("emp_del"),
+  });
 }
 
 export function sendAgentTestPing(orgId: string, roomId: string, displayName: string) {
@@ -193,9 +194,7 @@ export interface UpsertHostedRunnerInput {
 }
 
 export function getAgentRunner(orgId: string, employeeId: string) {
-  return requestJson<HostedRunnerResponse>(
-    `/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(employeeId)}/runner`,
-  );
+  return requestJson<HostedRunnerResponse>(orgPath(orgId, `agents/${enc(employeeId)}/runner`));
 }
 
 export function upsertAgentRunner(
@@ -203,19 +202,16 @@ export function upsertAgentRunner(
   employeeId: string,
   input: UpsertHostedRunnerInput,
 ) {
-  return requestJson<HostedRunnerConfig>(
-    `/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(employeeId)}/runner`,
-    {
-      method: "PUT",
-      body: input,
-      idempotencyKey: makeIdempotencyKey("runner"),
-    },
-  );
+  return requestJson<HostedRunnerConfig>(orgPath(orgId, `agents/${enc(employeeId)}/runner`), {
+    method: "PUT",
+    body: input,
+    idempotencyKey: makeIdempotencyKey("runner"),
+  });
 }
 
 export function deleteAgentRunner(orgId: string, employeeId: string) {
   return requestJson<{ ok: boolean; employee_id: string }>(
-    `/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(employeeId)}/runner`,
+    orgPath(orgId, `agents/${enc(employeeId)}/runner`),
     { method: "DELETE" },
   );
 }
@@ -245,7 +241,7 @@ export interface CreatedPushTarget {
 
 export function listAgentPushTargets(orgId: string, employeeId: string) {
   return requestJson<{ targets: AgentPushTarget[] }>(
-    `/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(employeeId)}/push-targets`,
+    orgPath(orgId, `agents/${enc(employeeId)}/push-targets`),
   );
 }
 
@@ -254,19 +250,16 @@ export function createAgentPushTarget(
   employeeId: string,
   input: { kind: PushTargetKind; url: string },
 ) {
-  return requestJson<CreatedPushTarget>(
-    `/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(employeeId)}/push-targets`,
-    {
-      method: "POST",
-      body: input,
-      idempotencyKey: makeIdempotencyKey("pushtgt"),
-    },
-  );
+  return requestJson<CreatedPushTarget>(orgPath(orgId, `agents/${enc(employeeId)}/push-targets`), {
+    method: "POST",
+    body: input,
+    idempotencyKey: makeIdempotencyKey("pushtgt"),
+  });
 }
 
 export function deleteAgentPushTarget(orgId: string, employeeId: string, targetId: string) {
   return requestJson<{ ok: boolean; id: string }>(
-    `/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(employeeId)}/push-targets/${encodeURIComponent(targetId)}`,
+    orgPath(orgId, `agents/${enc(employeeId)}/push-targets/${enc(targetId)}`),
     { method: "DELETE" },
   );
 }
@@ -342,15 +335,20 @@ export async function createByokAgent(
     },
   });
   const usd = Number.parseFloat(input.budgetUsd);
-  await upsertAgentRunner(orgId, empId, {
-    provider: input.provider,
-    model: input.model.trim(),
-    base_url: input.provider === "openai_compatible" ? input.baseUrl?.trim() : undefined,
-    api_key: input.apiKey.trim(),
-    system_prompt: input.systemPrompt || undefined,
-    monthly_budget_cents: Number.isFinite(usd) && usd > 0 ? Math.round(usd * 100) : 1000,
-    status: "active",
-  });
+  try {
+    await upsertAgentRunner(orgId, empId, {
+      provider: input.provider,
+      model: input.model.trim(),
+      base_url: input.provider === "openai_compatible" ? input.baseUrl?.trim() : undefined,
+      api_key: input.apiKey.trim(),
+      system_prompt: input.systemPrompt || undefined,
+      monthly_budget_cents: Number.isFinite(usd) && usd > 0 ? Math.round(usd * 100) : 1000,
+      status: "active",
+    });
+  } catch (err) {
+    await deleteEmployee(orgId, empId).catch(() => {});
+    throw err;
+  }
   return empId;
 }
 
@@ -380,9 +378,21 @@ export function startPresencePoll(
   intervalMs = 3000,
 ): () => void {
   let cancelled = false;
-  const roomIds = [...new Set(targets.map((t) => t[2]))];
+  const roomIds = [...new Set(targets.map((t) => t[2]).filter(Boolean))];
+  const hasRoomless = targets.some((t) => !t[2]);
   const poll = async () => {
     const byRoom = await fetchLiveRoomPresence(orgId, roomIds);
+    if (hasRoomless) {
+      try {
+        const items = await allItems((after) => listEmployees(orgId, after));
+        const live = items
+          .filter((e) => e.online && e.status !== "suspended" && e.status !== "tripped")
+          .map((e) => e.id);
+        byRoom.set("", new Set(live));
+      } catch {
+        // Ignore transient polling failures
+      }
+    }
     if (!cancelled) onUpdate(byRoom);
   };
   void poll();
@@ -394,40 +404,24 @@ export function startPresencePoll(
 }
 
 export type DrawerConfirmKind =
-  { kind: "suspend" | "delete" | "runner" } | { kind: "revoke"; token: GatewayTokenRecord };
+  | { kind: "suspend" | "delete" | "runner" }
+  | { kind: "revoke"; token: GatewayTokenRecord }
+  | { kind: "removeRoom"; roomId: string; roomName: string }
+  | { kind: "deletePush"; targetId: string };
 
-export function getDrawerConfirmCopy(c: DrawerConfirmKind | null, name: string) {
-  if (c?.kind === "suspend") {
-    return {
-      tone: "warning" as const,
-      title: "Suspend agent?",
-      description: `Suspend ${name}? Active sessions will stop until reinstated.`,
-      confirmLabel: "Suspend",
-    };
-  }
-  if (c?.kind === "delete") {
-    return {
-      tone: "danger" as const,
-      title: "Delete agent?",
-      description: `Type ${name} to permanently delete this agent.`,
-      confirmLabel: "Delete agent",
-      requireText: name,
-    };
-  }
-  if (c?.kind === "revoke") {
-    return {
-      tone: "danger" as const,
-      title: "Revoke token?",
-      description: `Revoke "${c.token.name}" (${c.token.token_prefix}…)?`,
-      confirmLabel: "Revoke",
-    };
-  }
-  return {
-    tone: "danger" as const,
-    title: "Remove hosted runner?",
-    description: "Removes the saved BYOK runner configuration for this agent.",
-    confirmLabel: "Remove runner",
-  };
+export function getDrawerConfirmCopy(
+  c: DrawerConfirmKind | null,
+  name: string,
+  locale: Locale = "en",
+) {
+  const kind = c?.kind ?? "runner";
+  const params =
+    c?.kind === "revoke"
+      ? { name, tokenName: c.token.name, tokenPrefix: c.token.token_prefix }
+      : c?.kind === "removeRoom"
+        ? { name, roomName: c.roomName }
+        : { name };
+  return formatDrawerConfirmCopy(kind, params, locale);
 }
 
 export async function runDrawerConfirmAction(
@@ -438,6 +432,10 @@ export async function runDrawerConfirmAction(
   if (action.kind === "suspend") await suspendEmployee(orgId, employeeId);
   else if (action.kind === "delete") await deleteEmployee(orgId, employeeId);
   else if (action.kind === "revoke") await revokeGatewayToken(orgId, action.token.id);
+  else if (action.kind === "removeRoom")
+    await removeAgentFromRoom(orgId, action.roomId, employeeId);
+  else if (action.kind === "deletePush")
+    await deleteAgentPushTarget(orgId, employeeId, action.targetId);
   else await deleteAgentRunner(orgId, employeeId);
 }
 
@@ -498,11 +496,12 @@ export function matchRunnerPresetId(
   );
 }
 
-export function confirmResultMessage(c: DrawerConfirmKind, name: string): string {
-  if (c.kind === "suspend") return `Suspended ${name}`;
-  if (c.kind === "delete") return `Deleted ${name}`;
-  if (c.kind === "revoke") return "Token revoked";
-  return "Runner removed";
+export function confirmResultMessage(
+  c: DrawerConfirmKind,
+  name: string,
+  locale: Locale = "en",
+): string {
+  return formatConfirmResult(c.kind, name, locale);
 }
 
 export interface RunnerFormState {

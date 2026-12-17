@@ -270,15 +270,23 @@ app.use("*", async (c, next) => {
   }
   if (c.res.status !== 101) {
     const contentType = (c.res.headers.get("content-type") ?? "").toLowerCase();
+    const contentDisposition = (c.res.headers.get("content-disposition") ?? "")
+      .trim()
+      .toLowerCase();
+    const isAttachment = contentDisposition.startsWith("attachment");
     if (
       isUltraFlagEnabled(c.env, "W1_SECURITY_HARDENING_ENABLED") &&
-      contentType.includes("text/html")
+      contentType.includes("text/html") &&
+      !isAttachment
     ) {
       applyStrictSurfaceHeaders(c, "console");
     } else {
       securityHeaders(c);
     }
-    c.header("cache-control", "no-store");
+    const existingCacheControl = (c.res.headers.get("cache-control") ?? "").trim().toLowerCase();
+    if (existingCacheControl !== "private, no-store") {
+      c.header("cache-control", "no-store");
+    }
     c.header("x-request-id", requestId);
     if (origin === "match") {
       applyCors(c, origin);

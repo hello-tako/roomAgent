@@ -897,14 +897,16 @@ export function RoomEventCard({
                   </span>
                 )}
               </Badge>
-              {operatorMode && event.type !== "room.message" && (
-                <span
-                  translate="no"
-                  className="notranslate font-mono text-[10.5px] text-[var(--k-text-muted)]"
-                >
-                  {event.type}
-                </span>
-              )}
+              {operatorMode &&
+                event.type !== "room.message" &&
+                event.type !== "message.created" && (
+                  <span
+                    translate="no"
+                    className="notranslate font-mono text-[10.5px] text-[var(--k-text-muted)]"
+                  >
+                    {event.type}
+                  </span>
+                )}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               {actions}

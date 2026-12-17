@@ -143,6 +143,33 @@ function patchEnvironment() {
     userAgent: "vitest-agent",
     clipboard: { writeText: vi.fn(async () => undefined) },
   });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/billing/plans")) {
+        return makeJsonResponse({ billing_enabled: true, pricing_public: true, plans: [] }, 200);
+      }
+      return makeJsonResponse({ ok: true }, 200);
+    }),
+  );
+}
+
+function stubPricingFetch(
+  contactSalesHandler: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+) {
+  const contactSalesMock = vi.fn(contactSalesHandler);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/billing/plans") && (!init?.method || init.method === "GET")) {
+        return makeJsonResponse({ billing_enabled: true, pricing_public: true, plans: [] }, 200);
+      }
+      return contactSalesMock(input, init);
+    }),
+  );
+  return contactSalesMock;
 }
 
 function seedSession() {
@@ -265,10 +292,9 @@ afterEach(async () => {
 
 describe("PricingPage Contact Sales modal", () => {
   it("opens modal, posts matching JSON to /v1/public/contact-sales without credentials, shows confirmation on 201, and resets form", async () => {
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = stubPricingFetch(async () =>
       makeJsonResponse({ ok: true, id: "lead_123", lead_id: "lead_123", status: "new" }, 201),
     );
-    vi.stubGlobal("fetch", fetchMock);
 
     await renderPricing();
 
@@ -335,8 +361,9 @@ describe("PricingPage Contact Sales modal", () => {
   });
 
   it("displays confirmation on 200 and omits blank optional fields", async () => {
-    const fetchMock = vi.fn(async () => makeJsonResponse({ ok: true, id: "lead_200" }, 200));
-    vi.stubGlobal("fetch", fetchMock);
+    const fetchMock = stubPricingFetch(async () =>
+      makeJsonResponse({ ok: true, id: "lead_200" }, 200),
+    );
 
     await renderPricing();
     await clickNode(host.container, findByTestId(host.container, "pricing-contact-sales-btn"));
@@ -366,13 +393,12 @@ describe("PricingPage Contact Sales modal", () => {
 
   it("displays rate-limit error on 429, prevents duplicate concurrent submits, and closes via Esc and backdrop", async () => {
     let resolveFetch!: (res: Response) => void;
-    const fetchMock = vi.fn(
+    const fetchMock = stubPricingFetch(
       () =>
         new Promise<Response>((resolve) => {
           resolveFetch = resolve;
         }),
     );
-    vi.stubGlobal("fetch", fetchMock);
 
     await renderPricing();
     await clickNode(host.container, findByTestId(host.container, "pricing-contact-sales-btn"));
@@ -422,8 +448,7 @@ describe("PricingPage Contact Sales modal", () => {
   });
 
   it("displays 400 validation error and network error gracefully", async () => {
-    const fetchMock = vi
-      .fn()
+    stubPricingFetch(async () => makeJsonResponse({ ok: true }, 200))
       .mockResolvedValueOnce(
         makeJsonResponse(
           { error: { code: "INVALID_INPUT", message: "Valid contact_email is required." } },
@@ -431,7 +456,6 @@ describe("PricingPage Contact Sales modal", () => {
         ),
       )
       .mockRejectedValueOnce(new TypeError("Failed to fetch"));
-    vi.stubGlobal("fetch", fetchMock);
 
     await renderPricing();
     await clickNode(host.container, findByTestId(host.container, "pricing-contact-sales-btn"));
@@ -472,8 +496,7 @@ describe("PricingPage Contact Sales modal", () => {
     const resetSpy = vi.fn();
     const removeSpy = vi.fn();
 
-    const fetchMock = vi
-      .fn()
+    const fetchMock = stubPricingFetch(async () => makeJsonResponse({ ok: true }, 200))
       .mockResolvedValueOnce(
         makeJsonResponse(
           { error: { code: "VERIFICATION_FAILED", message: "Verification failed." } },
@@ -481,7 +504,6 @@ describe("PricingPage Contact Sales modal", () => {
         ),
       )
       .mockResolvedValueOnce(makeJsonResponse({ ok: true, id: "lead_ts_1" }, 201));
-    vi.stubGlobal("fetch", fetchMock);
 
     await renderPricing();
     // Script is not injected before modal opens.
@@ -573,13 +595,12 @@ describe("PricingPage Contact Sales modal", () => {
 
   it("shows clear message when sitekey is empty and server returns 403 VERIFICATION_REQUIRED", async () => {
     vi.stubEnv("VITE_TURNSTILE_SITE_KEY", "");
-    const fetchMock = vi.fn(async () =>
+    stubPricingFetch(async () =>
       makeJsonResponse(
         { error: { code: "VERIFICATION_REQUIRED", message: "Verification required." } },
         403,
       ),
     );
-    vi.stubGlobal("fetch", fetchMock);
 
     await renderPricing();
     await clickNode(host.container, findByTestId(host.container, "pricing-contact-sales-btn"));
@@ -665,7 +686,10 @@ describe("LegalMarkdown inline code and Pricing CTA ref/signup gating", () => {
   it("forwards ?ref= on PricingPage and HomeBelowFold when signup is enabled, and routes to /app/login when disabled", async () => {
     const clickCardCta = async (cardTestId: string) => {
       const card = findByTestId(host.container, cardTestId);
-      const btn = card.all().find((n) => n.tagName.toLowerCase() === "button");
+      const tier = cardTestId.replace(/^(?:home-)?pricing-card-/, "");
+      const btn =
+        card.all().find((n) => n.attributes["data-testid"] === `pricing-cta-${tier}`) ??
+        card.all().find((n) => n.tagName.toLowerCase() === "button");
       if (!btn) throw new Error(`Missing CTA button in ${cardTestId}`);
       await clickNode(host.container, btn);
     };
@@ -673,7 +697,7 @@ describe("LegalMarkdown inline code and Pricing CTA ref/signup gating", () => {
     for (const [cardId, expected] of [
       ["pricing-card-free", "/app/signup?ref=partner_99"],
       ["pricing-card-pro", "/app/signup?plan=pro_yearly&ref=partner_99"],
-      ["pricing-card-team", "/app/signup?plan=team_yearly&ref=partner_99"],
+      ["pricing-card-team", "/app/signup?plan=team_yearly&seats=2&ref=partner_99"],
     ] as const) {
       await renderEl(
         <MemoryRouter key={cardId} initialEntries={["/pricing?ref=partner_99"]}>
@@ -722,7 +746,7 @@ describe("LegalMarkdown inline code and Pricing CTA ref/signup gating", () => {
     );
     await clickCardCta("home-pricing-card-team");
     expect(findByTestId(host.container, "full-location-probe").text()).toBe(
-      "/app/signup?plan=team_yearly&ref=partner_99",
+      "/app/signup?plan=team_yearly&seats=2&ref=partner_99",
     );
 
     vi.stubEnv("VITE_ENABLE_SIGNUP", "false");

@@ -44,7 +44,7 @@ export function Tabs<T extends string = string>({
   ref,
   ...rest
 }: TabsProps<T>) {
-  const buttonRefs = useRef<Map<T, HTMLButtonElement | null>>(new Map());
+  const buttonRefs = useRef<Map<T, HTMLButtonElement>>(new Map());
 
   const enabledItems = items.filter((item) => !item.disabled);
   const activeTabId = enabledItems.some((item) => item.id === value) ? value : enabledItems[0]?.id;
@@ -133,7 +133,11 @@ export function Tabs<T extends string = string>({
           <button
             key={item.id}
             ref={(node) => {
-              buttonRefs.current.set(item.id, node);
+              if (node) {
+                buttonRefs.current.set(item.id, node);
+              } else {
+                buttonRefs.current.delete(item.id);
+              }
             }}
             id={item.tabId}
             type="button"

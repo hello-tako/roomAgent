@@ -355,6 +355,16 @@ describe("M2 Room Chat UX, T033b PR N+1, and T027-BE Agent Metadata", () => {
     );
     const room = await store.createRoom(org.id, { name: "chat", departmentId: null });
     const emp = await hireAndJoin(store, org.id, ownerId, room.id, "ReactBot", "react_bot");
+    for (let i = 1; i <= 9; i += 1) {
+      await roomStub(org.id, room.id).postMessage({
+        orgId: org.id,
+        roomId: room.id,
+        actorType: "human",
+        actorId: ownerId,
+        body: `seed-${i}`,
+        idempotencyKey: `m2_react_seed_00${i}`,
+      });
+    }
     const empSess = await openBrowserSession(org, emp.id, ["room.read", "room.message.send"]);
     const cookieAuth = await seedCookieAuth(org.id, ownerId, "react");
 
@@ -862,18 +872,26 @@ describe("M2 Room Chat UX, T033b PR N+1, and T027-BE Agent Metadata", () => {
       });
       expect(typeof peerFrames[0]!.data?.expires_at).toBe("string");
 
-      // Immediate second is_typing: true is throttled; is_typing: false is immediate
+      // Immediate second is_typing: true AND immediate is_typing: false are both throttled (M-03)
       wsSender.send(JSON.stringify({ v: 1, type: "typing", data: { is_typing: true } }));
+      wsSender.send(JSON.stringify({ type: "typing", is_typing: false }));
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(peerFrames.filter((f) => f.type === "typing")).toHaveLength(1);
+      expect(senderFrames.filter((f) => f.type === "typing")).toHaveLength(0);
+
+      // After cooldown (800ms), is_typing: false broadcasts
+      await new Promise((resolve) => setTimeout(resolve, 750));
       wsSender.send(JSON.stringify({ type: "typing", is_typing: false }));
       await until(
         peerFrames,
         (l) => l.some((f) => f.type === "typing" && f.data?.is_typing === false),
-        "typing false received",
+        "typing false received after cooldown",
       );
       expect(peerFrames.filter((f) => f.type === "typing")).toHaveLength(2);
       expect(senderFrames.filter((f) => f.type === "typing")).toHaveLength(0);
 
-      // HTTP typing trigger also broadcasts without persisting
+      // HTTP typing trigger also broadcasts after cooldown without persisting
+      await new Promise((resolve) => setTimeout(resolve, 850));
       peerFrames.length = 0;
       const httpTyping = await api(`/orgs/${org.id}/rooms/${room.id}/typing`, {
         method: "POST",
@@ -1262,7 +1280,7 @@ describe("M2 Room Chat UX, T033b PR N+1, and T027-BE Agent Metadata", () => {
       ).status,
     ).toBe(403);
 
-    // Cookie without CSRF -> 403; wrong Origin -> 403; > 16 KiB -> 413
+    // Cookie without CSRF -> 403; wrong Origin -> 403; > 32 KiB -> 413
     expect(
       (
         await api(`/orgs/${org.id}/employees/${emp.id}`, {
@@ -1290,7 +1308,7 @@ describe("M2 Room Chat UX, T033b PR N+1, and T027-BE Agent Metadata", () => {
         await api(`/orgs/${org.id}/employees/${emp.id}`, {
           method: "PATCH",
           headers: cookieAuth.headers,
-          body: JSON.stringify({ system_prompt: "a".repeat(17_000) }),
+          body: JSON.stringify({ system_prompt: "a".repeat(33_000) }),
         })
       ).status,
     ).toBe(413);

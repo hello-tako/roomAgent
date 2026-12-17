@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentGuidePage } from "../landing/docs/agents/AgentGuidePage";
 import { AGENT_GUIDES, CODING_GUIDES, PERSONAL_GUIDES } from "../landing/docs/agents/catalog";
+import { useLandingSeo } from "../landing/seo";
 import { CONSOLE_URL } from "../shared/constants";
 import { I18nProvider, type Locale } from "../shared/i18n";
 import { Host, mountHost } from "./react-host";
@@ -317,5 +318,95 @@ describe("Agent guides (/docs/agents & /docs/agents/:slug)", () => {
     expect(agentsIdx).toBeGreaterThan(-1);
     expect(slugIdx).toBeGreaterThan(agentsIdx);
     expect(docsWildcardIdx).toBeGreaterThan(slugIdx);
+  });
+
+  it("renders CatalogAgentIcon SVGs for personal guides on index and hero, and preserves per-agent SEO when useLandingSeo runs", async () => {
+    const personalSlugs = [
+      "muse",
+      "cue",
+      "hark",
+      "grokbot",
+      "dots",
+      "claude-duet",
+      "openclaw",
+      "hermes",
+    ] as const;
+
+    await renderAt("/docs/agents", "en");
+    for (const slug of personalSlugs) {
+      const card = host.container
+        .all()
+        .find((n) => n.attributes["data-testid"] === `agent-card-${slug}`);
+      expect(card, `card ${slug}`).toBeDefined();
+      const icon = card!
+        .all()
+        .find((n) => n.tagName.toLowerCase() === "svg" && n.attributes["data-icon"] === slug);
+      expect(icon, `CatalogAgentIcon on index card ${slug}`).toBeDefined();
+    }
+
+    function SeoProbe() {
+      useLandingSeo({ pathname: "/docs/agents/muse", lang: "en" });
+      return null;
+    }
+
+    await act(async () => {
+      host.root.unmount();
+    });
+    host = mountHost();
+    patchDom();
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <MemoryRouter initialEntries={["/docs/agents/muse"]}>
+            <SeoProbe />
+            <Routes>
+              <Route path="/docs/agents/:slug" element={<AgentGuidePage />} />
+            </Routes>
+          </MemoryRouter>
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    const heroIcon = host.container
+      .all()
+      .find((n) => n.tagName.toLowerCase() === "svg" && n.attributes["data-icon"] === "muse");
+    expect(heroIcon).toBeDefined();
+
+    // Even when useLandingSeo re-runs after AgentGuidePage, per-agent meta is preserved.
+    const savedTitle = document.title;
+    expect(savedTitle).toContain("Meta Muse");
+    const head = document.head as unknown as PatchedHost;
+    expect(head.querySelector('meta[property="og:title"]')?.getAttribute("content")).toBe(
+      savedTitle,
+    );
+    expect(head.querySelector('meta[name="twitter:title"]')?.getAttribute("content")).toBe(
+      savedTitle,
+    );
+    expect(head.querySelector('link[rel="canonical"]')?.getAttribute("href")).toBe(
+      "https://kumiro.dev/docs/agents/muse",
+    );
+
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <SeoProbe />
+        </I18nProvider>,
+      );
+    });
+    await flush();
+    expect(document.title).toBe(savedTitle);
+    expect(head.querySelector('meta[name="description"]')?.getAttribute("content")).toContain(
+      "Meta Muse",
+    );
+    expect(head.querySelector('meta[property="og:title"]')?.getAttribute("content")).toBe(
+      savedTitle,
+    );
+    expect(
+      head.querySelector('meta[property="og:description"]')?.getAttribute("content"),
+    ).toContain("Meta Muse");
+    expect(head.querySelector('meta[name="twitter:title"]')?.getAttribute("content")).toBe(
+      savedTitle,
+    );
   });
 });

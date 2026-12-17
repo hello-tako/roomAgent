@@ -1,7 +1,9 @@
 import { act, type ReactElement } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createByokAgent } from "../api/agents";
 import { clearSession, saveSession } from "../api/session";
+import { ALL_CATALOG_AGENTS, buildMethodPayload } from "../console/agents/agent-catalog";
 import { AgentManagementDrawer } from "../console/agents/AgentManagementDrawer";
 import { UniversalConnectAgentModal } from "../console/agents/UniversalConnectAgentModal";
 import { AgentsPage, TasksPage } from "../console/TasksAndAgentsPages";
@@ -42,7 +44,10 @@ async function click(target: Host) {
 }
 
 async function setVal(el: Host, val: string, kind: "input" | "change" = "input") {
+  const tracked = el as Host & { _valueTracker?: { setValue: (v: string) => void } };
+  const prev = el.attributes.value ?? "";
   el.setAttribute("value", val);
+  tracked._valueTracker?.setValue(prev);
   const ev = new Event(kind, { bubbles: true });
   Object.defineProperty(ev, "target", { value: el });
   await act(async () => {
@@ -68,12 +73,13 @@ async function flush() {
 
 let renderKey = 0;
 
-async function render(el: ReactElement, route = "/app/agents") {
+async function render(el: ReactElement, route = "/app/agents", lang?: "en" | "vi" | "ja") {
   renderKey += 1;
+  (window.location as unknown as { search?: string }).search = lang ? `?lang=${lang}` : "";
   await act(async () => {
     host.root.render(
       <MemoryRouter key={renderKey} initialEntries={[route]}>
-        <I18nProvider>
+        <I18nProvider key={renderKey}>
           <ToastProvider>{el}</ToastProvider>
         </I18nProvider>
       </MemoryRouter>,
@@ -145,7 +151,14 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
     const tablist = byId(host.container, "connect-agent-tablist");
     expect(tablist.attributes.class).toContain("overflow-x-auto");
     expect(tablist.attributes.class).toContain("whitespace-nowrap");
+    expect(tablist.attributes.class).toContain("shrink-0");
+    expect(tablist.attributes.class).toContain("min-h-[44px]");
+    expect(tablist.attributes.class).toContain("items-center");
     expect(tablist.attributes.class).not.toContain("grid-cols-3");
+    const modal = byId(host.container, "connect-agent-modal");
+    const modalBox = modal.children.find((n) => n.attributes.class?.includes("max-h-[90vh]"));
+    expect(modalBox?.attributes.class).toContain("overflow-hidden");
+    expect(modalBox?.attributes.class).not.toContain("overflow-y-auto");
     expect(byId(host.container, "connect-tab-personal").attributes["aria-selected"]).toBe("true");
 
     const featured = byId(host.container, "featured-personal-agents");
@@ -154,6 +167,14 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
     expect(featured.text()).toContain("Hark");
 
     const harkCard = byId(host.container, "agent-card-hark");
+    expect(harkCard.attributes.role).toBeUndefined();
+    expect(harkCard.attributes.tabindex).toBeUndefined();
+    const hasNestedButton = (node: Host, insideInteractive = false): boolean => {
+      const isInteractive = node.tagName === "button" || node.attributes.role === "button";
+      if (isInteractive && insideInteractive) return true;
+      return node.children.some((c) => hasNestedButton(c, insideInteractive || isInteractive));
+    };
+    expect(hasNestedButton(harkCard)).toBe(false);
     expect(harkCard.text()).toContain("Email / Periodic");
     await click(byId(host.container, "hark-card-mode-custom"));
     expect(byId(host.container, "agent-card-hark").text()).toContain("Instant wake");
@@ -534,5 +555,433 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
     expect(banner).toContain("not enabled yet");
     expect(banner).not.toContain("Verify your role permissions");
     expect(banner).not.toContain("FEATURE_DISABLED");
+  });
+
+  it("gates removeRoom and deletePush behind ConfirmDialog in AgentManagementDrawer", async () => {
+    let roomRemoved = false;
+    let pushDeleted = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const path = new URL(input).pathname;
+        const method = init?.method ?? "GET";
+        if (path === `/orgs/${ORG}/employees/emp_9` && method === "GET") {
+          return Response.json({
+            id: "emp_9",
+            display_name: "Muse Helper",
+            status: "active",
+            created_at: "2026-12-17T00:00:00Z",
+            roles: [],
+            permissions: [],
+            agent_kind: "personal",
+          });
+        }
+        if (path === `/orgs/${ORG}/rooms/room_1` && method === "GET") {
+          return Response.json({
+            room: ROOMS[0],
+            members: roomRemoved ? [] : [{ employee_id: "emp_9", display_name: "Muse Helper" }],
+            task_counts: [],
+            head_seq: 1,
+            presence: [],
+          });
+        }
+        if (path === `/orgs/${ORG}/rooms/room_1/controls` && method === "POST") {
+          roomRemoved = true;
+          return Response.json({ ok: true });
+        }
+        if (path === `/orgs/${ORG}/agents/emp_9/push-targets` && method === "GET") {
+          return Response.json({
+            targets: pushDeleted
+              ? []
+              : [
+                  {
+                    id: "pt_1",
+                    kind: "webhook",
+                    url: "https://agent.example/hook",
+                    status: "active",
+                  },
+                ],
+          });
+        }
+        if (path === `/orgs/${ORG}/agents/emp_9/push-targets/pt_1` && method === "DELETE") {
+          pushDeleted = true;
+          return Response.json({ ok: true, id: "pt_1" });
+        }
+        return Response.json({});
+      }),
+    );
+
+    await render(
+      <AgentManagementDrawer open orgId={ORG} employeeId="emp_9" rooms={ROOMS} onClose={vi.fn()} />,
+    );
+    await click(byId(host.container, "drawer-tab-rooms"));
+    await flush();
+    await click(byId(host.container, "drawer-remove-room-room_1"));
+    expect(hasId(host.container, "confirm-dialog")).toBe(true);
+    expect(roomRemoved).toBe(false);
+    await click(byId(host.container, "confirm-dialog-confirm"));
+    await flush();
+    expect(roomRemoved).toBe(true);
+
+    await click(byId(host.container, "drawer-tab-push"));
+    await flush();
+    await click(byId(host.container, "drawer-delete-push-pt_1"));
+    expect(hasId(host.container, "confirm-dialog")).toBe(true);
+    expect(pushDeleted).toBe(false);
+    await click(byId(host.container, "confirm-dialog-confirm"));
+    await flush();
+    expect(pushDeleted).toBe(true);
+  });
+
+  it("localizes AgentManagementDrawer in VI and JA and resets confirm/prof on employee switch without spamming rooms", async () => {
+    let roomFetches = 0;
+    let resolveRoom1!: (r: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const path = new URL(input).pathname;
+        if (path === `/orgs/${ORG}/employees/emp_1`) {
+          return Response.json({
+            id: "emp_1",
+            display_name: "Alpha",
+            status: "active",
+            created_at: "2026-12-17T00:00:00Z",
+            roles: [],
+            permissions: [],
+            agent_kind: "personal",
+            description: "Old desc",
+          });
+        }
+        if (path === `/orgs/${ORG}/employees/emp_2`) {
+          return Response.json({
+            id: "emp_2",
+            display_name: "Beta",
+            status: "suspended",
+            created_at: "2026-12-17T00:00:00Z",
+            roles: [],
+            permissions: [],
+            agent_kind: "coding",
+            description: "New desc",
+          });
+        }
+        if (path === `/orgs/${ORG}/rooms/room_1`) {
+          roomFetches += 1;
+          if (roomFetches === 1) {
+            return new Promise<Response>((res) => {
+              resolveRoom1 = res;
+            });
+          }
+          return Response.json({
+            room: ROOMS[0],
+            members: [],
+            task_counts: [],
+            head_seq: 1,
+            presence: [],
+          });
+        }
+        if (path.endsWith("/runner")) return Response.json({ runner: null });
+        return Response.json({});
+      }),
+    );
+
+    await render(
+      <AgentManagementDrawer
+        open
+        orgId={ORG}
+        employeeId="emp_1"
+        rooms={[{ id: "room_1", name: "general" }]}
+        onClose={vi.fn()}
+      />,
+      "/app/agents",
+      "vi",
+    );
+    expect(byId(host.container, "drawer-tab-profile").text()).toBe("Hồ sơ");
+    expect(byId(host.container, "drawer-tab-danger").text()).toBe("Vùng nguy hiểm");
+    expect(host.container.text()).toContain("Đang hoạt động");
+
+    await render(
+      <AgentManagementDrawer
+        open
+        orgId={ORG}
+        employeeId="emp_2"
+        rooms={[{ id: "room_1", name: "general" }]}
+        onClose={vi.fn()}
+      />,
+      "/app/agents",
+      "ja",
+    );
+    expect(byId(host.container, "drawer-tab-profile").text()).toBe("プロフィール");
+    expect(byId(host.container, "drawer-tab-danger").text()).toBe("危険ゾーン");
+    expect(host.container.text()).toContain("一時停止中");
+
+    // Re-rendering with fresh rooms array of same IDs does not spam loadSec("rooms")
+    const onClose = vi.fn();
+    await act(async () => {
+      host.root.render(
+        <MemoryRouter key={99} initialEntries={["/app/agents"]}>
+          <I18nProvider key={99}>
+            <ToastProvider>
+              <AgentManagementDrawer
+                open
+                orgId={ORG}
+                employeeId="emp_1"
+                rooms={[{ id: "room_1", name: "general" }]}
+                onClose={onClose}
+              />
+            </ToastProvider>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+    await click(byId(host.container, "drawer-tab-rooms"));
+    await flush();
+    expect(roomFetches).toBe(1);
+    await act(async () => {
+      host.root.render(
+        <MemoryRouter key={99} initialEntries={["/app/agents"]}>
+          <I18nProvider key={99}>
+            <ToastProvider>
+              <AgentManagementDrawer
+                open
+                orgId={ORG}
+                employeeId="emp_1"
+                rooms={[{ id: "room_1", name: "general" }]}
+                onClose={onClose}
+              />
+            </ToastProvider>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+    expect(roomFetches).toBe(1);
+
+    // Switch employee mid-fetch: open confirm dialog & edit profile, then verify both reset and stale emp_1 room response is ignored
+    await click(byId(host.container, "drawer-tab-profile"));
+    const nameInput = host.container.all().find((n) => n.attributes.id === "dr-name")!;
+    await setVal(nameInput, "Dirty Name", "input");
+    await click(byId(host.container, "drawer-tab-danger"));
+    const suspBtn = host.container
+      .all()
+      .find((n) => n.tagName === "button" && n.text().includes("一時停止"))!;
+    await click(suspBtn);
+    expect(hasId(host.container, "confirm-dialog")).toBe(true);
+    await act(async () => {
+      host.root.render(
+        <MemoryRouter key={99} initialEntries={["/app/agents"]}>
+          <I18nProvider key={99}>
+            <ToastProvider>
+              <AgentManagementDrawer
+                open
+                orgId={ORG}
+                employeeId="emp_2"
+                rooms={[{ id: "room_1", name: "general" }]}
+                onClose={onClose}
+              />
+            </ToastProvider>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+    expect(hasId(host.container, "confirm-dialog")).toBe(false);
+    await click(byId(host.container, "drawer-tab-profile"));
+    expect(host.container.all().find((n) => n.attributes.id === "dr-name")?.attributes.value).toBe(
+      "Beta",
+    );
+    await click(byId(host.container, "drawer-tab-rooms"));
+    await flush();
+    await act(async () => {
+      resolveRoom1(
+        Response.json({
+          room: ROOMS[0],
+          members: [{ employee_id: "emp_1", display_name: "Alpha" }],
+          task_counts: [],
+          head_seq: 1,
+          presence: [],
+        }),
+      );
+    });
+    await flush();
+    expect(hasId(host.container, "drawer-remove-room-room_1")).toBe(false);
+
+    // pickPreset replaces model on default/provider change, preserves custom model on same provider
+    await click(byId(host.container, "drawer-tab-runner"));
+    await flush();
+    const presetSel = host.container.all().find((n) => n.attributes.id === "dr-preset")!;
+    const modelInput = () => host.container.all().find((n) => n.attributes.id === "dr-model")!;
+    await setVal(presetSel, "xai-grok", "change");
+    expect(modelInput().attributes.value).toBe("grok-3");
+    await setVal(presetSel, "deepseek", "change");
+    expect(modelInput().attributes.value).toBe("deepseek-chat");
+    await setVal(modelInput(), "my-custom-model", "input");
+    expect(modelInput().attributes.value).toBe("my-custom-model");
+    await setVal(presetSel, "groq", "change");
+    expect(modelInput().attributes.value).toBe("my-custom-model");
+    await setVal(presetSel, "anthropic", "change");
+    expect(modelInput().attributes.value).toBe("claude-sonnet-4-5");
+  });
+
+  it("createByokAgent rolls back employee on upsertAgentRunner failure and bridge payload points to Integrations", async () => {
+    const deleted: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const path = new URL(input).pathname;
+        const method = init?.method ?? "GET";
+        if (path === `/orgs/${ORG}/employees` && method === "POST") {
+          return Response.json({ id: "emp_orphan", display_name: "Neo", status: "active" });
+        }
+        if (path.endsWith("/roles") || path.endsWith("/runtime-bindings"))
+          return Response.json({ ok: true });
+        if (path === `/orgs/${ORG}/employees/emp_orphan` && method === "PATCH")
+          return Response.json({ id: "emp_orphan", display_name: "Neo", status: "active" });
+        if (path === `/orgs/${ORG}/agents/emp_orphan/runner` && method === "PUT")
+          return Response.json({ error: { message: "bad key" } }, { status: 400 });
+        if (path === `/orgs/${ORG}/employees/emp_orphan` && method === "DELETE") {
+          deleted.push(path);
+          return Response.json({ ok: true });
+        }
+        return Response.json({});
+      }),
+    );
+
+    await expect(
+      createByokAgent(ORG, {
+        displayName: "Neo",
+        presetId: "fpt-neo",
+        provider: "openai_compatible",
+        iconId: "fpt-neo",
+        roleId: "writing",
+        baseUrl: "https://token-api.fpt.ai/v1",
+        model: "DeepSeek-R1",
+        apiKey: "bad",
+        budgetUsd: "10",
+      }),
+    ).rejects.toThrow();
+    expect(deleted).toEqual([`/orgs/${ORG}/employees/emp_orphan`]);
+
+    const slack = ALL_CATALOG_AGENTS.find((a) => a.id === "slack")!;
+    const en = buildMethodPayload(slack, slack.primaryMethod, {
+      joinCode: "CODE-1",
+      locale: "en",
+    })!;
+    const viText = buildMethodPayload(slack, slack.primaryMethod, {
+      joinCode: "CODE-1",
+      locale: "vi",
+    })!;
+    const jaText = buildMethodPayload(slack, slack.primaryMethod, {
+      joinCode: "CODE-1",
+      locale: "ja",
+    })!;
+    expect(en).toContain("/app/integrations");
+    expect(en).not.toContain("Settings -> Connectors");
+    expect(viText).toContain("Tích hợp");
+    expect(jaText).toContain("連携");
+  });
+
+  it("polls listEmployees for roomless waiting invites, calls onProvisioned on close, and guards AgentsPage/TasksPage LOWs", async () => {
+    let online = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const path = new URL(input).pathname;
+        const method = init?.method ?? "GET";
+        if (path === `/orgs/${ORG}/employees` && method === "POST") {
+          return Response.json({ id: "emp_noroom", display_name: "Meta Muse", status: "active" });
+        }
+        if (path.endsWith("/roles") || path.endsWith("/runtime-bindings"))
+          return Response.json({ ok: true });
+        if (path === `/orgs/${ORG}/employees/emp_noroom` && method === "PATCH")
+          return Response.json({ id: "emp_noroom", display_name: "Meta Muse", status: "active" });
+        if (path.endsWith("/join-codes"))
+          return Response.json({
+            join_id: "j_1",
+            code: "CODE-NR",
+            expires_at: "2099-01-01T00:00:00Z",
+          });
+        if (path === `/orgs/${ORG}/employees` && method === "GET") {
+          return Response.json({
+            items: [
+              {
+                id: "emp_noroom",
+                display_name: "Meta Muse",
+                status: "active",
+                created_at: "2026-12-17T00:00:00Z",
+                online,
+              },
+              {
+                id: "emp_susp",
+                display_name: "Suspended Bot",
+                status: "suspended",
+                created_at: "2026-12-17T00:00:00Z",
+                online: false,
+              },
+            ],
+            next_cursor: null,
+          });
+        }
+        if (path.endsWith("/sessions")) return Response.json({ sessions: [] });
+        if (path === `/orgs/${ORG}/tasks` && method === "GET") {
+          return Response.json({
+            items: [
+              {
+                id: "tsk_1",
+                title: "Demo",
+                state: "QUEUED",
+                assignee_id: null,
+                room_id: "room_1",
+                handoff_count: 0,
+                pause_reason: null,
+                updated_at: "2026-12-17T00:00:00Z",
+              },
+            ],
+            next_cursor: null,
+          });
+        }
+        if (path === `/orgs/${ORG}/tasks/tsk_1`)
+          return Response.json({ error: { message: "boom" } }, { status: 500 });
+        if (path.endsWith("/ops/board")) return Response.json({ tasks: [], next_offset: null });
+        if (path.endsWith("/github/repos")) return Response.json({ repositories: [] });
+        return Response.json({});
+      }),
+    );
+
+    const onClose = vi.fn();
+    const onProvisioned = vi.fn();
+    online = true;
+    await render(
+      <UniversalConnectAgentModal
+        open
+        orgId={ORG}
+        rooms={[]}
+        onClose={onClose}
+        onProvisioned={onProvisioned}
+      />,
+    );
+    await click(byId(host.container, "connect-agent-backdrop"));
+    expect(onProvisioned).not.toHaveBeenCalled();
+
+    await click(byId(host.container, "agent-card-muse"));
+    await click(byId(host.container, "issue-invite-btn"));
+    await flush();
+    expect(byId(host.container, "connect-status-radar").text()).toContain("Connected!");
+    await click(byId(host.container, "connect-agent-backdrop"));
+    expect(onProvisioned).toHaveBeenCalledTimes(1);
+
+    // Suspended agent hides Suspend button
+    await render(<AgentsPage />, "/app/agents");
+    const suspendBtns = host.container
+      .all()
+      .filter((n) => n.tagName === "button" && n.text() === "Suspend");
+    expect(suspendBtns).toHaveLength(1);
+
+    // TasksPage getTask failure surfaces error toast instead of rejecting
+    await render(<TasksPage />, "/app/tasks?tab=list");
+    const row = host.container.all().find((n) => n.tagName === "tr" && n.text().includes("Demo"))!;
+    await click(row);
+    await flush();
+    expect(host.container.text()).toContain("boom");
   });
 });

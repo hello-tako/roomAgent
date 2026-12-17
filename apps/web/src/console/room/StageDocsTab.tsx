@@ -1,10 +1,17 @@
 import { ExternalLink, FileText, Film, Plus, Search } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { searchRoomMemory } from "../../api/v9";
 import { listArtifactShares, type RichArtifactRecord } from "../../api/w3";
 import { Badge } from "../../shared/ui";
+import { isSafeHttpUrl } from "../RoomMarkdown";
 import { useRoomCopy } from "./room-i18n";
 import { formatFileSize, isFountainName, type NormalizedMemoryNote } from "./room-utils";
+
+function safeShareHref(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return /^\/(?!\/)/.test(trimmed) || isSafeHttpUrl(trimmed) ? trimmed : null;
+}
 
 export function StageDocsTab({
   orgId,
@@ -29,8 +36,14 @@ export function StageDocsTab({
   const [selectedTag, setSelectedTag] = useState("all");
   const [searchedNotes, setSearchedNotes] = useState<NormalizedMemoryNote[] | null>(null);
 
+  const roomIdRef = useRef(roomId);
+  roomIdRef.current = roomId;
+
   useEffect(() => {
     setShareLinks({});
+    setMemoryQuery("");
+    setSelectedTag("all");
+    setSearchedNotes(null);
   }, [roomId]);
 
   useEffect(() => {
@@ -83,12 +96,17 @@ export function StageDocsTab({
   }, [memoryNotes, memoryQuery, searchedNotes, selectedTag]);
 
   const loadShare = async (artifactId: string) => {
+    const targetRoomId = roomId;
     try {
-      const res = await listArtifactShares(orgId, roomId, artifactId);
+      const res = await listArtifactShares(orgId, targetRoomId, artifactId);
+      if (roomIdRef.current !== targetRoomId) return;
       const active = res.items.find((s) => !s.revoked_at && (s.share_token || s.share_path));
-      const href = active?.share_token ? `/s/${active.share_token}` : (active?.share_path ?? null);
+      const href = active?.share_token
+        ? `/s/${encodeURIComponent(active.share_token)}`
+        : safeShareHref(active?.share_path);
       setShareLinks((prev) => ({ ...prev, [artifactId]: href }));
     } catch {
+      if (roomIdRef.current !== targetRoomId) return;
       setShareLinks((prev) => ({ ...prev, [artifactId]: null }));
     }
   };
@@ -110,7 +128,7 @@ export function StageDocsTab({
         ) : (
           <div className="space-y-1.5">
             {artifacts.map((art) => {
-              const shareHref = shareLinks[art.id];
+              const shareHref = safeShareHref(shareLinks[art.id]);
               return (
                 <div
                   key={art.id}

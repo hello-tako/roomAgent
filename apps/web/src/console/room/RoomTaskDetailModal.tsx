@@ -17,14 +17,14 @@ import {
 import { Badge, Modal, useToast } from "../../shared/ui";
 import { RoomMarkdown } from "../RoomMarkdown";
 import { createRoomMemoryNote } from "./room-api";
-import { useRoomCopy } from "./room-i18n";
+import { useRoomCopy, type RoomCopyKey } from "./room-i18n";
 import { formatDateShort, formatTimeShort, type RoomBoardTask } from "./room-utils";
 
-const STATUS_ACTIONS: Array<{ command: string; label: string }> = [
-  { command: "start", label: "Start" },
-  { command: "submit", label: "Submit" },
-  { command: "complete", label: "Complete" },
-  { command: "cancel", label: "Cancel" },
+const STATUS_ACTIONS: Array<{ command: string; labelKey: RoomCopyKey }> = [
+  { command: "start", labelKey: "taskActionStart" },
+  { command: "submit", labelKey: "taskActionSubmit" },
+  { command: "complete", labelKey: "taskActionComplete" },
+  { command: "cancel", labelKey: "taskActionCancel" },
 ];
 
 export function taskStateTone(
@@ -32,7 +32,7 @@ export function taskStateTone(
 ): "success" | "danger" | "warning" | "violet" | "neutral" {
   if (state === "COMPLETED" || state === "APPROVED") return "success";
   if (state === "FAILED" || state === "BLOCKED" || state === "CANCELLED") return "danger";
-  if (state === "REVIEW" || state === "REVISION") return "warning";
+  if (state === "REVIEW" || state === "REVISION" || state === "AWAITING_APPROVAL") return "warning";
   return "violet";
 }
 
@@ -64,18 +64,21 @@ export function RoomTaskDetailModal({
   const [posting, setPosting] = useState(false);
   const [cmdBusy, setCmdBusy] = useState<string | null>(null);
 
+  const taskId = task?.id ?? null;
+
   useEffect(() => {
-    if (!task) {
-      setDetail(null);
-      setComments([]);
-      setCommentDraft("");
+    setDetail(null);
+    setComments([]);
+    setCommentDraft("");
+    if (!taskId) {
+      setLoadingComments(false);
       return;
     }
     let cancelled = false;
     setLoadingComments(true);
     void Promise.all([
-      getTask(orgId, task.id).catch(() => null),
-      listTaskComments(orgId, task.id).catch(() => ({
+      getTask(orgId, taskId).catch(() => null),
+      listTaskComments(orgId, taskId).catch(() => ({
         items: [] as TaskComment[],
         next_cursor: null,
       })),
@@ -88,7 +91,7 @@ export function RoomTaskDetailModal({
     return () => {
       cancelled = true;
     };
-  }, [orgId, task]);
+  }, [orgId, taskId]);
 
   useEffect(() => {
     if (!incomingComment || !task || incomingComment.task_id !== task.id) return;
@@ -180,7 +183,7 @@ export function RoomTaskDetailModal({
                 onClick={() => void handleCommand(act.command)}
                 className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent-border)] hover:text-[var(--k-accent)] disabled:opacity-45"
               >
-                {act.label}
+                {t(act.labelKey)}
               </button>
             ))}
           </div>
@@ -199,7 +202,11 @@ export function RoomTaskDetailModal({
               {comments.map((comment) => {
                 const author =
                   comment.actor_name ?? (memberNames.get(comment.actor_id) || comment.actor_id);
-                const canDelete = Boolean(currentUserId && comment.actor_id === currentUserId);
+                const canDelete = Boolean(
+                  currentUserId &&
+                  comment.actor_type === "human" &&
+                  comment.actor_id === currentUserId,
+                );
                 return (
                   <div
                     key={comment.id}

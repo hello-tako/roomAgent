@@ -1,5 +1,5 @@
 import { ConfirmDialog } from "@ai-company/ui/ConfirmDialog";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { isFeatureDisabledError } from "../api/errors";
 import { applyRoomControl, errorText, postRoomMessage, type RoomEvent } from "../api/kumiro";
@@ -9,7 +9,7 @@ import { useConsole } from "./ConsoleLayout";
 import { AgentManagementDrawer } from "./agents/AgentManagementDrawer";
 import { UniversalConnectAgentModal } from "./agents/UniversalConnectAgentModal";
 import { useRoomMode } from "./room-mode";
-import { RoomComposer } from "./room/RoomComposer";
+import { RoomComposer, type RoomComposerProps } from "./room/RoomComposer";
 import { RoomHeader } from "./room/RoomHeader";
 import { RoomMessageList } from "./room/RoomMessageList";
 import { RoomRightStage } from "./room/RoomRightStage";
@@ -23,7 +23,7 @@ import {
   uploadInlineAttachment,
 } from "./room/room-api";
 import { useRoomCopy } from "./room/room-i18n";
-import type { PendingAttachment, RoomBoardTask } from "./room/room-utils";
+import { isAbortError, type RoomBoardTask } from "./room/room-utils";
 import { useRoomData } from "./room/useRoomData";
 import { useRoomLayout } from "./room/useRoomLayout";
 
@@ -55,8 +55,12 @@ export function RoomPage() {
   const [confirmKind, setConfirmKind] = useState<"emergency" | "archive" | null>(null);
   const [sending, setSending] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
+  const [archiveBusy, setArchiveBusy] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [artifactsVersion, setArtifactsVersion] = useState(0);
+  const activeRoomIdRef = useRef(activeRoomId);
+  activeRoomIdRef.current = activeRoomId;
+  const sendSeqRef = useRef(0);
 
   const openSearchShortcut = useCallback(() => {
     setSearchOpen(true);
@@ -69,6 +73,8 @@ export function RoomPage() {
   useEffect(() => {
     setActiveThreadRoot(null);
     setSelectedTask(null);
+    sendSeqRef.current += 1;
+    setSending(false);
   }, [activeRoomId]);
 
   useEffect(() => {
@@ -78,38 +84,64 @@ export function RoomPage() {
     }
   }, [navigate, paramRoomId, rooms, searchParams]);
 
-  const handleSend = useCallback(
-    async (body: string, attachments: PendingAttachment[]): Promise<boolean> => {
-      if (!orgId || !activeRoomId || sending) return false;
+  const handleSend: RoomComposerProps["onSend"] = useCallback(
+    async (body, attachments, { signal, onAttachmentUploaded, onAttachmentFailed }) => {
+      if (!orgId || !activeRoomId || sending) return { ok: false };
+      const targetRoomId = activeRoomId;
+      const seq = ++sendSeqRef.current;
       setSending(true);
+      let currentFile: string | null = null;
+      let currentAttId: string | null = null;
+      let uploadedAny = false;
       try {
         const refs: string[] = [];
         for (const att of attachments) {
-          const uploaded = await uploadInlineAttachment(orgId, activeRoomId, att.file);
+          if (signal.aborted) return { ok: false, aborted: true };
+          if (att.uploadedReference) {
+            refs.push(att.uploadedReference);
+            continue;
+          }
+          currentFile = att.file.name;
+          currentAttId = att.id;
+          const uploaded = await uploadInlineAttachment(orgId, targetRoomId, att.file, signal);
+          onAttachmentUploaded(att.id, uploaded.referenceText);
           refs.push(uploaded.referenceText);
+          uploadedAny = true;
+          currentFile = null;
+          currentAttId = null;
         }
-        if (refs.length > 0) setArtifactsVersion((v) => v + 1);
+        if (signal.aborted || activeRoomIdRef.current !== targetRoomId) {
+          return { ok: false, aborted: true };
+        }
+        if (uploadedAny) setArtifactsVersion((v) => v + 1);
         const finalBody = [body, ...refs].filter(Boolean).join("\n\n").trim();
-        if (!finalBody) return false;
-        const posted = await postRoomMessage(orgId, activeRoomId, finalBody);
-        data.mergeIncomingEvents([posted.event]);
-        return true;
-      } catch (err: unknown) {
-        if (isFeatureDisabledError(err)) {
-          pushToast({ tone: "info", title: t("uploadUnavailable") });
-        } else {
-          pushToast({ tone: "error", title: errorText(err, t("sendFailed")) });
+        if (!finalBody) return { ok: false };
+        const posted = await postRoomMessage(orgId, targetRoomId, finalBody);
+        if (activeRoomIdRef.current === targetRoomId) {
+          data.mergeIncomingEvents([posted.event]);
         }
-        return false;
+        return { ok: true };
+      } catch (err: unknown) {
+        if (uploadedAny) setArtifactsVersion((v) => v + 1);
+        if (signal.aborted || isAbortError(err)) return { ok: false, aborted: true };
+        if (currentAttId) onAttachmentFailed(currentAttId);
+        const disabled = isFeatureDisabledError(err);
+        const msg = disabled
+          ? t("uploadUnavailable")
+          : currentFile
+            ? `${t("uploadFileFailedPrefix")} ${currentFile}: ${errorText(err, t("sendFailed"))}`
+            : errorText(err, t("sendFailed"));
+        pushToast({ tone: disabled ? "info" : "error", title: msg });
+        return { ok: false, error: msg };
       } finally {
-        setSending(false);
+        if (sendSeqRef.current === seq) setSending(false);
       }
     },
     [activeRoomId, data.mergeIncomingEvents, orgId, pushToast, sending, t],
   );
 
-  const handleRoomControl = async (action: "pause" | "resume") => {
-    if (!orgId || !activeRoomId || pauseBusy) return;
+  const handleRoomControl = async (action: "pause" | "resume"): Promise<boolean> => {
+    if (!orgId || !activeRoomId || pauseBusy) return false;
     setPauseBusy(true);
     try {
       await applyRoomControl(orgId, activeRoomId, action);
@@ -118,22 +150,29 @@ export function RoomPage() {
         title: action === "resume" ? t("roomResumedToast") : t("roomPausedToast"),
       });
       await data.refreshSidePanels();
+      return true;
     } catch (err: unknown) {
       pushToast({ tone: "error", title: errorText(err, t("sendFailed")) });
+      return false;
     } finally {
       setPauseBusy(false);
     }
   };
 
-  const handleArchive = async () => {
-    if (!orgId || !activeRoomId) return;
+  const handleArchive = async (): Promise<boolean> => {
+    if (!orgId || !activeRoomId || archiveBusy) return false;
+    setArchiveBusy(true);
     try {
       await archiveRoom(orgId, activeRoomId);
       pushToast({ tone: "success", title: t("roomArchivedToast") });
       await refreshRooms();
       void navigate(`${CONSOLE_URL}/rooms`, { replace: true });
+      return true;
     } catch (err: unknown) {
       pushToast({ tone: "error", title: errorText(err, t("sendFailed")) });
+      return false;
+    } finally {
+      setArchiveBusy(false);
     }
   };
 
@@ -154,8 +193,8 @@ export function RoomPage() {
     id: string,
     action: "approve" | "reject",
     editedBody?: string,
-  ) => {
-    if (!orgId || !activeRoomId) return;
+  ): Promise<boolean> => {
+    if (!orgId || !activeRoomId) return false;
     try {
       await decidePendingMessage(orgId, activeRoomId, id, action, editedBody);
       data.setPendingApprovals((prev) => prev.filter((item) => item.id !== id));
@@ -163,10 +202,14 @@ export function RoomPage() {
         tone: "success",
         title: action === "approve" ? t("pendingPublished") : t("pendingRejected"),
       });
+      return true;
     } catch (err: unknown) {
       pushToast({ tone: "error", title: errorText(err, t("pendingActionFailed")) });
+      return false;
     }
   };
+
+  const roomOptions = useMemo(() => rooms.map((r) => ({ id: r.id, name: r.name })), [rooms]);
 
   const activeThreadRecord = useMemo(
     () =>
@@ -225,11 +268,10 @@ export function RoomPage() {
   }
 
   const isPaused = data.detail.room.status === "paused";
-  const roomOptions = rooms.map((r) => ({ id: r.id, name: r.name }));
   const selectedAgentSummary = data.orgEmployees.find((e) => e.id === selectedAgentId);
 
   return (
-    <div className="flex h-[calc(100dvh-6.5rem)] flex-col overflow-hidden bg-[var(--k-bg)] lg:h-[calc(100dvh-3.25rem)]">
+    <div className="flex h-[calc(100dvh-7rem-env(safe-area-inset-bottom))] flex-col overflow-hidden bg-[var(--k-bg)] md:h-[calc(100dvh-3.5rem)]">
       <RoomHeader
         roomName={data.detail.room.name}
         isPaused={isPaused}
@@ -252,11 +294,11 @@ export function RoomPage() {
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <section
-          aria-label="Room activity stream"
+          aria-label={t("activityStreamLabel")}
           className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--k-bg)]"
         >
           <RoomMessageList
-            key={activeRoomId}
+            key={`list-${activeRoomId}`}
             orgId={orgId}
             roomId={activeRoomId}
             events={data.events}
@@ -290,6 +332,7 @@ export function RoomPage() {
             searchFocusNonce={searchFocusNonce}
           />
           <RoomComposer
+            key={activeRoomId}
             isPaused={isPaused}
             sending={sending}
             operatorMode={operatorMode}
@@ -349,7 +392,14 @@ export function RoomPage() {
         onThreadUpdated={(updated) =>
           data.setThreads((prev) =>
             prev.some((tr) => tr.id === updated.id)
-              ? prev.map((tr) => (tr.id === updated.id ? updated : tr))
+              ? prev.map((tr) =>
+                  tr.id === updated.id
+                    ? {
+                        ...updated,
+                        message_count: Math.max(tr.message_count, updated.message_count),
+                      }
+                    : tr,
+                )
               : [...prev, updated],
           )
         }
@@ -390,7 +440,10 @@ export function RoomPage() {
         roomId={activeRoomId}
         roomName={data.detail.room.name}
         rooms={roomOptions}
-        onClose={() => setConnectOpen(false)}
+        onClose={() => {
+          setConnectOpen(false);
+          void data.refreshSidePanels();
+        }}
         onAgentConnected={() => void data.loadRoom()}
       />
 
@@ -419,10 +472,16 @@ export function RoomPage() {
         confirmLabel={t("emergencyStopConfirm")}
         cancelLabel={t("cancel")}
         busy={pauseBusy}
-        onCancel={() => setConfirmKind(null)}
+        onCancel={() => {
+          if (!pauseBusy) setConfirmKind(null);
+        }}
         onConfirm={async () => {
-          setConfirmKind(null);
-          await handleRoomControl("pause");
+          try {
+            const ok = await handleRoomControl("pause");
+            if (ok) setConfirmKind(null);
+          } catch {
+            // Keep dialog open on error.
+          }
         }}
       />
 
@@ -433,10 +492,17 @@ export function RoomPage() {
         description={t("archiveDesc")}
         confirmLabel={t("archiveConfirm")}
         cancelLabel={t("cancel")}
-        onCancel={() => setConfirmKind(null)}
+        busy={archiveBusy}
+        onCancel={() => {
+          if (!archiveBusy) setConfirmKind(null);
+        }}
         onConfirm={async () => {
-          setConfirmKind(null);
-          await handleArchive();
+          try {
+            const ok = await handleArchive();
+            if (ok) setConfirmKind(null);
+          } catch {
+            // Keep dialog open on error.
+          }
         }}
       />
     </div>

@@ -16,14 +16,18 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { useSearchParams } from "react-router-dom";
 import {
-  listRoomBoard,
-  type ExtendedEmployeeSummary,
-  type ModerationMode,
-  type RoomBoardTaskMeta,
-} from "../api/agents";
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import { useSearchParams } from "react-router-dom";
+import { listRoomBoard, type ExtendedEmployeeSummary, type RoomBoardTaskMeta } from "../api/agents";
 import {
   createTask,
   errorText,
@@ -63,6 +67,12 @@ import { AgentManagementDrawer } from "./agents/AgentManagementDrawer";
 import { UniversalConnectAgentModal } from "./agents/UniversalConnectAgentModal";
 import { TaskBoard, boardCommands } from "../shared/TaskBoard";
 import { TASK_STATES } from "../../../../packages/domain/src/task-machine";
+import {
+  agentKindLabel,
+  getTasksAgentsCopy,
+  moderationLabel,
+  taskStateLabel,
+} from "./tasks-agents-copy";
 import type { W2TabId } from "./W2RuntimePage";
 
 const W2RuntimePage = lazy(() => import("./W2RuntimePage"));
@@ -97,12 +107,6 @@ function formatDueDate(iso?: string | null): string | null {
   return iso.slice(0, 10);
 }
 
-function moderationLabel(mode?: ModerationMode | null): string | null {
-  if (mode === "approve_before_post") return "Approve before post";
-  if (mode === "read_only") return "Read only";
-  return null;
-}
-
 function taskTone(state: string): "success" | "warning" | "accent" | "danger" | "neutral" {
   if (state === "COMPLETED") return "success";
   if (state === "AWAITING_APPROVAL") return "warning";
@@ -115,7 +119,10 @@ function taskTone(state: string): "success" | "warning" | "accent" | "danger" | 
 
 export function TasksPage() {
   const { orgId, rooms } = useConsole();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const c = useMemo(() => getTasksAgentsCopy(locale), [locale]);
+  const cRef = useRef(c);
+  cRef.current = c;
   const { pushToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -150,6 +157,10 @@ export function TasksPage() {
 
   const [selectedTask, setSelectedTask] = useState<TaskDetailResponse | null>(null);
 
+  useEffect(() => {
+    document.title = c.tasksDocTitle;
+  }, [c.tasksDocTitle]);
+
   const load = useCallback(async () => {
     if (!orgId) return;
     setLoading(true);
@@ -157,11 +168,13 @@ export function TasksPage() {
       const [taskRes, empRes] = await Promise.all([listTasks(orgId), listEmployees(orgId)]);
       setTasks(taskRes.items as TaskWithMeta[]);
       setEmployees(empRes.items);
-      document.title = "Tasks · Kumiro Console";
+      document.title = cRef.current.tasksDocTitle;
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, cRef.current.loadTasksErr) });
     } finally {
       setLoading(false);
     }
-  }, [orgId]);
+  }, [orgId, pushToast]);
 
   useEffect(() => {
     if (!orgId) return;
@@ -241,32 +254,50 @@ export function TasksPage() {
   );
 
   const openTaskDetail = async (taskId: string) => {
-    const detail = await getTask(orgId, taskId);
-    setSelectedTask(detail);
+    try {
+      const detail = await getTask(orgId, taskId);
+      setSelectedTask(detail);
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, c.loadTaskErr) });
+    }
   };
 
   const handleCreateTask = async (e: FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim() || !newRoomId) return;
-    await createTask(orgId, {
-      title: newTitle.trim(),
-      objective: newObjective.trim() || newTitle.trim(),
-      roomId: newRoomId,
-      assigneeId: newAssigneeId || null,
-    });
+    try {
+      await createTask(orgId, {
+        title: newTitle.trim(),
+        objective: newObjective.trim() || newTitle.trim(),
+        roomId: newRoomId,
+        assigneeId: newAssigneeId || null,
+      });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, c.createTaskErr) });
+      return;
+    }
     setNewTitle("");
     setNewObjective("");
     setCreateOpen(false);
-    pushToast({ tone: "success", title: "Task created" });
+    pushToast({ tone: "success", title: c.taskCreated });
     await load();
   };
 
   const handleTaskCommand = async (taskId: string, command: string) => {
-    await sendTaskCommand(orgId, taskId, command);
-    pushToast({ tone: "info", title: `Command "${command}" applied to ${taskId}` });
+    try {
+      await sendTaskCommand(orgId, taskId, command);
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, c.commandErr) });
+      return;
+    }
+    pushToast({ tone: "info", title: c.commandApplied(command, taskId) });
     await load();
-    const updated = await getTask(orgId, taskId);
-    setSelectedTask(updated);
+    try {
+      const updated = await getTask(orgId, taskId);
+      setSelectedTask(updated);
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, c.loadTaskErr) });
+    }
   };
 
   const stateCounts = useMemo(() => {
@@ -289,28 +320,26 @@ export function TasksPage() {
               <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
                 {t.console.nav.tasks}
               </h1>
-              <Badge tone="accent">{tasks.length} total</Badge>
+              <Badge tone="accent">{c.totalCount(tasks.length)}</Badge>
             </div>
-            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
-              Track room work items, handoffs, and review states across all connected agents.
-            </p>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">{c.tasksSubtitle}</p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
-            aria-label="Task views"
+            aria-label={c.taskViewsAria}
             data-testid="tasks-tablist"
             className="flex gap-1 overflow-x-auto rounded-[12px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1 whitespace-nowrap"
           >
             {(
               [
-                { id: "board", label: "Board", icon: Kanban },
-                { id: "list", label: "List", icon: List },
-                { id: "approvals", label: "Pending approvals", icon: CheckSquare },
+                { id: "board", label: c.tabBoard, icon: Kanban },
+                { id: "list", label: c.tabList, icon: List },
+                { id: "approvals", label: c.tabApprovals, icon: CheckSquare },
                 ...(hasGithub || activeTab === "prs"
-                  ? [{ id: "prs" as const, label: "Pull requests", icon: GitPullRequest }]
+                  ? [{ id: "prs" as const, label: c.tabPrs, icon: GitPullRequest }]
                   : []),
               ] as const
             ).map((item) => {
@@ -373,7 +402,7 @@ export function TasksPage() {
                       : "border-transparent bg-transparent text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
                   }`}
                 >
-                  <span>{st}</span>
+                  <span>{taskStateLabel(locale, st)}</span>
                   <span className="rounded-full bg-[var(--k-bg-elevated)] px-1.5 py-0.25 text-[10px] text-[var(--k-text-secondary)]">
                     {count}
                   </span>
@@ -386,10 +415,7 @@ export function TasksPage() {
             {loading ? (
               <SkeletonRows rows={5} />
             ) : filteredTasks.length === 0 ? (
-              <EmptyState
-                title="No matching tasks"
-                description="Create a task and assign an agent to start parallel work."
-              />
+              <EmptyState title={c.noTasksTitle} description={c.noTasksDesc} />
             ) : activeTab === "board" ? (
               <TaskBoard
                 tasks={filteredTasks.map((task) => ({
@@ -410,13 +436,13 @@ export function TasksPage() {
                   <table className="w-full min-w-[760px] border-collapse text-left text-[13px]">
                     <thead>
                       <tr className="border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
-                        <th className="px-4 py-3">ID</th>
-                        <th className="px-4 py-3">Title</th>
-                        <th className="px-4 py-3">State</th>
-                        <th className="px-4 py-3">Room</th>
-                        <th className="px-4 py-3">Assignee</th>
-                        <th className="px-4 py-3">Due</th>
-                        <th className="px-4 py-3">Handoffs</th>
+                        <th className="px-4 py-3">{c.colId}</th>
+                        <th className="px-4 py-3">{c.colTitle}</th>
+                        <th className="px-4 py-3">{c.colState}</th>
+                        <th className="px-4 py-3">{c.colRoom}</th>
+                        <th className="px-4 py-3">{c.colAssignee}</th>
+                        <th className="px-4 py-3">{c.colDue}</th>
+                        <th className="px-4 py-3">{c.colHandoffs}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -442,7 +468,9 @@ export function TasksPage() {
                               {item.title}
                             </td>
                             <td className="px-4 py-3">
-                              <Badge tone={taskTone(item.state)}>{item.state}</Badge>
+                              <Badge tone={taskTone(item.state)}>
+                                {taskStateLabel(locale, item.state)}
+                              </Badge>
                             </td>
                             <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-text-muted)]">
                               {room ? `#${room.name}` : "—"}
@@ -457,7 +485,7 @@ export function TasksPage() {
                                   <span>{emp.display_name}</span>
                                 </span>
                               ) : (
-                                <span className="text-[var(--k-text-muted)]">Unassigned</span>
+                                <span className="text-[var(--k-text-muted)]">{c.unassigned}</span>
                               )}
                             </td>
                             <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-text-muted)]">
@@ -489,39 +517,39 @@ export function TasksPage() {
       <Modal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
-        title="Create task"
-        subtitle="Creates a tracked work item scoped to a room with ARTIFACT_APPROVED completion policy."
+        title={c.createTaskTitle}
+        subtitle={c.createTaskSub}
       >
         <form onSubmit={(e) => void handleCreateTask(e)} className="space-y-4">
           <div>
             <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-              Title
+              {c.fieldTitle}
             </label>
             <input
               type="text"
               required
               value={newTitle}
               onChange={(e) => setNewTitle(e.target.value)}
-              placeholder="e.g. Harden lease expiry check in worker"
+              placeholder={c.fieldTitlePh}
               className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
             />
           </div>
           <div>
             <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-              Objective
+              {c.fieldObjective}
             </label>
             <textarea
               rows={3}
               value={newObjective}
               onChange={(e) => setNewObjective(e.target.value)}
-              placeholder="Describe expected artifact, tests, and path scope…"
+              placeholder={c.fieldObjectivePh}
               className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
             />
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                Room
+                {c.fieldRoom}
               </label>
               <select
                 value={newRoomId}
@@ -537,14 +565,14 @@ export function TasksPage() {
             </div>
             <div>
               <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                Assignee agent
+                {c.fieldAssignee}
               </label>
               <select
                 value={newAssigneeId}
                 onChange={(e) => setNewAssigneeId(e.target.value)}
                 className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13.5px] text-[var(--k-text)]"
               >
-                <option value="">Unassigned</option>
+                <option value="">{c.unassigned}</option>
                 {employees.map((emp) => (
                   <option key={emp.id} value={emp.id}>
                     {emp.display_name}
@@ -559,13 +587,13 @@ export function TasksPage() {
               onClick={() => setCreateOpen(false)}
               className="rounded-xl px-4 py-2 text-[13px] text-[var(--k-text-secondary)]"
             >
-              Cancel
+              {c.cancel}
             </button>
             <button
               type="submit"
               className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
             >
-              Create task
+              {c.createTaskTitle}
             </button>
           </div>
         </form>
@@ -586,7 +614,9 @@ export function TasksPage() {
                   <span className="font-mono text-[12px] text-[var(--k-accent)]">
                     {selectedTask.task.id}
                   </span>
-                  <Badge tone={taskTone(selectedTask.task.state)}>{selectedTask.task.state}</Badge>
+                  <Badge tone={taskTone(selectedTask.task.state)}>
+                    {taskStateLabel(locale, selectedTask.task.state)}
+                  </Badge>
                 </div>
                 <h2 className="mt-2 text-[18px] font-semibold text-[var(--k-text)]">
                   {selectedTask.task.title}
@@ -594,7 +624,7 @@ export function TasksPage() {
               </div>
               <button
                 type="button"
-                aria-label="Close drawer"
+                aria-label={c.closeDrawerAria}
                 onClick={() => setSelectedTask(null)}
                 className="rounded-lg p-1.5 text-[var(--k-text-muted)] hover:bg-[var(--k-hover)]"
               >
@@ -608,16 +638,16 @@ export function TasksPage() {
 
             <div className="mt-5 grid grid-cols-2 gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5 font-mono text-[11.5px]">
               <div>
-                <span className="text-[var(--k-text-muted)]">Policy:</span>{" "}
+                <span className="text-[var(--k-text-muted)]">{c.policyLabel}</span>{" "}
                 <span className="text-[var(--k-text)]">{selectedTask.task.completion_policy}</span>
               </div>
               <div>
-                <span className="text-[var(--k-text-muted)]">Handoffs:</span>{" "}
+                <span className="text-[var(--k-text-muted)]">{c.handoffsLabel}</span>{" "}
                 <span className="text-[var(--k-text)]">{selectedTask.task.handoff_count}</span>
               </div>
               {formatDueDate(boardMeta.get(selectedTask.task.id)?.due_at) && (
                 <div>
-                  <span className="text-[var(--k-text-muted)]">Due:</span>{" "}
+                  <span className="text-[var(--k-text-muted)]">{c.dueLabel}</span>{" "}
                   <span className="text-[var(--k-text)]">
                     {formatDueDate(boardMeta.get(selectedTask.task.id)?.due_at)}
                   </span>
@@ -625,18 +655,18 @@ export function TasksPage() {
               )}
               {(boardMeta.get(selectedTask.task.id)?.rank ?? 0) !== 0 && (
                 <div>
-                  <span className="text-[var(--k-text-muted)]">Rank:</span>{" "}
+                  <span className="text-[var(--k-text-muted)]">{c.rankLabel}</span>{" "}
                   <span className="text-[var(--k-text)]">
                     {boardMeta.get(selectedTask.task.id)?.rank}
                   </span>
                 </div>
               )}
               <div className="col-span-2">
-                <span className="text-[var(--k-text-muted)]">Dependencies:</span>{" "}
+                <span className="text-[var(--k-text-muted)]">{c.dependenciesLabel}</span>{" "}
                 <span className="text-[var(--k-text)]">
                   {selectedTask.dependencies.length > 0
                     ? selectedTask.dependencies.join(", ")
-                    : "None"}
+                    : c.none}
                 </span>
               </div>
             </div>
@@ -649,7 +679,7 @@ export function TasksPage() {
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
               >
                 <PlayCircle className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-                Start / Resume
+                {c.startResume}
               </button>
               <button
                 type="button"
@@ -657,7 +687,7 @@ export function TasksPage() {
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-warning)]"
               >
                 <PauseCircle className="h-3.5 w-3.5" />
-                Pause
+                {c.pause}
               </button>
             </div>
 
@@ -665,12 +695,12 @@ export function TasksPage() {
             <div className="mt-6">
               <div className="flex items-center gap-1.5 font-mono text-[11px] tracking-wider text-[var(--k-text-muted)] uppercase">
                 <DeterministicLeaseIcon size={14} className="text-[var(--k-accent)]" />
-                Artifacts ({selectedTask.artifacts.length})
+                {c.artifactsHeading(selectedTask.artifacts.length)}
               </div>
               <div className="mt-2 space-y-2">
                 {selectedTask.artifacts.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
-                    No PR artifacts attached yet.
+                    {c.noArtifacts}
                   </div>
                 ) : (
                   selectedTask.artifacts.map((art) => (
@@ -683,12 +713,12 @@ export function TasksPage() {
                           {art.github_repo_full_name}#{art.github_pr_number}
                         </span>
                         <Badge tone={art.github_ci_state === "success" ? "success" : "warning"}>
-                          CI: {art.github_ci_state ?? "unknown"}
+                          {c.ciLabel} {art.github_ci_state ?? c.unknown}
                         </Badge>
                       </div>
                       <div className="mt-1 font-mono text-[11px] text-[var(--k-text-muted)]">
-                        SHA: {art.github_head_sha?.slice(0, 10) ?? art.sha256.slice(0, 10)} · Lease:{" "}
-                        {art.github_lease_check ?? "unchecked"}
+                        {c.shaLabel} {art.github_head_sha?.slice(0, 10) ?? art.sha256.slice(0, 10)}{" "}
+                        · {c.leaseLabel} {art.github_lease_check ?? c.unchecked}
                       </div>
                     </div>
                   ))
@@ -706,7 +736,10 @@ export function TasksPage() {
 
 export function AgentsPage() {
   const { orgId, rooms } = useConsole();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const c = useMemo(() => getTasksAgentsCopy(locale), [locale]);
+  const cRef = useRef(c);
+  cRef.current = c;
   const { pushToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -745,6 +778,20 @@ export function AgentsPage() {
   const [copiedCode, setCopiedCode] = useState(false);
   const [suspendTarget, setSuspendTarget] = useState<EmployeeSummary | null>(null);
   const [suspendBusy, setSuspendBusy] = useState(false);
+  const issueReqRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      issueReqRef.current += 1;
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    document.title = c.agentsDocTitle;
+  }, [c.agentsDocTitle]);
 
   // Strip ?connect=1 once modal opens on mount
   useEffect(() => {
@@ -767,30 +814,35 @@ export function AgentsPage() {
       const [empRes, sessRes] = await Promise.all([listEmployees(orgId), listAgentSessions(orgId)]);
       setEmployees(empRes.items as ExtendedEmployeeSummary[]);
       setSessions(sessRes);
-      document.title = "Agents · Kumiro Console";
+      document.title = cRef.current.agentsDocTitle;
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, cRef.current.loadAgentsErr) });
     } finally {
       setLoading(false);
     }
-  }, [orgId]);
+  }, [orgId, pushToast]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   const handleIssueCode = async (emp: EmployeeSummary) => {
+    const seq = ++issueReqRef.current;
     setJoinModalEmp(emp);
     setIssuedCode(null);
     setCopiedCode(false);
     try {
       const res = await issueAgentJoinCode(orgId, emp.id);
+      if (issueReqRef.current !== seq) return;
       setIssuedCode(res.code);
-      pushToast({ tone: "info", title: "One-time join code issued (valid 10 minutes)" });
+      pushToast({ tone: "info", title: c.joinCodeIssued });
     } catch (err) {
+      if (issueReqRef.current !== seq) return;
       setJoinModalEmp(null);
       pushToast({
         tone: "error",
-        title: "Could not issue a join code",
-        description: errorText(err, "Try again."),
+        title: c.joinCodeErr,
+        description: errorText(err, c.tryAgain),
       });
     }
   };
@@ -798,10 +850,10 @@ export function AgentsPage() {
   const handleResetBreaker = async (emp: EmployeeSummary) => {
     try {
       await resetBreaker(orgId, emp.id);
-      pushToast({ tone: "success", title: `Circuit breaker reset for ${emp.display_name}` });
+      pushToast({ tone: "success", title: c.resetBreakerOk(emp.display_name) });
       await load();
     } catch {
-      pushToast({ tone: "error", title: "Could not reset the circuit breaker" });
+      pushToast({ tone: "error", title: c.resetBreakerErr });
     }
   };
 
@@ -809,10 +861,10 @@ export function AgentsPage() {
     setSuspendBusy(true);
     try {
       await suspendEmployee(orgId, emp.id);
-      pushToast({ tone: "warning", title: `Suspended ${emp.display_name}` });
+      pushToast({ tone: "warning", title: c.suspendedOk(emp.display_name) });
       await load();
     } catch {
-      pushToast({ tone: "error", title: "Could not suspend this agent" });
+      pushToast({ tone: "error", title: c.suspendErr });
     } finally {
       setSuspendBusy(false);
     }
@@ -839,26 +891,24 @@ export function AgentsPage() {
               <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
                 {t.console.nav.agents}
               </h1>
-              <Badge tone="success">{onlineCount} online</Badge>
-              {trippedCount > 0 && <Badge tone="danger">{trippedCount} tripped</Badge>}
+              <Badge tone="success">{c.onlineCount(onlineCount)}</Badge>
+              {trippedCount > 0 && <Badge tone="danger">{c.trippedCount(trippedCount)}</Badge>}
             </div>
-            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
-              Connect personal assistants, 24/7 cloud runners, chat bridges, and coding agents.
-            </p>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">{c.agentsSubtitle}</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
-            aria-label="Agent sections"
+            aria-label={c.agentSectionsAria}
             data-testid="agents-tablist"
             className="flex gap-1 overflow-x-auto rounded-[12px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1 whitespace-nowrap"
           >
             {(
               [
-                { id: "agents", label: "Agents" },
-                { id: "directory", label: "Directory" },
-                { id: "runtime", label: "Runtime" },
+                { id: "agents", label: c.tabAgents },
+                { id: "directory", label: c.tabDirectory },
+                { id: "runtime", label: c.tabRuntime },
               ] as const
             ).map((item) => {
               const selected = activeTab === item.id;
@@ -887,7 +937,7 @@ export function AgentsPage() {
             className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
           >
             <Plus className="h-4 w-4" />
-            Add agent
+            {c.addAgent}
           </button>
         </div>
       </div>
@@ -904,11 +954,9 @@ export function AgentsPage() {
               <ProtocolMcpIcon size={18} className="shrink-0 text-[var(--k-accent)]" />
               <div className="min-w-0">
                 <div className="text-[12.5px] font-semibold text-[var(--k-text)]">
-                  1-Click IDE MCP Install
+                  {c.ideInstallTitle}
                 </div>
-                <div className="text-[11.5px] text-[var(--k-text-muted)]">
-                  Install the Kumiro Streamable HTTP server directly into Cursor or VS Code.
-                </div>
+                <div className="text-[11.5px] text-[var(--k-text-muted)]">{c.ideInstallSub}</div>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -918,7 +966,7 @@ export function AgentsPage() {
                   className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-accent-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent)] shadow-[var(--k-shadow-xs)] transition-all hover:bg-[var(--k-accent-soft)]"
                 >
                   <AgentLogo id="cursor" size={14} />
-                  <span>Install in Cursor</span>
+                  <span>{c.installCursor}</span>
                   <ArrowUpRight className="h-3.5 w-3.5" />
                 </a>
               )}
@@ -928,7 +976,7 @@ export function AgentsPage() {
                   className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
                 >
                   <AgentLogo id="vscode" size={14} />
-                  <span>Install in VS Code</span>
+                  <span>{c.installVscode}</span>
                   <ArrowUpRight className="h-3.5 w-3.5" />
                 </a>
               )}
@@ -939,10 +987,7 @@ export function AgentsPage() {
             {loading ? (
               <SkeletonRows rows={4} />
             ) : employees.length === 0 ? (
-              <EmptyState
-                title="No agents registered"
-                description="Connect a personal assistant, cloud runner, or coding agent to get started."
-              />
+              <EmptyState title={c.noAgentsTitle} description={c.noAgentsDesc} />
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
                 {employees.map((emp) => {
@@ -963,7 +1008,7 @@ export function AgentsPage() {
                       : emp.online || empSessions.length > 0
                         ? "online"
                         : "offline";
-                  const modLabel = moderationLabel(emp.moderation_mode);
+                  const modLabel = moderationLabel(locale, emp.moderation_mode);
                   const deepLink = brandMeta.oneClickDeepLink?.();
                   return (
                     <div
@@ -1010,24 +1055,24 @@ export function AgentsPage() {
                           >
                             {isTripped && <FinOpsBreakerIcon size={12} />}
                             {isTripped
-                              ? "BREAKER TRIPPED"
+                              ? c.statusTripped
                               : isSuspended
-                                ? "SUSPENDED"
+                                ? c.statusSuspended
                                 : avatarStatus === "online"
-                                  ? "ONLINE"
-                                  : "OFFLINE"}
+                                  ? c.statusOnline
+                                  : c.statusOffline}
                           </Badge>
                         </div>
 
                         <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                          <Badge tone="neutral">{emp.agent_kind ?? "custom"}</Badge>
+                          <Badge tone="neutral">{agentKindLabel(locale, emp.agent_kind)}</Badge>
                           {modLabel && <Badge tone="warning">{modLabel}</Badge>}
                         </div>
 
                         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[11.5px]">
-                          <span className="text-[var(--k-text-muted)]">Sessions</span>
+                          <span className="text-[var(--k-text-muted)]">{c.sessionsLabel}</span>
                           <span className="font-semibold text-[var(--k-text)]">
-                            {empSessions.length} active
+                            {c.activeSessions(empSessions.length)}
                           </span>
                         </div>
                       </div>
@@ -1050,7 +1095,7 @@ export function AgentsPage() {
                             <RefreshCw className="h-3.5 w-3.5" />
                             {t.console.resetBreaker}
                           </button>
-                        ) : (
+                        ) : !isSuspended ? (
                           <button
                             type="button"
                             disabled={suspendBusy}
@@ -1060,14 +1105,14 @@ export function AgentsPage() {
                             <ShieldAlert className="h-3.5 w-3.5" />
                             {t.console.suspend}
                           </button>
-                        )}
+                        ) : null}
                         {deepLink && (
                           <a
                             href={deepLink}
                             className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--k-accent)] transition-opacity hover:opacity-90"
                           >
                             <AgentLogo id={brandId} size={13} />
-                            1-Click Connect ({brandMeta.name})
+                            {c.oneClickConnect(brandMeta.name)}
                             <ArrowUpRight className="h-3.5 w-3.5" />
                           </a>
                         )}
@@ -1087,6 +1132,7 @@ export function AgentsPage() {
         orgId={orgId}
         rooms={rooms}
         onClose={() => setConnectOpen(false)}
+        onProvisioned={load}
         onAgentConnected={() => {
           void load();
         }}
@@ -1096,12 +1142,13 @@ export function AgentsPage() {
       <Modal
         open={joinModalEmp !== null}
         onClose={() => {
+          issueReqRef.current += 1;
           setJoinModalEmp(null);
           setIssuedCode(null);
           setCopiedCode(false);
         }}
-        title={`Join code · ${joinModalEmp?.display_name ?? ""}`}
-        subtitle="Expires in 10 minutes. Paste inside your agent client."
+        title={c.joinModalTitle(joinModalEmp?.display_name ?? "")}
+        subtitle={c.joinModalSub}
       >
         {joinModalEmp && issuedCode ? (
           <div className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-4 text-[var(--k-text)]">
@@ -1117,17 +1164,18 @@ export function AgentsPage() {
                   const brandId = resolveAgentBrandId(joinModalEmp.display_name);
                   const text = AGENT_BRANDS[brandId].mcpSnippet(issuedCode);
                   if (!navigator.clipboard?.writeText) {
-                    pushToast({ tone: "error", title: "Could not copy to clipboard" });
+                    pushToast({ tone: "error", title: c.copyFailed });
                     return;
                   }
                   void navigator.clipboard
                     .writeText(text)
                     .then(() => {
                       setCopiedCode(true);
-                      setTimeout(() => setCopiedCode(false), 1500);
+                      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+                      copyTimerRef.current = setTimeout(() => setCopiedCode(false), 1500);
                     })
                     .catch(() => {
-                      pushToast({ tone: "error", title: "Could not copy to clipboard" });
+                      pushToast({ tone: "error", title: c.copyFailed });
                     });
                 }}
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)] disabled:opacity-50"
@@ -1137,7 +1185,7 @@ export function AgentsPage() {
                 ) : (
                   <Copy className="h-3 w-3" />
                 )}
-                {copiedCode ? "Copied" : "Copy"}
+                {copiedCode ? c.copied : c.copy}
               </button>
             </div>
             <pre
@@ -1152,7 +1200,7 @@ export function AgentsPage() {
             </pre>
           </div>
         ) : (
-          <p className="text-[13px] text-[var(--k-text-muted)]">Issuing invite code…</p>
+          <p className="text-[13px] text-[var(--k-text-muted)]">{c.issuingCode}</p>
         )}
       </Modal>
 
@@ -1176,13 +1224,12 @@ export function AgentsPage() {
       <ConfirmDialog
         open={suspendTarget !== null}
         tone="danger"
-        title="Suspend agent?"
+        title={c.suspendTitle}
         description={
-          suspendTarget
-            ? `Suspend ${suspendTarget.display_name} (${suspendTarget.id})? Active sessions will be blocked until the agent is reinstated.`
-            : ""
+          suspendTarget ? c.suspendDesc(suspendTarget.display_name, suspendTarget.id) : ""
         }
         confirmLabel={t.console.suspend}
+        cancelLabel={c.cancel}
         busy={suspendBusy}
         onCancel={() => setSuspendTarget(null)}
         onConfirm={async () => {

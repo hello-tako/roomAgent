@@ -109,8 +109,16 @@ export function isUnifiedDiff(language: string, content: string): boolean {
   return hasHunk && hasDelta;
 }
 
+function isSafeMediaOrLinkUrl(url: string): boolean {
+  return isSafeHttpUrl(url) || (/^\/api\/(?!\/)/.test(url) && !url.includes("\\"));
+}
+
+function unescapeMarkdownLabel(label: string): string {
+  return label.replace(/\\([\\[\]()])/g, "$1");
+}
+
 const INLINE_TOKEN_RE =
-  /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\((https?:\/\/[^\s)]+)\)|@[A-Za-z0-9._-]{2,32})/g;
+  /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|!\[(?:\\.|[^\]\\\n])*\]\((?:https?:\/\/|\/api\/)[^\s)]+\)|\[(?:\\.|[^\]\\\n])+\]\((?:https?:\/\/|\/api\/)[^\s)]+\)|@[A-Za-z0-9._-]{2,32})/g;
 
 function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
@@ -146,9 +154,24 @@ function renderInline(text: string): ReactNode[] {
           {token.slice(1, -1)}
         </em>,
       );
+    } else if (token.startsWith("![")) {
+      const m = /^!\[((?:\\.|[^\]\\\n])*)\]\(([^\s)]+)\)$/.exec(token);
+      if (m && m[2] && isSafeMediaOrLinkUrl(m[2])) {
+        nodes.push(
+          <img
+            key={key}
+            src={m[2]}
+            alt={unescapeMarkdownLabel(m[1] ?? "")}
+            loading="lazy"
+            className="my-1.5 max-h-80 max-w-full rounded-lg border border-[var(--k-border)] object-contain"
+          />,
+        );
+      } else {
+        nodes.push(token);
+      }
     } else if (token.startsWith("[")) {
-      const m = /^\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(token);
-      if (m && m[1] && m[2] && isSafeHttpUrl(m[2])) {
+      const m = /^\[((?:\\.|[^\]\\\n])+)\]\(([^\s)]+)\)$/.exec(token);
+      if (m && m[1] && m[2] && isSafeMediaOrLinkUrl(m[2])) {
         nodes.push(
           <a
             key={key}
@@ -157,7 +180,7 @@ function renderInline(text: string): ReactNode[] {
             rel="noopener noreferrer"
             className="text-[var(--k-accent)] underline decoration-[var(--k-accent)]/40 underline-offset-2 hover:decoration-[var(--k-accent)]"
           >
-            {m[1]}
+            {unescapeMarkdownLabel(m[1])}
           </a>,
         );
       } else {

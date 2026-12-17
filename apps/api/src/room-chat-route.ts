@@ -34,6 +34,13 @@ const MAX_COMMENT_BODY_BYTES = 16_384;
 const MAX_COMMENT_CHARS = 4_000;
 const MAX_SEARCH_QUERY_CHARS = 200;
 const MAX_REACTION_SEQS = 200;
+const MAX_REACTION_ROWS = 4_000;
+const MAX_DISTINCT_EMOJIS_PER_MESSAGE = 20;
+const MAX_REACTIONS_PER_ACTOR_PER_MESSAGE = 12;
+const MAX_ARTIFACTS_PER_TASK = 50;
+const GUEST_SCOPE_PAIR_CHUNK = 40;
+const EMOJI_RE =
+  /^(?:\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\p{Emoji_Modifier})?)*|[0-9#*]\uFE0F?\u20E3|\p{Regional_Indicator}{2})$/u;
 
 function jsonErr(c: Ctx, status: ErrorStatus, code: string, message: string): Response {
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
@@ -56,7 +63,6 @@ function mapPrincipalFailure(c: Ctx, reason: string, notFoundMessage: string): R
   }
   const forbidden =
     reason === "CSRF_INVALID" ||
-    reason === "TOTP_REQUIRED" ||
     reason === "NO_SCOPE" ||
     reason === "NO_PERMISSION" ||
     reason === "SUSPENDED_AGENT_DENY";
@@ -64,7 +70,11 @@ function mapPrincipalFailure(c: Ctx, reason: string, notFoundMessage: string): R
     c,
     forbidden ? 403 : 401,
     reason || "SESSION_INVALID",
-    forbidden ? "Request was rejected." : "Session is not valid.",
+    forbidden
+      ? "Request was rejected."
+      : reason === "TOTP_REQUIRED"
+        ? "Two-factor authentication is required."
+        : "Session is not valid.",
   );
 }
 
@@ -231,15 +241,8 @@ function chunkValues<T>(items: readonly T[], size = BATCH_IN_CHUNK): T[][] {
 
 function isValidEmoji(value: unknown): value is string {
   if (typeof value !== "string" || value.length === 0 || value.length > 32) return false;
-  if (/\s/u.test(value)) return false;
-  let count = 0;
-  for (const ch of value) {
-    const cp = ch.codePointAt(0);
-    if (cp === undefined || cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) return false;
-    count += 1;
-    if (count > 16) return false;
-  }
-  return count >= 1;
+  if ([...value].length > 16) return false;
+  return EMOJI_RE.test(value);
 }
 
 function parsePositiveSeq(raw: string | undefined): number | null {
@@ -389,6 +392,9 @@ export function registerRoomChatRoutes(app: ApiApp): void {
         roomId: actor.roomId,
         minCreatedAt: cutoffIso,
       });
+      if (seqRes.minSeq === null) {
+        return c.json({ items: [], query });
+      }
       minSeq = seqRes.minSeq;
     }
 
@@ -523,7 +529,9 @@ export function registerRoomChatRoutes(app: ApiApp): void {
     if (actor instanceof Response) return actor;
 
     const rawSeqs = c.req.query("seqs");
-    let reactionRows: Array<{ seq: number; emoji: string; actor_id: string }>;
+    let parsedSeqs: number[] | null = null;
+    let sinceSeq = 0;
+    let sinceLimit = 200;
 
     if (rawSeqs !== undefined) {
       if (rawSeqs.trim() === "") {
@@ -551,24 +559,9 @@ export function registerRoomChatRoutes(app: ApiApp): void {
         }
         seqSet.add(parsed);
       }
-      const chunks = await Promise.all(
-        chunkValues([...seqSet]).map((chunk) => {
-          const ph = chunk.map(() => "?").join(", ");
-          return c.env.DB.prepare(
-            `SELECT seq, emoji, actor_id
-             FROM room_message_reactions
-             WHERE org_id = ? AND room_id = ? AND seq IN (${ph})
-             ORDER BY seq ASC, created_at ASC, emoji ASC, actor_id ASC`,
-          )
-            .bind(actor.orgId, actor.roomId, ...chunk)
-            .all<{ seq: number; emoji: string; actor_id: string }>();
-        }),
-      );
-      reactionRows = chunks.flatMap((res) => res.results ?? []);
-      reactionRows.sort((a, b) => a.seq - b.seq || a.emoji.localeCompare(b.emoji));
+      parsedSeqs = [...seqSet];
     } else {
       const rawSince = c.req.query("since_seq");
-      let sinceSeq = 0;
       if (rawSince !== undefined) {
         if (!NON_NEG_INT_RE.test(rawSince) || !Number.isSafeInteger(Number(rawSince))) {
           return jsonErr(c, 400, "INVALID_INPUT", "since_seq must be a non-negative integer.");
@@ -579,6 +572,52 @@ export function registerRoomChatRoutes(app: ApiApp): void {
       if (limit === null) {
         return jsonErr(c, 400, "INVALID_INPUT", "limit must be a valid integer.");
       }
+      sinceLimit = limit;
+    }
+
+    const cutoffIso = await resolveRoomHistoryCutoff(c.env, actor.orgId);
+    let minSeq: number | null = null;
+    if (cutoffIso) {
+      const seqRes = await c.env.ROOM.getByName(`room:${actor.orgId}:${actor.roomId}`).minSeqSince({
+        orgId: actor.orgId,
+        roomId: actor.roomId,
+        minCreatedAt: cutoffIso,
+      });
+      if (seqRes.minSeq === null) {
+        return c.json({ items: [] });
+      }
+      minSeq = seqRes.minSeq;
+    }
+
+    let reactionRows: Array<{ seq: number; emoji: string; actor_id: string }>;
+    if (parsedSeqs !== null) {
+      const eligibleSeqs = minSeq !== null ? parsedSeqs.filter((s) => s >= minSeq) : parsedSeqs;
+      if (eligibleSeqs.length === 0) {
+        return c.json({ items: [] });
+      }
+      const minSeqSql = minSeq !== null ? "AND seq >= ?" : "";
+      const minSeqBinds = minSeq !== null ? [minSeq] : [];
+      const chunks = await Promise.all(
+        chunkValues(eligibleSeqs).map((chunk) => {
+          const ph = chunk.map(() => "?").join(", ");
+          return c.env.DB.prepare(
+            `SELECT seq, emoji, actor_id
+             FROM room_message_reactions
+             WHERE org_id = ? AND room_id = ? AND seq IN (${ph}) ${minSeqSql}
+             ORDER BY seq ASC, created_at ASC, emoji ASC, actor_id ASC
+             LIMIT ?`,
+          )
+            .bind(actor.orgId, actor.roomId, ...chunk, ...minSeqBinds, MAX_REACTION_ROWS)
+            .all<{ seq: number; emoji: string; actor_id: string }>();
+        }),
+      );
+      reactionRows = chunks.flatMap((res) => res.results ?? []);
+      reactionRows.sort((a, b) => a.seq - b.seq || a.emoji.localeCompare(b.emoji));
+      if (reactionRows.length > MAX_REACTION_ROWS) {
+        reactionRows = reactionRows.slice(0, MAX_REACTION_ROWS);
+      }
+    } else {
+      const effectiveSince = minSeq !== null ? Math.max(sinceSeq, minSeq) : sinceSeq;
       const res = await c.env.DB.prepare(
         `SELECT seq, emoji, actor_id
          FROM room_message_reactions
@@ -586,7 +625,7 @@ export function registerRoomChatRoutes(app: ApiApp): void {
          ORDER BY seq ASC, created_at ASC, emoji ASC, actor_id ASC
          LIMIT ?`,
       )
-        .bind(actor.orgId, actor.roomId, sinceSeq, limit)
+        .bind(actor.orgId, actor.roomId, effectiveSince, sinceLimit)
         .all<{ seq: number; emoji: string; actor_id: string }>();
       reactionRows = res.results ?? [];
     }
@@ -622,20 +661,68 @@ export function registerRoomChatRoutes(app: ApiApp): void {
     if (!body.ok) return body.response;
     const emoji = body.value.emoji;
     if (!isValidEmoji(emoji)) {
-      return jsonErr(
-        c,
-        400,
-        "INVALID_INPUT",
-        "emoji must be 1..16 non-whitespace, non-control characters.",
-      );
+      return jsonErr(c, 400, "INVALID_INPUT", "emoji must be a valid emoji sequence.");
+    }
+    const stub = c.env.ROOM.getByName(`room:${actor.orgId}:${actor.roomId}`);
+    const cutoffIso = await resolveRoomHistoryCutoff(c.env, actor.orgId);
+    let headSeq: number;
+    if (cutoffIso) {
+      const seqRes = await stub.minSeqSince({
+        orgId: actor.orgId,
+        roomId: actor.roomId,
+        minCreatedAt: cutoffIso,
+      });
+      headSeq = seqRes.headSeq;
+      if (seqRes.minSeq === null || seq < seqRes.minSeq) {
+        return jsonErr(c, 404, "NOT_FOUND", "Message sequence was not found.");
+      }
+    } else {
+      headSeq = (await stub.getHeadSeq({ orgId: actor.orgId, roomId: actor.roomId })).headSeq;
+    }
+    if (seq > headSeq) {
+      return jsonErr(c, 404, "NOT_FOUND", "Message sequence was not found.");
     }
     const nowIso = new Date().toISOString();
     const res = await c.env.DB.prepare(
       `INSERT OR IGNORE INTO room_message_reactions
          (org_id, room_id, seq, actor_id, emoji, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+       SELECT ?, ?, ?, ?, ?, ?
+       WHERE (
+         EXISTS (
+           SELECT 1 FROM room_message_reactions
+           WHERE org_id = ? AND room_id = ? AND seq = ? AND emoji = ?
+         )
+         OR (
+           SELECT COUNT(DISTINCT emoji) FROM room_message_reactions
+           WHERE org_id = ? AND room_id = ? AND seq = ?
+         ) < ?
+       )
+       AND (
+         SELECT COUNT(*) FROM room_message_reactions
+         WHERE org_id = ? AND room_id = ? AND seq = ? AND actor_id = ?
+       ) < ?`,
     )
-      .bind(actor.orgId, actor.roomId, seq, actor.actorId, emoji, nowIso)
+      .bind(
+        actor.orgId,
+        actor.roomId,
+        seq,
+        actor.actorId,
+        emoji,
+        nowIso,
+        actor.orgId,
+        actor.roomId,
+        seq,
+        emoji,
+        actor.orgId,
+        actor.roomId,
+        seq,
+        MAX_DISTINCT_EMOJIS_PER_MESSAGE,
+        actor.orgId,
+        actor.roomId,
+        seq,
+        actor.actorId,
+        MAX_REACTIONS_PER_ACTOR_PER_MESSAGE,
+      )
       .run();
     if ((res.meta.changes ?? 0) > 0) {
       await broadcastBestEffort(c.env, actor.orgId, actor.roomId, "reaction.updated", {
@@ -646,6 +733,22 @@ export function registerRoomChatRoutes(app: ApiApp): void {
         actor_type: actor.actorType,
         action: "add",
       });
+    } else {
+      const existing = await c.env.DB.prepare(
+        `SELECT 1 AS ok FROM room_message_reactions
+         WHERE org_id = ? AND room_id = ? AND seq = ? AND actor_id = ? AND emoji = ?
+         LIMIT 1`,
+      )
+        .bind(actor.orgId, actor.roomId, seq, actor.actorId, emoji)
+        .first<{ ok: number }>();
+      if (!existing) {
+        return jsonErr(
+          c,
+          409,
+          "REACTION_LIMIT_REACHED",
+          "Reaction limit reached for this message.",
+        );
+      }
     }
     return c.json({ ok: true, seq, emoji });
   });
@@ -658,12 +761,7 @@ export function registerRoomChatRoutes(app: ApiApp): void {
     if (seq === null) {
       return jsonErr(c, 400, "INVALID_INPUT", "seq must be a positive integer.");
     }
-    let emoji: string;
-    try {
-      emoji = decodeURIComponent(c.req.param("emoji"));
-    } catch {
-      return jsonErr(c, 400, "INVALID_INPUT", "emoji path parameter is not valid.");
-    }
+    const emoji = c.req.param("emoji");
     if (!isValidEmoji(emoji)) {
       return jsonErr(c, 400, "INVALID_INPUT", "emoji is not valid.");
     }
@@ -699,25 +797,40 @@ export function registerRoomChatRoutes(app: ApiApp): void {
     if (typeof rawSeq !== "number" || !Number.isSafeInteger(rawSeq) || rawSeq < 0) {
       return jsonErr(c, 400, "INVALID_INPUT", "last_read_seq must be a non-negative integer.");
     }
+    const { headSeq } = await c.env.ROOM.getByName(
+      `room:${actor.orgId}:${actor.roomId}`,
+    ).getHeadSeq({
+      orgId: actor.orgId,
+      roomId: actor.roomId,
+    });
+    const clampedSeq = Math.min(rawSeq, headSeq);
     const nowIso = new Date().toISOString();
-    const row = await c.env.DB.prepare(
+    const upsertRes = await c.env.DB.prepare(
       `INSERT INTO room_human_read_receipts (room_id, user_id, last_read_seq, updated_at)
        VALUES (?, ?, ?, ?)
        ON CONFLICT(room_id, user_id) DO UPDATE SET
-         last_read_seq = MAX(room_human_read_receipts.last_read_seq, excluded.last_read_seq),
+         last_read_seq = excluded.last_read_seq,
          updated_at = excluded.updated_at
-       RETURNING last_read_seq, updated_at`,
+       WHERE excluded.last_read_seq > room_human_read_receipts.last_read_seq`,
     )
-      .bind(actor.roomId, actor.actorId, rawSeq, nowIso)
-      .first<{ last_read_seq: number; updated_at: string }>();
-    const effectiveSeq = Number(row?.last_read_seq ?? rawSeq);
-    const updatedAt = row?.updated_at ?? nowIso;
-    await broadcastBestEffort(c.env, actor.orgId, actor.roomId, "read_receipt.updated", {
-      room_id: actor.roomId,
-      user_id: actor.actorId,
-      last_read_seq: effectiveSeq,
-      updated_at: updatedAt,
-    });
+      .bind(actor.roomId, actor.actorId, clampedSeq, nowIso)
+      .run();
+    let effectiveSeq = clampedSeq;
+    if ((upsertRes.meta.changes ?? 0) > 0) {
+      await broadcastBestEffort(c.env, actor.orgId, actor.roomId, "read_receipt.updated", {
+        room_id: actor.roomId,
+        user_id: actor.actorId,
+        last_read_seq: effectiveSeq,
+        updated_at: nowIso,
+      });
+    } else {
+      const existing = await c.env.DB.prepare(
+        `SELECT last_read_seq FROM room_human_read_receipts WHERE room_id = ? AND user_id = ?`,
+      )
+        .bind(actor.roomId, actor.actorId)
+        .first<{ last_read_seq: number }>();
+      effectiveSeq = Number(existing?.last_read_seq ?? clampedSeq);
+    }
     return c.json({
       ok: true,
       room_id: actor.roomId,
@@ -921,7 +1034,7 @@ export function registerRoomChatRoutes(app: ApiApp): void {
     if (!COMMENT_ID_RE.test(commentId)) {
       return jsonErr(c, 404, "NOT_FOUND", "Comment was not found.");
     }
-    const access = await resolveTaskCommentAccess(c, "room.read");
+    const access = await resolveTaskCommentAccess(c, "room.message.send");
     if (access instanceof Response) return access;
     const { actor, taskId } = access;
 
@@ -1040,25 +1153,12 @@ export function registerRoomChatRoutes(app: ApiApp): void {
       }
     }
 
-    const historyCutoff = (await historyCutoffIso(c.env, orgId)) ?? null;
-    const roomFilterSql = guestRoomScope
-      ? `AND a.room_id IN (${(roomId ? [roomId] : guestRoomScope).map(() => "?").join(", ")})`
-      : roomId
-        ? "AND a.room_id = ?"
-        : "";
-    const roomFilterBinds = guestRoomScope
-      ? roomId
-        ? [roomId]
-        : guestRoomScope
-      : roomId
-        ? [roomId]
-        : [];
+    const historyCutoff = (await resolveRoomHistoryCutoff(c.env, orgId)) ?? null;
     const historySql = historyCutoff
-      ? "AND (t.id IS NULL OR t.created_at >= ? OR t.state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED', 'EXPIRED'))"
+      ? "AND ((t.id IS NULL AND a.updated_at >= ?) OR t.created_at >= ? OR t.state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED', 'EXPIRED'))"
       : "";
-
-    const rows = await c.env.DB.prepare(
-      `SELECT a.id AS artifact_id, a.room_id AS artifact_room_id, a.task_id AS artifact_task_id,
+    const historyBinds = historyCutoff ? [historyCutoff, historyCutoff] : [];
+    const prSelectFrom = `SELECT a.id AS artifact_id, a.room_id AS artifact_room_id, a.task_id AS artifact_task_id,
               a.canonical_version, a.creator_type AS artifact_creator_type, a.creator_id AS artifact_creator_id,
               a.updated_at AS artifact_updated_at,
               v.sha256, v.media_type, v.size, v.filename,
@@ -1077,22 +1177,42 @@ export function registerRoomChatRoutes(app: ApiApp): void {
          ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
        JOIN artifact_github_state g
          ON g.artifact_id = a.id AND (g.org_id IS NULL OR g.org_id = a.org_id)
-       LEFT JOIN tasks t ON t.org_id = a.org_id AND t.id = a.task_id
-       WHERE a.org_id = ? AND (? IS NULL OR a.id > ?) ${roomFilterSql} ${historySql}
-       ORDER BY a.id ASC
-       LIMIT ?`,
-    )
-      .bind(
-        orgId,
-        after ?? null,
-        after ?? null,
-        ...roomFilterBinds,
-        ...(historyCutoff ? [historyCutoff] : []),
-        limit + 1,
-      )
-      .all<Record<string, string | number | null>>();
+       LEFT JOIN tasks t ON t.org_id = a.org_id AND t.id = a.task_id`;
 
-    const list = rows.results ?? [];
+    let list: Array<Record<string, string | number | null>>;
+    if (guestRoomScope && !roomId) {
+      const prChunks = await Promise.all(
+        chunkValues(guestRoomScope).map((chunk) => {
+          const ph = chunk.map(() => "?").join(", ");
+          return c.env.DB.prepare(
+            `${prSelectFrom}
+             WHERE a.org_id = ? AND (? IS NULL OR a.id > ?) AND a.room_id IN (${ph}) ${historySql}
+             ORDER BY a.id ASC
+             LIMIT ?`,
+          )
+            .bind(orgId, after ?? null, after ?? null, ...chunk, ...historyBinds, limit + 1)
+            .all<Record<string, string | number | null>>();
+        }),
+      );
+      list = prChunks.flatMap((res) => res.results ?? []);
+      list.sort((a, b) => {
+        const sa = String(a.artifact_id);
+        const sb = String(b.artifact_id);
+        return sa < sb ? -1 : sa > sb ? 1 : 0;
+      });
+    } else {
+      const roomFilterSql = roomId ? "AND a.room_id = ?" : "";
+      const roomFilterBinds = roomId ? [roomId] : [];
+      const rows = await c.env.DB.prepare(
+        `${prSelectFrom}
+         WHERE a.org_id = ? AND (? IS NULL OR a.id > ?) ${roomFilterSql} ${historySql}
+         ORDER BY a.id ASC
+         LIMIT ?`,
+      )
+        .bind(orgId, after ?? null, after ?? null, ...roomFilterBinds, ...historyBinds, limit + 1)
+        .all<Record<string, string | number | null>>();
+      list = rows.results ?? [];
+    }
     const sliced = list.slice(0, limit);
     const nextCursor =
       list.length > limit && sliced.length > 0
@@ -1109,27 +1229,55 @@ export function registerRoomChatRoutes(app: ApiApp): void {
         ),
       ];
       if (taskIds.length > 0) {
-        const chunks = await Promise.all(
-          chunkValues(taskIds).map((chunk) => {
-            const ph = chunk.map(() => "?").join(", ");
-            return c.env.DB.prepare(
-              `SELECT a.id, a.task_id, a.canonical_version, a.creator_type, a.creator_id,
-                      v.sha256, v.media_type, v.size, v.filename,
-                      g.repo_full_name AS github_repo_full_name, g.pr_number AS github_pr_number,
-                      g.head_sha AS github_head_sha, g.ci_state AS github_ci_state,
-                      g.review_state AS github_review_state, g.mergeable AS github_mergeable,
-                      g.lease_check AS github_lease_check, g.violation_paths_json AS github_violation_paths_json
-               FROM artifacts a
-               JOIN artifact_versions v
-                 ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
-               LEFT JOIN artifact_github_state g ON g.artifact_id = a.id
-               WHERE a.org_id = ? AND a.task_id IN (${ph})
-               ORDER BY a.id ASC`,
-            )
-              .bind(orgId, ...chunk)
-              .all<Record<string, string | number | null>>();
-          }),
+        const effectiveScope = guestRoomScope ? (roomId ? [roomId] : guestRoomScope) : null;
+        const scopeChunks: Array<string[] | null> = effectiveScope
+          ? chunkValues(effectiveScope, GUEST_SCOPE_PAIR_CHUNK)
+          : [null];
+        const taskChunks = chunkValues(
+          taskIds,
+          effectiveScope ? GUEST_SCOPE_PAIR_CHUNK : BATCH_IN_CHUNK,
         );
+        const queries: Array<Promise<D1Result<Record<string, string | number | null>>>> = [];
+        for (const taskChunk of taskChunks) {
+          const taskPh = taskChunk.map(() => "?").join(", ");
+          for (const scopeChunk of scopeChunks) {
+            const scopeSql = scopeChunk
+              ? `AND a.room_id IN (${scopeChunk.map(() => "?").join(", ")})`
+              : "";
+            const scopeBinds = scopeChunk ?? [];
+            queries.push(
+              c.env.DB.prepare(
+                `WITH ranked AS (
+                   SELECT a.id, a.task_id, a.canonical_version, a.creator_type, a.creator_id,
+                          a.updated_at AS _sort_updated_at,
+                          v.sha256, v.media_type, v.size, v.filename,
+                          g.repo_full_name AS github_repo_full_name, g.pr_number AS github_pr_number,
+                          g.head_sha AS github_head_sha, g.ci_state AS github_ci_state,
+                          g.review_state AS github_review_state, g.mergeable AS github_mergeable,
+                          g.lease_check AS github_lease_check, g.violation_paths_json AS github_violation_paths_json,
+                          ROW_NUMBER() OVER (PARTITION BY a.task_id ORDER BY a.updated_at DESC, a.id ASC) AS _rn
+                   FROM artifacts a
+                   JOIN artifact_versions v
+                     ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
+                   LEFT JOIN artifact_github_state g
+                     ON g.artifact_id = a.id AND (g.org_id IS NULL OR g.org_id = a.org_id)
+                   WHERE a.org_id = ? AND a.task_id IN (${taskPh}) ${scopeSql}
+                 )
+                 SELECT id, task_id, canonical_version, creator_type, creator_id, _sort_updated_at,
+                        sha256, media_type, size, filename,
+                        github_repo_full_name, github_pr_number, github_head_sha,
+                        github_ci_state, github_review_state, github_mergeable,
+                        github_lease_check, github_violation_paths_json
+                 FROM ranked
+                 WHERE _rn <= ?
+                 ORDER BY _sort_updated_at DESC, id ASC`,
+              )
+                .bind(orgId, ...taskChunk, ...scopeBinds, MAX_ARTIFACTS_PER_TASK)
+                .all<Record<string, string | number | null>>(),
+            );
+          }
+        }
+        const chunks = await Promise.all(queries);
         for (const res of chunks) {
           for (const row of res.results ?? []) {
             const tid = typeof row.task_id === "string" ? row.task_id : null;
@@ -1141,6 +1289,26 @@ export function registerRoomChatRoutes(app: ApiApp): void {
             }
             arr.push(row);
           }
+        }
+        for (const [tid, arr] of taskArtifactsMap) {
+          if (scopeChunks.length > 1) {
+            arr.sort((a, b) => {
+              const ua = String(a._sort_updated_at ?? "");
+              const ub = String(b._sort_updated_at ?? "");
+              if (ua !== ub) return ub < ua ? -1 : 1;
+              const ia = String(a.id ?? "");
+              const ib = String(b.id ?? "");
+              return ia < ib ? -1 : ia > ib ? 1 : 0;
+            });
+          }
+          taskArtifactsMap.set(
+            tid,
+            arr.slice(0, MAX_ARTIFACTS_PER_TASK).map((row) => {
+              const clean = { ...row };
+              delete clean._sort_updated_at;
+              return clean;
+            }),
+          );
         }
       }
     }

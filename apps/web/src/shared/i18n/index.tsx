@@ -1,4 +1,13 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { EN } from "./en";
 import { JA } from "./ja";
 import type { Dictionary, Locale } from "./types";
@@ -16,11 +25,34 @@ const DICTIONARIES: Partial<Record<Locale, Dictionary>> = { en: EN, vi: VI, ja: 
 const LOCALE_LOADERS: Partial<Record<Locale, () => Promise<Dictionary>>> = {};
 /* @kumiro-i18n-dict-end */
 
+const IN_FLIGHT_LOCALES = new Map<Locale, Promise<Dictionary>>();
+
 export async function preloadLocale(locale: Locale): Promise<void> {
   if (DICTIONARIES[locale]) return;
   const loader = LOCALE_LOADERS[locale];
   if (!loader) return;
-  DICTIONARIES[locale] = await loader();
+  let pending = IN_FLIGHT_LOCALES.get(locale);
+  if (!pending) {
+    let raw: Promise<Dictionary>;
+    try {
+      raw = loader();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const tracked = raw
+      .then((dict) => {
+        DICTIONARIES[locale] = dict;
+        return dict;
+      })
+      .finally(() => {
+        if (IN_FLIGHT_LOCALES.get(locale) === tracked) {
+          IN_FLIGHT_LOCALES.delete(locale);
+        }
+      });
+    IN_FLIGHT_LOCALES.set(locale, tracked);
+    pending = tracked;
+  }
+  await pending;
 }
 
 export async function preloadInitialLocale(): Promise<void> {
@@ -90,12 +122,19 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     return initialLocale();
   });
   const [dictVersion, setDictVersion] = useState(0);
+  const mountedRef = useRef(true);
+  const localeReqRef = useRef(0);
 
-  const setLocale = (next: Locale) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const applyLocale = useCallback((next: Locale) => {
     setLocaleState(next);
-    if (!DICTIONARIES[next]) {
-      void preloadLocale(next).then(() => setDictVersion((v) => v + 1));
-    }
+    setDictVersion((v) => v + 1);
     if (typeof window !== "undefined") {
       try {
         window.localStorage.setItem("kumiro_locale", next);
@@ -106,14 +145,39 @@ export function I18nProvider({ children }: { children: ReactNode }) {
         document.documentElement.lang = next;
       }
     }
-  };
+  }, []);
+
+  const setLocale = useCallback(
+    (next: Locale) => {
+      const seq = ++localeReqRef.current;
+      if (DICTIONARIES[next]) {
+        applyLocale(next);
+        return;
+      }
+      void preloadLocale(next)
+        .then(() => {
+          if (!mountedRef.current || localeReqRef.current !== seq) return;
+          if (DICTIONARIES[next]) {
+            applyLocale(next);
+          }
+        })
+        .catch(() => {
+          // Stay on the working locale when a lazy locale chunk fails to load.
+        });
+    },
+    [applyLocale],
+  );
 
   useEffect(() => {
     if (!DICTIONARIES[locale]) {
       let alive = true;
-      void preloadLocale(locale).then(() => {
-        if (alive) setDictVersion((v) => v + 1);
-      });
+      void preloadLocale(locale)
+        .then(() => {
+          if (alive && DICTIONARIES[locale]) setDictVersion((v) => v + 1);
+        })
+        .catch(() => {
+          // Keep rendering fallback EN dictionary when initial lazy locale fails.
+        });
       return () => {
         alive = false;
       };
@@ -133,9 +197,23 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     }
     const syncFromUrl = () => {
       const urlLocale = readWindowUrlLocale();
-      if (urlLocale) {
+      if (!urlLocale) return;
+      const seq = ++localeReqRef.current;
+      if (DICTIONARIES[urlLocale]) {
         setLocaleState(urlLocale);
+        return;
       }
+      void preloadLocale(urlLocale)
+        .then(() => {
+          if (!mountedRef.current || localeReqRef.current !== seq) return;
+          if (DICTIONARIES[urlLocale]) {
+            setLocaleState(urlLocale);
+            setDictVersion((v) => v + 1);
+          }
+        })
+        .catch(() => {
+          // Keep current working locale when offline.
+        });
     };
     window.addEventListener("popstate", syncFromUrl);
     return () => window.removeEventListener("popstate", syncFromUrl);
@@ -144,7 +222,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const value = useMemo<I18nContextValue>(
     () => ({ locale, setLocale, t: DICTIONARIES[locale] ?? EN }),
     // dictVersion triggers re-memoization once a lazy VI/JA chunk finishes loading.
-    [locale, dictVersion],
+    [locale, dictVersion, setLocale],
   );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;

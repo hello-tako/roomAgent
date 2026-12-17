@@ -2,7 +2,7 @@ import { themes } from "../../../../packages/brand/src/tokens";
 import { inspectApiErrorResponse } from "./errors";
 import { ApiError, makeIdempotencyKey, readCsrfCookie, requestJson } from "./kumiro";
 import { apiHref } from "./origin";
-import { getHuman } from "./session";
+import { getHuman, notifyUnauthorized } from "./session";
 
 export type W3ActorType = "human" | "employee";
 export type CollabCursorStatus = "viewing" | "editing" | "idle";
@@ -714,15 +714,45 @@ export async function createRichArtifact(
     linked_pr_url?: string | null;
     mime_type?: string | null;
   },
+  signal?: AbortSignal,
 ): Promise<RichArtifactRecord> {
-  const res = await requestJson<Record<string, unknown>>(
-    `${roomCollabBase(orgId, roomId)}/artifacts`,
-    {
+  const path = `${roomCollabBase(orgId, roomId)}/artifacts`;
+  const idempotencyKey = makeIdempotencyKey("w3art");
+  let res: Record<string, unknown>;
+  if (signal) {
+    if (signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    const human = getHuman();
+    if (!human) {
+      throw new ApiError(401, "SESSION_INVALID", "Not signed in.");
+    }
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "x-idempotency-key": idempotencyKey,
+    };
+    if (human.token) headers.authorization = `Bearer ${human.token}`;
+    const csrf = readCsrfCookie();
+    if (csrf) headers["x-csrf-token"] = csrf;
+    const rawRes = await fetch(apiHref(path), {
+      method: "POST",
+      headers,
+      body: JSON.stringify(input),
+      credentials: "include",
+      signal,
+    });
+    if (rawRes.status === 401) notifyUnauthorized();
+    if (!rawRes.ok) {
+      throw await parseFetchError(rawRes, "REQUEST_FAILED", `Request failed (${rawRes.status})`);
+    }
+    res = asObject(await rawRes.text());
+  } else {
+    res = await requestJson<Record<string, unknown>>(path, {
       method: "POST",
       body: input,
-      idempotencyKey: makeIdempotencyKey("w3art"),
-    },
-  );
+      idempotencyKey,
+    });
+  }
   const obj =
     res.artifact && typeof res.artifact === "object"
       ? (res.artifact as Record<string, unknown>)
@@ -920,6 +950,7 @@ export async function uploadArtifactMedia(
   artifactId: string,
   fileOrBytes: Blob | ArrayBuffer | ArrayBufferView,
   mimeType?: string,
+  signal?: AbortSignal,
 ): Promise<RichArtifactRecord> {
   const href = artifactMediaUrl(orgId, roomId, artifactId);
   const human = getHuman();
@@ -953,6 +984,7 @@ export async function uploadArtifactMedia(
     headers,
     body,
     credentials: "include",
+    ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
     throw await parseFetchError(res, "MEDIA_UPLOAD_FAILED", "Media upload failed.");

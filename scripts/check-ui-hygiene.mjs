@@ -10,8 +10,16 @@ const ts = require("typescript");
 const ROOT_DIR = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const I18N_DIR = resolve(ROOT_DIR, "apps/web/src/shared/i18n");
 const I18N_FILE = resolve(ROOT_DIR, "apps/web/src/shared/i18n.tsx");
-const SCAN_ROOTS = [resolve(ROOT_DIR, "apps/web/src"), resolve(ROOT_DIR, "apps/admin/src")];
-const DIST_ROOTS = [resolve(ROOT_DIR, "apps/web/dist"), resolve(ROOT_DIR, "apps/landing/dist")];
+const SCAN_ROOTS = [
+  resolve(ROOT_DIR, "apps/web/src"),
+  resolve(ROOT_DIR, "apps/admin/src"),
+  resolve(ROOT_DIR, "packages/ui/src"),
+];
+const DIST_ROOTS = [
+  resolve(ROOT_DIR, "apps/web/dist"),
+  resolve(ROOT_DIR, "apps/landing/dist"),
+  resolve(ROOT_DIR, "apps/admin/dist"),
+];
 
 const USER_FACING_JSX_ATTRS = new Set([
   "title",
@@ -35,6 +43,7 @@ const USER_FACING_JSX_ATTRS = new Set([
 
 const TOAST_CALLEE_NAMES = new Set(["toast", "pushToast", "setNotice", "setError"]);
 const TOAST_OBJECT_KEYS = new Set(["title", "description", "message"]);
+const SKIPPED_JSX_ATTRS = new Set(["className", "key", "style"]);
 
 /** Universal brand, protocol, and short UI tokens that legitimately remain identical across EN/VI/JA. */
 const UNTRANSLATED_ALLOWLIST = new Set([
@@ -75,7 +84,6 @@ const UNTRANSLATED_ALLOWLIST = new Set([
   "Email",
   "Webhook",
   "Webhooks",
-  "Agents",
   "Markdown",
   "Cursor",
   "Codex",
@@ -133,12 +141,20 @@ const UNTRANSLATED_ALLOWLIST = new Set([
   "Zoom",
   "Demo",
   "FAQ",
-  "Status",
-  "Changelog",
 ]);
 
+const UNTRANSLATED_ALLOWLIST_LOWER = new Set(
+  [...UNTRANSLATED_ALLOWLIST].map((value) => value.trim().toLowerCase()),
+);
+
+/** Locale-scoped loanwords allowed to match EN (e.g. VI uses "Agents", while JA must translate). */
+const LOCALE_UNTRANSLATED_ALLOWLIST = {
+  vi: new Set(["agents"]),
+  ja: new Set(),
+};
+
 const JARGON_RULES = [
-  { name: "internal-wave-or-version", regex: /\b(W[1-8]|V[7-9]|V10|V11)\b/g },
+  { name: "internal-wave-or-version", regex: /\b(W[1-9]|W10|V[7-9]|V10|V11)\b/g },
   { name: "hyperion", regex: /\bHyperion\b/g },
   { name: "tarjan-scc", regex: /\bTarjan SCC\b/g },
   { name: "disabled-off", regex: /\bdisabled_off\b/g },
@@ -303,10 +319,12 @@ export function extractDictionaries() {
   return { dicts: found, sourceLabel: relPath(I18N_FILE) };
 }
 
-function isAllowlistedUntranslated(raw) {
+function isAllowlistedUntranslated(raw, locale = null) {
   const trimmed = raw.trim();
   if (trimmed.length < 4 || !/[A-Za-z]/.test(trimmed)) return true;
-  if (UNTRANSLATED_ALLOWLIST.has(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
+  if (UNTRANSLATED_ALLOWLIST_LOWER.has(lower)) return true;
+  if (locale && LOCALE_UNTRANSLATED_ALLOWLIST[locale]?.has(lower)) return true;
   if (URL_RE.test(trimmed) || PATH_RE.test(trimmed)) return true;
   if (PLACEHOLDER_RE.test(trimmed) || NUMBER_CURRENCY_RE.test(trimmed)) return true;
   if (DOMAIN_OR_EMAIL_RE.test(trimmed)) return true;
@@ -421,13 +439,20 @@ function checkI18n() {
           parity.push(`Empty JA string: ${keyPath}`);
         }
       }
-      if (!isAllowlistedUntranslated(enVal)) {
-        if (typeof viVal === "string" && viVal === enVal) {
-          untranslated.push(`[VI=EN] ${keyPath}: "${makeExcerpt(enVal)}"`);
-        }
-        if (typeof jaVal === "string" && jaVal === enVal) {
-          untranslated.push(`[JA=EN] ${keyPath}: "${makeExcerpt(enVal)}"`);
-        }
+      const normalizedEn = enVal.trim().toLowerCase();
+      if (
+        typeof viVal === "string" &&
+        !isAllowlistedUntranslated(enVal, "vi") &&
+        viVal.trim().toLowerCase() === normalizedEn
+      ) {
+        untranslated.push(`[VI=EN] ${keyPath}: "${makeExcerpt(enVal)}"`);
+      }
+      if (
+        typeof jaVal === "string" &&
+        !isAllowlistedUntranslated(enVal, "ja") &&
+        jaVal.trim().toLowerCase() === normalizedEn
+      ) {
+        untranslated.push(`[JA=EN] ${keyPath}: "${makeExcerpt(enVal)}"`);
       }
       return;
     }
@@ -465,46 +490,184 @@ function isCopyModule(rel) {
     rel === "apps/web/src/shared/i18n.tsx" ||
     rel.startsWith("apps/web/src/shared/i18n/") ||
     rel.startsWith("apps/web/src/landing/docs/agents/") ||
-    rel === "apps/web/src/landing/w8/w8-copy.ts"
+    rel === "apps/web/src/landing/w8/w8-copy.ts" ||
+    rel === "apps/web/src/console/room/room-i18n.ts" ||
+    rel === "apps/web/src/console/agents/agent-catalog.ts" ||
+    rel === "apps/web/src/console/OmniBarSearch.ts" ||
+    rel === "apps/web/src/landing/seo.ts"
   );
 }
 
-function getCalleeName(expr) {
-  if (ts.isIdentifier(expr)) return expr.text;
-  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+function isSkippedJsxAttr(attrName) {
+  return SKIPPED_JSX_ATTRS.has(attrName) || /^on[A-Z]/.test(attrName);
+}
+
+function isToastCall(expr) {
+  if (ts.isIdentifier(expr)) return TOAST_CALLEE_NAMES.has(expr.text);
+  if (ts.isPropertyAccessExpression(expr)) {
+    if (TOAST_CALLEE_NAMES.has(expr.name.text)) return true;
+    if (ts.isIdentifier(expr.expression) && expr.expression.text === "toast") return true;
+  }
+  return false;
+}
+
+function unwrapExpr(node) {
+  let cur = node;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function tryEvalConstantString(node, constStrings, visiting = new Set()) {
+  const cur = unwrapExpr(node);
+  if (!cur) return null;
+  if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur)) {
+    return { text: cur.text, node: cur };
+  }
+  if (ts.isIdentifier(cur) && constStrings) {
+    const entry = constStrings.get(cur.text);
+    if (!entry || visiting.has(cur.text)) return null;
+    if (entry.evaluated !== undefined) return entry.evaluated;
+    visiting.add(cur.text);
+    const evaluated = tryEvalConstantString(entry.initializer, constStrings, visiting);
+    visiting.delete(cur.text);
+    entry.evaluated = evaluated;
+    return evaluated;
+  }
+  if (ts.isTemplateExpression(cur)) {
+    let text = cur.head.text;
+    for (const span of cur.templateSpans) {
+      const inner = unwrapExpr(span.expression);
+      let part;
+      if (inner && ts.isNumericLiteral(inner)) {
+        part = inner.text;
+      } else {
+        const evaluated = tryEvalConstantString(span.expression, constStrings, visiting);
+        part = evaluated ? evaluated.text : null;
+      }
+      if (part === null) return null;
+      text += part + span.literal.text;
+    }
+    return { text, node: cur };
+  }
+  if (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const leftExpr = unwrapExpr(cur.left);
+    const rightExpr = unwrapExpr(cur.right);
+    const leftStr = tryEvalConstantString(leftExpr, constStrings, visiting);
+    const rightStr = tryEvalConstantString(rightExpr, constStrings, visiting);
+    if (leftStr && rightStr) {
+      return { text: leftStr.text + rightStr.text, node: cur };
+    }
+    if (leftStr && rightExpr && ts.isNumericLiteral(rightExpr)) {
+      return { text: leftStr.text + rightExpr.text, node: cur };
+    }
+    if (rightStr && leftExpr && ts.isNumericLiteral(leftExpr)) {
+      return { text: leftExpr.text + rightStr.text, node: cur };
+    }
+    return null;
+  }
   return null;
 }
 
-function collectStringExpressions(node, sink) {
-  if (!node) return;
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-    sink(node, node.text);
+function collectConstStringDecls(sourceFile) {
+  const decls = new Map();
+  function walk(node) {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      node.parent &&
+      ts.isVariableDeclarationList(node.parent) &&
+      (node.parent.flags & ts.NodeFlags.Const) !== 0
+    ) {
+      const name = node.name.text;
+      if (decls.has(name)) {
+        decls.set(name, null);
+      } else {
+        decls.set(name, { initializer: node.initializer, evaluated: undefined });
+      }
+    }
+    ts.forEachChild(node, walk);
+  }
+  walk(sourceFile);
+  return decls;
+}
+
+function flattenPlusOperands(node, out = []) {
+  const cur = unwrapExpr(node);
+  if (cur && ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    flattenPlusOperands(cur.left, out);
+    flattenPlusOperands(cur.right, out);
+  } else if (cur) {
+    out.push(cur);
+  }
+  return out;
+}
+
+function collectStringExpressions(node, sink, constStrings) {
+  const cur = unwrapExpr(node);
+  if (!cur) return;
+  const folded = tryEvalConstantString(cur, constStrings);
+  if (folded !== null) {
+    sink(folded.node, folded.text);
     return;
   }
-  if (ts.isTemplateExpression(node)) {
-    sink(node.head, node.head.text);
-    for (const span of node.templateSpans) {
-      collectStringExpressions(span.expression, sink);
+  if (ts.isTemplateExpression(cur)) {
+    sink(cur.head, cur.head.text);
+    for (const span of cur.templateSpans) {
+      collectStringExpressions(span.expression, sink, constStrings);
       sink(span.literal, span.literal.text);
     }
     return;
   }
-  if (
-    ts.isParenthesizedExpression(node) ||
-    ts.isAsExpression(node) ||
-    ts.isSatisfiesExpression(node)
-  ) {
-    collectStringExpressions(node.expression, sink);
+  if (ts.isConditionalExpression(cur)) {
+    collectStringExpressions(cur.whenTrue, sink, constStrings);
+    collectStringExpressions(cur.whenFalse, sink, constStrings);
     return;
   }
-  if (ts.isConditionalExpression(node)) {
-    collectStringExpressions(node.whenTrue, sink);
-    collectStringExpressions(node.whenFalse, sink);
-    return;
-  }
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    collectStringExpressions(node.left, sink);
-    collectStringExpressions(node.right, sink);
+  if (ts.isBinaryExpression(cur)) {
+    const op = cur.operatorToken.kind;
+    if (op === ts.SyntaxKind.PlusToken) {
+      const parts = flattenPlusOperands(cur);
+      let accText = "";
+      let accNode = null;
+      const flush = () => {
+        if (accNode !== null) {
+          sink(accNode, accText);
+          accText = "";
+          accNode = null;
+        }
+      };
+      for (const part of parts) {
+        const evaluated = tryEvalConstantString(part, constStrings);
+        if (evaluated !== null) {
+          if (accNode === null) accNode = evaluated.node;
+          accText += evaluated.text;
+        } else if (accNode !== null && ts.isNumericLiteral(part)) {
+          accText += part.text;
+        } else {
+          flush();
+          collectStringExpressions(part, sink, constStrings);
+        }
+      }
+      flush();
+      return;
+    }
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      collectStringExpressions(cur.right, sink, constStrings);
+      return;
+    }
+    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
+      collectStringExpressions(cur.left, sink, constStrings);
+      collectStringExpressions(cur.right, sink, constStrings);
+    }
   }
 }
 
@@ -550,6 +713,7 @@ function checkSources() {
     const sourceText = readFileSync(absPath, "utf8");
     const sourceFile = parseSourceFile(absPath, sourceText);
     const copyFile = isCopyModule(rel);
+    const constStrings = collectConstStringDecls(sourceFile);
 
     const recordText = (node, text) => {
       if (!text || !text.trim()) return;
@@ -585,42 +749,56 @@ function checkSources() {
         if (trimmed) recordText(node, trimmed);
       } else if (ts.isJsxAttribute(node)) {
         const attrName = node.name.getText(sourceFile);
-        if (USER_FACING_JSX_ATTRS.has(attrName) && node.initializer) {
+        if (
+          !isSkippedJsxAttr(attrName) &&
+          USER_FACING_JSX_ATTRS.has(attrName) &&
+          node.initializer
+        ) {
           if (ts.isStringLiteral(node.initializer)) {
             recordText(node.initializer, node.initializer.text);
           } else if (ts.isJsxExpression(node.initializer) && node.initializer.expression) {
-            collectStringExpressions(node.initializer.expression, recordText);
+            collectStringExpressions(node.initializer.expression, recordText, constStrings);
           }
         }
+      } else if (
+        ts.isJsxExpression(node) &&
+        node.expression &&
+        node.parent &&
+        !ts.isJsxAttribute(node.parent) &&
+        !ts.isJsxSpreadAttribute(node.parent)
+      ) {
+        collectStringExpressions(node.expression, recordText, constStrings);
       } else if (ts.isCallExpression(node)) {
-        const callee = getCalleeName(node.expression);
-        if (callee && TOAST_CALLEE_NAMES.has(callee) && node.arguments.length > 0) {
-          const firstArg = node.arguments[0];
-          if (ts.isObjectLiteralExpression(firstArg)) {
-            for (const prop of firstArg.properties) {
-              if (!ts.isPropertyAssignment(prop)) continue;
-              const key = getPropertyKeyName(prop.name);
-              if (key && TOAST_OBJECT_KEYS.has(key)) {
-                collectStringExpressions(prop.initializer, recordText);
+        if (isToastCall(node.expression) && node.arguments.length > 0) {
+          for (const arg of node.arguments) {
+            if (ts.isObjectLiteralExpression(arg)) {
+              for (const prop of arg.properties) {
+                if (!ts.isPropertyAssignment(prop)) continue;
+                const key = getPropertyKeyName(prop.name);
+                if (key && TOAST_OBJECT_KEYS.has(key)) {
+                  collectStringExpressions(prop.initializer, recordText, constStrings);
+                }
               }
+            } else {
+              collectStringExpressions(arg, recordText, constStrings);
             }
-          } else {
-            collectStringExpressions(firstArg, recordText);
           }
         }
       }
 
-      if (copyFile) {
-        if (
-          (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
-          !isInsideTypeOrImport(node)
-        ) {
-          recordText(node, node.text);
-        } else if (ts.isTemplateExpression(node) && !isInsideTypeOrImport(node)) {
-          recordText(node.head, node.head.text);
-          for (const span of node.templateSpans) {
-            recordText(span.literal, span.literal.text);
+      if (copyFile && !isInsideTypeOrImport(node)) {
+        if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+          const parentIsPlus =
+            node.parent &&
+            ts.isBinaryExpression(node.parent) &&
+            node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken;
+          if (!parentIsPlus) {
+            collectStringExpressions(node, recordText, constStrings);
           }
+        } else if (ts.isTemplateExpression(node)) {
+          collectStringExpressions(node, recordText, constStrings);
+        } else if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+          recordText(node, node.text);
         }
       }
 
@@ -646,14 +824,22 @@ function checkSources() {
   return { jargon, previewIds, scannedFiles: files.length };
 }
 
-function checkDistBundles() {
+function checkDistBundles({ requireAll = false } = {}) {
   const findings = [];
   const checkedDirs = [];
+  const missingDirs = [];
   let scannedBundles = 0;
 
   for (const distRoot of DIST_ROOTS) {
     const assetsDir = resolve(distRoot, "assets");
-    if (!existsSync(assetsDir) || !statSync(assetsDir).isDirectory()) continue;
+    if (!existsSync(assetsDir) || !statSync(assetsDir).isDirectory()) {
+      const missingRel = relPath(assetsDir);
+      missingDirs.push(missingRel);
+      if (requireAll) {
+        findings.push(`${missingRel} [missing-dist-assets] expected directory is missing`);
+      }
+      continue;
+    }
     checkedDirs.push(relPath(assetsDir));
     const entries = readdirSync(assetsDir, { withFileTypes: true }).sort((a, b) =>
       a.name.localeCompare(b.name),
@@ -681,7 +867,7 @@ function checkDistBundles() {
     }
   }
 
-  return { findings, checkedDirs, scannedBundles };
+  return { findings, checkedDirs, missingDirs, scannedBundles };
 }
 
 function printSection(title, items) {
@@ -705,8 +891,8 @@ function main() {
   const shouldCheckDist =
     explicitCheckDist || DIST_ROOTS.some((d) => existsSync(resolve(d, "assets")));
   const dist = shouldCheckDist
-    ? checkDistBundles()
-    : { findings: [], checkedDirs: [], scannedBundles: 0 };
+    ? checkDistBundles({ requireAll: explicitCheckDist })
+    : { findings: [], checkedDirs: [], missingDirs: [], scannedBundles: 0 };
 
   if (reportMode || i18n.parity.length > 0) printSection("i18n parity", i18n.parity);
   if (reportMode || i18n.untranslated.length > 0) {
@@ -739,6 +925,7 @@ function main() {
     i18nLeaves: i18n.leafCount,
     scannedSourceFiles: sources.scannedFiles,
     distChecked: dist.checkedDirs,
+    distMissing: dist.missingDirs,
     scannedDistBundles: dist.scannedBundles,
     counts: {
       i18nParity: i18n.parity.length,
@@ -753,7 +940,7 @@ function main() {
   console.log("\n=== Summary ===");
   console.log(JSON.stringify(summary, null, 2));
 
-  if (!reportMode && total > 0) {
+  if ((!reportMode && total > 0) || (explicitCheckDist && dist.missingDirs.length > 0)) {
     process.exitCode = 1;
   }
 }

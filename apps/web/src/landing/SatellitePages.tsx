@@ -24,7 +24,7 @@ import {
   AgentLogo,
   type AgentBrandId,
 } from "../shared/agent-logos";
-import { PLANS, formatStorageBytes, formatUsd } from "../../../../packages/domain/src/plans";
+import { PLANS, clampSeats, formatStorageBytes } from "../../../../packages/domain/src/plans";
 import { readReferralCode, rememberReferralCode } from "../api/session-probe";
 import {
   BRAND_URLS,
@@ -40,7 +40,6 @@ import {
   DeterministicLeaseIcon,
   FinOpsBreakerIcon,
   MerkleAuditIcon,
-  OrchestratorNodeIcon,
   ProtocolMcpIcon,
   SequenceStreamIcon,
   ZeroTrustHitlIcon,
@@ -48,6 +47,7 @@ import {
 import { useSafeTheme } from "../shared/theme";
 import { Badge, navigateWithTransition } from "../shared/ui";
 import { LegalMarkdown } from "./legal-markdown";
+import { PricingCards } from "./PricingCards";
 
 /** Reviewed legal texts (docs/legal) are the single source for these pages. */
 const LEGAL_SOURCES = {
@@ -803,19 +803,70 @@ export function PricingPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [yearly, setYearly] = useState(true);
+  const [teamSeats, setTeamSeats] = useState(() => PLANS.team.minSeats);
   const [salesOpen, setSalesOpen] = useState(false);
+  const [pricingPrivate, setPricingPrivate] = useState(false);
 
   useEffect(() => {
     const refParam = new URLSearchParams(location.search).get("ref");
     if (refParam) rememberReferralCode(refParam);
   }, [location.search]);
 
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof fetch !== "function") {
+      return;
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let active = true;
+    void fetch(`${BRAND_URLS.API_URL}/billing/plans`, {
+      method: "GET",
+      signal: controller?.signal,
+    })
+      .then(async (res) => {
+        type PlansProbeResponse = {
+          pricing_public?: unknown;
+          code?: unknown;
+          error?: { code?: unknown } | string;
+        };
+        let data: PlansProbeResponse | null = null;
+        try {
+          data = (await res.json()) as PlansProbeResponse;
+        } catch {
+          // Ignore non-JSON bodies; status check still applies.
+        }
+        if (!active) return;
+        const errCode =
+          typeof data?.error === "object" &&
+          data.error !== null &&
+          typeof data.error.code === "string"
+            ? data.error.code
+            : typeof data?.code === "string"
+              ? data.code
+              : null;
+        const isPrivate =
+          data?.pricing_public === false ||
+          ((res.status === 404 || res.status === 403) &&
+            (errCode === "PRICING_PRIVATE" || errCode === "FEATURE_DISABLED"));
+        if (isPrivate) {
+          setPricingPrivate(true);
+        }
+      })
+      .catch(() => {
+        // Keep canonical PLANS visible on offline/CORS failures.
+      });
+    return () => {
+      active = false;
+      controller?.abort();
+    };
+  }, []);
+
   const signupOpen = isSignupEnabled();
   const rawRef = new URLSearchParams(location.search).get("ref")?.trim() ?? "";
   const activeRef = (REF_CODE_RE.test(rawRef) ? rawRef : null) ?? readReferralCode();
-  const pricingAuthHref = (plan?: string) => {
+  const pricingAuthHref = (plan?: string, seats?: number) => {
     const qs = new URLSearchParams();
     if (plan) qs.set("plan", plan);
+    if (seats !== undefined) qs.set("seats", String(clampSeats("team", seats)));
     if (activeRef) qs.set("ref", activeRef);
     const query = qs.toString();
     return `${CONSOLE_URL}/${signupOpen ? "signup" : "login"}${query ? `?${query}` : ""}`;
@@ -832,15 +883,9 @@ export function PricingPage() {
     locale === "vi"
       ? {
           heroSubtitle: `Gói dành cho cả trợ lý cá nhân và agent lập trình. Mọi gói trả phí đều có ${PRICING_NUMBERS.trialDays} ngày dùng thử miễn phí và hoàn tiền 100% trong ${PRICING_NUMBERS.refundDays} ngày qua Dodo Payments.`,
-          planDesc: {
-            free: "Dành cho cá nhân trải nghiệm phòng đầu tiên với trợ lý cá nhân hoặc agent lập trình.",
-            pro: "Dành cho người dùng chạy nhiều trợ lý cá nhân và agent lập trình mỗi ngày.",
-            team: "Dành cho đội ngũ cần phân quyền, phê duyệt và nhật ký kiểm toán.",
-          },
-          trialNote: `Dùng thử ${PRICING_NUMBERS.trialDays} ngày | Hủy bất cứ lúc nào`,
-          noCard: "Không cần thẻ tín dụng",
-          recommended: "Phổ biến",
-          governance: "Quản trị",
+          privateHeading: "Bảng giá hiện áp dụng theo lời mời — liên hệ kinh doanh",
+          privateBody:
+            "Gửi nhu cầu về đội ngũ và số lượng seat của bạn để chúng tôi cung cấp báo giá phù hợp.",
           included: "Có sẵn",
           notIncluded: "Không bao gồm",
           alwaysFree: "Miễn phí mãi mãi",
@@ -854,7 +899,6 @@ export function PricingPage() {
           singleSeat: (n: number) => `${fmtCount(n)} seat`,
           teamSeats: (min: number, max: number) =>
             `Tối thiểu ${fmtCount(min)} seat (tối đa ${fmtCount(max)})`,
-          minSeatsShort: (min: number) => `Tối thiểu ${fmtCount(min)} seat`,
           days: (n: number) => `${fmtCount(n)} ngày`,
           includedDays: (n: number) => `Có sẵn (${fmtCount(n)} ngày)`,
           perSeat: (val: string) => `${val} / seat`,
@@ -933,15 +977,9 @@ export function PricingPage() {
       : locale === "ja"
         ? {
             heroSubtitle: `パーソナルアシスタントにもコーディングエージェントにも対応。すべての有料プランに${PRICING_NUMBERS.trialDays}日間無料トライアルとDodo Payments経由の${PRICING_NUMBERS.refundDays}日間100%返金保証が付きます。`,
-            planDesc: {
-              free: "パーソナルAIやコーディングエージェントで最初のルームを試す方向け。",
-              pro: "複数のアシスタントや開発エージェントを毎日活用する方向け。",
-              team: "権限制御・承認フロー・長期監査が必要なチーム向け。",
-            },
-            trialNote: `${PRICING_NUMBERS.trialDays}日間無料トライアル | いつでも解約可能`,
-            noCard: "クレジットカード不要",
-            recommended: "おすすめ",
-            governance: "ガバナンス",
+            privateHeading: "現在の料金プランは招待制です — 営業にお問い合わせください",
+            privateBody:
+              "チーム規模やご要件をお知らせください。担当者より最適なプランをご案内いたします。",
             included: "対応",
             notIncluded: "対象外",
             alwaysFree: "ずっと無料",
@@ -955,7 +993,6 @@ export function PricingPage() {
             singleSeat: (n: number) => `${fmtCount(n)}シート`,
             teamSeats: (min: number, max: number) =>
               `最小${fmtCount(min)}シート（最大${fmtCount(max)}）`,
-            minSeatsShort: (min: number) => `最小${fmtCount(min)}シート`,
             days: (n: number) => `${fmtCount(n)}日`,
             includedDays: (n: number) => `対応（${fmtCount(n)}日）`,
             perSeat: (val: string) => `${val} / シート`,
@@ -1035,15 +1072,9 @@ export function PricingPage() {
           }
         : {
             heroSubtitle: `Plans for personal assistants and coding agents alike. Every paid plan includes a ${PRICING_NUMBERS.trialDays}-day free trial and a 100% ${PRICING_NUMBERS.refundDays}-day refund guarantee via Dodo Payments.`,
-            planDesc: {
-              free: "For individuals setting up their first room with personal assistants or coding agents.",
-              pro: "For power users running multiple personal assistants and coding agents every day.",
-              team: "For teams requiring shared roles, approvals, and governance across every room.",
-            },
-            trialNote: `${PRICING_NUMBERS.trialDays}-day free trial | Cancel anytime`,
-            noCard: "No credit card required",
-            recommended: "Recommended",
-            governance: "Governance",
+            privateHeading: "Pricing is currently by invitation — contact sales",
+            privateBody:
+              "Share your team size and workflow needs and our sales team will reply with plan details.",
             included: "Included",
             notIncluded: "Not included",
             alwaysFree: "Always free",
@@ -1057,7 +1088,6 @@ export function PricingPage() {
             singleSeat: (n: number) => `${fmtCount(n)} seat`,
             teamSeats: (min: number, max: number) =>
               `Min ${fmtCount(min)} seats (up to ${fmtCount(max)})`,
-            minSeatsShort: (min: number) => `Min ${fmtCount(min)} seats`,
             days: (n: number) => `${fmtCount(n)} days`,
             includedDays: (n: number) => `Included (${fmtCount(n)} days)`,
             perSeat: (val: string) => `${val} / seat`,
@@ -1308,51 +1338,6 @@ export function PricingPage() {
     },
   ];
 
-  const cards = [
-    {
-      key: "free",
-      Icon: ConvergenceRoomIcon,
-      name: t.pricing.plans.free.name,
-      desc: copy.planDesc.free,
-      price: formatUsd(yearly ? freePlan.yearlyPriceUsd : freePlan.monthlyPriceUsd),
-      unit: t.pricing.perMonth,
-      billingNote: copy.noCard,
-      cta: signupOpen ? t.pricing.startFree : t.nav.signIn,
-      href: pricingAuthHref(),
-      features: t.pricing.plans.free.features,
-      featured: false,
-      badge: null as string | null,
-    },
-    {
-      key: "pro",
-      Icon: OrchestratorNodeIcon,
-      name: t.pricing.plans.pro.name,
-      desc: copy.planDesc.pro,
-      price: formatUsd(yearly ? PRICING_NUMBERS.proYearlyUsd : PRICING_NUMBERS.proMonthlyUsd),
-      unit: yearly ? t.pricing.perYear : t.pricing.perMonth,
-      billingNote: copy.trialNote,
-      cta: signupOpen ? t.pricing.startTrial : t.nav.signIn,
-      href: pricingAuthHref(yearly ? "pro_yearly" : "pro_monthly"),
-      features: t.pricing.plans.pro.features,
-      featured: true,
-      badge: copy.recommended,
-    },
-    {
-      key: "team",
-      Icon: ZeroTrustHitlIcon,
-      name: t.pricing.plans.team.name,
-      desc: copy.planDesc.team,
-      price: formatUsd(yearly ? PRICING_NUMBERS.teamYearlyUsd : PRICING_NUMBERS.teamMonthlyUsd),
-      unit: yearly ? t.pricing.perSeatYear : t.pricing.perSeatMonth,
-      billingNote: `${copy.trialNote} | ${copy.minSeatsShort(teamPlan.minSeats)}`,
-      cta: signupOpen ? t.pricing.startTrial : t.nav.signIn,
-      href: pricingAuthHref(yearly ? "team_yearly" : "team_monthly"),
-      features: t.pricing.plans.team.features,
-      featured: false,
-      badge: copy.governance,
-    },
-  ];
-
   const trustPillars = [
     {
       Icon: FinOpsBreakerIcon,
@@ -1382,7 +1367,7 @@ export function PricingPage() {
     <div className="overflow-x-clip">
       {/* Compact Optical Grid Header Band */}
       <section data-testid="pricing-hero" className="k-optical-band">
-        <div className="mx-auto max-w-[1200px] px-4 pt-6 pb-5 text-center sm:px-6 lg:pt-8 lg:pb-6">
+        <div className="mx-auto max-w-[1200px] px-4 pt-6 pb-5 text-center sm:px-6 lg:pt-6 lg:pb-5">
           <div className="k-eyebrow-row justify-center">
             <ConvergenceRoomIcon size={13} />
             <span>{t.pricing.eyebrow}</span>
@@ -1439,123 +1424,83 @@ export function PricingPage() {
         </div>
       </section>
 
-      <div className="mx-auto max-w-[1200px] px-4 py-6 sm:px-6 lg:py-8">
-        {/* 3 Specular Pricing Cards */}
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-3 lg:items-stretch">
-          {cards.map((card) => {
-            const PlanIcon = card.Icon;
-            return (
-              <div
-                key={card.key}
-                data-testid={`pricing-card-${card.key}`}
-                className={`flex min-w-0 flex-col rounded-[20px] p-5 ${
-                  card.featured ? "k-specular-featured" : "k-specular-card"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2.5">
-                  <div className="flex items-center gap-2.5">
-                    <span
-                      className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
-                        card.featured
-                          ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                          : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
-                      }`}
-                    >
-                      <PlanIcon size={17} />
-                    </span>
-                    <h2 className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-                      {card.name}
-                    </h2>
-                  </div>
-                  {card.badge && (
-                    <Badge tone={card.featured ? "accent" : "violet"}>{card.badge}</Badge>
-                  )}
-                </div>
-
-                <p className="mt-2 text-[13px] leading-snug text-[var(--k-text-muted)]">
-                  {card.desc}
-                </p>
-
-                <div className="mt-4 border-y border-[var(--k-border-subtle)] py-3.5">
-                  <div className="flex items-baseline gap-1.5">
-                    <span className="font-mono text-[38px] leading-none font-semibold tracking-[-0.04em] text-[var(--k-text)] tabular-nums">
-                      {card.price}
-                    </span>
-                    <span className="text-[12.5px] font-medium text-[var(--k-text-muted)]">
-                      {card.unit}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
-                    {card.billingNote}
-                  </div>
-                </div>
-
-                <ul className="mt-4 flex-1 space-y-2 text-[13px] text-[var(--k-text-secondary)]">
-                  {card.features.map((f) => (
-                    <li key={f} className="flex items-start gap-2">
-                      <span
-                        aria-hidden="true"
-                        className={`mt-0.5 inline-flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full ${
-                          card.featured
-                            ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                            : "bg-[var(--k-bg-elevated)] text-[var(--k-accent)]"
-                        }`}
-                      >
-                        <Check className="h-3 w-3" />
-                      </span>
-                      <span className="min-w-0 leading-snug">{f.replaceAll(" · ", " | ")}</span>
-                    </li>
-                  ))}
-                </ul>
-
-                <button
-                  type="button"
-                  onClick={() => go(card.href)}
-                  className={`mt-5 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13.5px] font-semibold transition-colors ${
-                    card.featured
-                      ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)]"
-                      : "border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] text-[var(--k-text)] hover:border-[var(--k-accent)] hover:bg-[var(--k-surface)]"
-                  }`}
-                >
-                  <span>{card.cta}</span>
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Compact Enterprise Contact Sales Strip */}
-        <div
-          data-testid="pricing-enterprise-strip"
-          className="k-specular-card mt-6 flex flex-col items-start justify-between gap-4 rounded-[20px] px-6 py-4 sm:flex-row sm:items-center"
-        >
-          <div className="flex min-w-0 items-start gap-3 sm:items-center">
+      <div className="mx-auto max-w-[1200px] px-4 py-5 sm:px-6 lg:py-6">
+        {pricingPrivate ? (
+          <div
+            role="status"
+            data-testid="pricing-private-notice"
+            className="k-specular-card mx-auto flex max-w-2xl flex-col items-center gap-4 rounded-[20px] px-6 py-10 text-center"
+          >
             <span
               aria-hidden="true"
-              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--k-violet-border)] bg-[var(--k-violet-soft)] text-[var(--k-violet)]"
+              className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
             >
-              <Mail className="h-4 w-4" />
+              <Mail className="h-5 w-5" />
             </span>
-            <div className="min-w-0">
-              <p className="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--k-text)]">
-                {copy.enterprise.heading}
-              </p>
-              <p className="mt-0.5 text-[13px] leading-snug text-[var(--k-text-secondary)]">
-                {copy.enterprise.body}
+            <div className="space-y-1.5">
+              <h2 className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+                {copy.privateHeading}
+              </h2>
+              <p className="text-[14px] leading-relaxed text-[var(--k-text-secondary)]">
+                {copy.privateBody}
               </p>
             </div>
+            <button
+              type="button"
+              data-testid="pricing-contact-sales-btn"
+              onClick={() => setSalesOpen(true)}
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
+            >
+              <span>{copy.enterprise.cta}</span>
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
-          <button
-            type="button"
-            data-testid="pricing-contact-sales-btn"
-            onClick={() => setSalesOpen(true)}
-            className="inline-flex min-h-[44px] w-full shrink-0 items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:bg-[var(--k-surface)] sm:w-auto"
-          >
-            <span>{copy.enterprise.cta}</span>
-            <ArrowRight className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
+        ) : (
+          <>
+            {/* 3 Specular Pricing Cards */}
+            <PricingCards
+              variant="full"
+              yearly={yearly}
+              teamSeats={teamSeats}
+              onTeamSeatsChange={setTeamSeats}
+              signupOpen={signupOpen}
+              buildHref={pricingAuthHref}
+              onSelect={go}
+            />
+
+            {/* Compact Enterprise Contact Sales Strip */}
+            <div
+              data-testid="pricing-enterprise-strip"
+              className="k-specular-card mt-6 flex flex-col items-start justify-between gap-4 rounded-[20px] px-6 py-4 sm:flex-row sm:items-center"
+            >
+              <div className="flex min-w-0 items-start gap-3 sm:items-center">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--k-violet-border)] bg-[var(--k-violet-soft)] text-[var(--k-violet)]"
+                >
+                  <Mail className="h-4 w-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--k-text)]">
+                    {copy.enterprise.heading}
+                  </p>
+                  <p className="mt-0.5 text-[13px] leading-snug text-[var(--k-text-secondary)]">
+                    {copy.enterprise.body}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="pricing-contact-sales-btn"
+                onClick={() => setSalesOpen(true)}
+                className="inline-flex min-h-[44px] w-full shrink-0 items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:bg-[var(--k-surface)] sm:w-auto"
+              >
+                <span>{copy.enterprise.cta}</span>
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          </>
+        )}
 
         {/* Comparison Matrix Header */}
         <div className="mt-16 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">

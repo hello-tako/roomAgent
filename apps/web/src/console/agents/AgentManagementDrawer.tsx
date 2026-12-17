@@ -1,19 +1,38 @@
 import { AlertBanner } from "@ai-company/ui/AlertBanner";
 import { ConfirmDialog } from "@ai-company/ui/ConfirmDialog";
-import { Mail, Plus, ShieldAlert, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { X } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import * as api from "../../api/agents";
 import { addRoomMember, errorText, getEmployee } from "../../api/kumiro";
 import * as logos from "../../shared/agent-logos";
+import { useOptionalLocale } from "../../shared/i18n";
 import { Badge, useToast } from "../../shared/ui";
-import { AGENT_UI as C, BYOK_PRESETS, DRAWER_OFF, DRAWER_TABS } from "./agent-catalog";
+import { AGENT_UI as C, BYOK_PRESETS } from "./agent-catalog";
 import {
   AgentArea,
   AgentInput,
   AgentSelect,
   ByokFields,
+  renderOverlay,
   useEscapeClose,
-} from "./ConnectAgentDetail";
+} from "./agent-primitives";
+import {
+  DrawerDangerPanel,
+  DrawerEmailPanel,
+  DrawerPushPanel,
+  DrawerRoomsPanel,
+  DrawerTokensPanel,
+  type PushFormState,
+} from "./AgentDrawerPanels";
+import * as dc from "./drawer-copy";
 
 export interface AgentManagementDrawerProps {
   open: boolean;
@@ -27,17 +46,9 @@ export interface AgentManagementDrawerProps {
   onDeleted?: (employeeId: string) => void;
 }
 
-type DrawerTab = (typeof DRAWER_TABS)[number][0];
 const FIRST = BYOK_PRESETS[0]!;
-const parseOpts = (s: string) => s.split(",").map((x) => x.split("|") as [string, string]);
-const MOD_OPTS = parseOpts(
-  "auto|Auto-post,approve_before_post|Approve before posting,read_only|Read only",
-);
-const PUSH_OPTS = parseOpts("webhook|Webhook,a2a_push|A2A Push,bot_api|Bot API");
+const SECTIONS: readonly api.DrawerSection[] = ["rooms", "push", "runner", "tokens"];
 const PRESET_OPTS = BYOK_PRESETS.map((p) => [p.id, p.name] as const);
-const KEY_NOTE = "Keys are encrypted at rest and never shown again.";
-const EMAIL_NOTE =
-  "Email-to-room routing activates once configured by your workspace administrator. Verified sender addresses appear here automatically.";
 const INIT_PROF = {
   name: "",
   description: "",
@@ -52,27 +63,21 @@ const INIT_RF: api.RunnerFormState = {
   apiKey: "",
   budgetUsd: "10",
 };
-const INIT_PF = {
-  kind: "webhook" as api.PushTargetKind,
+const INIT_PF: PushFormState = {
+  kind: "webhook",
   url: "",
-  secret: null as string | null,
+  secret: null,
   copied: false,
 };
 
 export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
-  const {
-    open,
-    orgId,
-    employeeId,
-    rooms = [],
-    initialSummary,
-    hasActiveSession = false,
-    onClose,
-    onUpdated,
-    onDeleted,
-  } = p;
+  const { open, orgId, employeeId, rooms = [], initialSummary, hasActiveSession = false } = p;
+  const { onClose, onUpdated, onDeleted } = p;
+  const locale = useOptionalLocale();
+  const D = (k: dc.DrawerCopyKey) => dc.drawerText(locale, k);
   const { pushToast } = useToast();
-  const [tab, setTab] = useState<DrawerTab>("profile");
+  const [prevEmpId, setPrevEmpId] = useState(employeeId);
+  const [tab, setTab] = useState<dc.DrawerTabId>("profile");
   const [emp, setEmp] = useState<api.ExtendedEmployeeDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -80,16 +85,41 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
   const [prof, setProf] = useState(INIT_PROF);
   const [data, setData] = useState<api.DrawerData>(api.INIT_DRAWER_DATA);
   const [addRoomId, setAddRoomId] = useState("");
-  const [pf, setPf] = useState(INIT_PF);
+  const [pf, setPf] = useState<PushFormState>(INIT_PF);
   const [rf, setRf] = useState(INIT_RF);
+
+  if (prevEmpId !== employeeId) {
+    setPrevEmpId(employeeId);
+    setConfirm(null);
+    setProf(INIT_PROF);
+    setEmp(null);
+    setData(api.INIT_DRAWER_DATA);
+    setAddRoomId("");
+    setPf(INIT_PF);
+    setRf(INIT_RF);
+  }
+
+  const empRef = useRef(employeeId);
+  empRef.current = employeeId;
+  const roomsRef = useRef(rooms);
+  roomsRef.current = rooms;
+  const loadErrRef = useRef(D("loadFailed"));
+  loadErrRef.current = D("loadFailed");
+  const roomsKey = useMemo(() => rooms.map((r) => r.id).join(","), [rooms]);
+  const secGenRef = useRef<Map<string, number>>(new Map());
+  const secBusyRef = useRef<Set<string>>(new Set());
+
   useEscapeClose(open && !confirm, onClose);
   useEffect(() => {
+    setConfirm(null);
+    setProf(INIT_PROF);
     if (!open || !orgId || !employeeId) return;
     let dead = false;
     setLoading(true);
     setEmp(null);
+    setAddRoomId("");
     setData(api.INIT_DRAWER_DATA);
-    setPf((s) => ({ ...s, secret: null, copied: false }));
+    setPf(INIT_PF);
     setRf(INIT_RF);
     void getEmployee(orgId, employeeId)
       .then((d) => {
@@ -99,29 +129,48 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
         setProf(api.profileFromEmployee(x));
       })
       .catch((err) => {
-        if (!dead) pushToast({ tone: "error", title: errorText(err, "Could not load agent.") });
+        if (!dead) pushToast({ tone: "error", title: errorText(err, loadErrRef.current) });
       })
       .finally(() => {
         if (!dead) setLoading(false);
       });
     return () => {
       dead = true;
+      for (const sec of SECTIONS) {
+        const key = `${employeeId}:${sec}`;
+        secGenRef.current.set(key, (secGenRef.current.get(key) ?? 0) + 1);
+        secBusyRef.current.delete(key);
+      }
     };
   }, [open, orgId, employeeId, pushToast]);
 
+  useEffect(() => {
+    setData((d) => (d.roomIds === null ? d : { ...d, roomIds: null }));
+  }, [roomsKey]);
+
   const loadSec = useCallback(
-    async (s: api.DrawerSection) => {
+    async (s: api.DrawerSection, force = false) => {
       if (!orgId || !employeeId) return;
-      const patch = await api.fetchDrawerSection(orgId, employeeId, s, rooms);
-      setData((d) => ({
-        ...d,
-        ...patch,
-        off: patch.offKey ? { ...d.off, [patch.offKey]: Boolean(patch.offVal) } : d.off,
-      }));
-      if (s === "runner" && patch.runner)
-        setRf((f) => api.mergeRunnerForm(f, patch.runner!, BYOK_PRESETS));
+      const key = `${employeeId}:${s}`;
+      if (!force && secBusyRef.current.has(key)) return;
+      const gen = (secGenRef.current.get(key) ?? 0) + 1;
+      secGenRef.current.set(key, gen);
+      secBusyRef.current.add(key);
+      try {
+        const patch = await api.fetchDrawerSection(orgId, employeeId, s, roomsRef.current);
+        if (empRef.current !== employeeId || secGenRef.current.get(key) !== gen) return;
+        setData((d) => ({
+          ...d,
+          ...patch,
+          off: patch.offKey ? { ...d.off, [patch.offKey]: Boolean(patch.offVal) } : d.off,
+        }));
+        if (s === "runner" && patch.runner)
+          setRf((f) => api.mergeRunnerForm(f, patch.runner!, BYOK_PRESETS));
+      } finally {
+        if (secGenRef.current.get(key) === gen) secBusyRef.current.delete(key);
+      }
     },
-    [orgId, employeeId, rooms],
+    [orgId, employeeId],
   );
 
   useEffect(() => {
@@ -143,11 +192,10 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
     emp?.template_id ?? initialSummary?.template_id,
     emp?.client_kind ?? initialSummary?.client_kind,
   );
-  const availOpts: Array<readonly [string, string]> = [
-    ["", "Choose a room…"],
-    ...rooms
-      .filter((r) => !(data.roomIds ?? []).includes(r.id))
-      .map((r) => [r.id, `#${r.name}`] as const),
+  const modOpts: Array<readonly [string, string]> = [
+    ["auto", D("modAuto")],
+    ["approve_before_post", D("modApprove")],
+    ["read_only", D("modReadOnly")],
   ];
   const setP = (k: keyof typeof prof) => (v: string) => setProf((s) => ({ ...s, [k]: v }));
 
@@ -161,7 +209,7 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
       await fn();
       if (ok) pushToast({ tone, title: ok });
     } catch (err) {
-      pushToast({ tone: "error", title: errorText(err, "Action failed.") });
+      pushToast({ tone: "error", title: errorText(err, D("actionFailed")) });
     } finally {
       setBusy(false);
     }
@@ -175,7 +223,7 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
     void run(
       async () => {
         await fn();
-        await loadSec(sec);
+        await loadSec(sec, true);
       },
       ok,
       tone,
@@ -190,9 +238,9 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
         system_prompt: prof.systemPrompt.trim() || null,
         moderation_mode: prof.moderation,
       });
-      setEmp((s) => ({ ...(s ?? u), ...u }));
+      if (empRef.current === employeeId) setEmp((s) => ({ ...(s ?? u), ...u }));
       onUpdated?.();
-    }, "Agent profile saved");
+    }, D("profileSaved"));
   };
   const addPush = (e: FormEvent) => {
     e.preventDefault();
@@ -203,59 +251,75 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
           kind: pf.kind,
           url: pf.url.trim(),
         });
-        setPf((s) => ({ ...s, url: "", secret: c.signing_secret, copied: false }));
+        if (empRef.current === employeeId)
+          setPf((s) => ({ ...s, url: "", secret: c.signing_secret, copied: false }));
       },
       "push",
-      "Push target added",
+      D("pushAdded"),
     );
   };
   const saveRunner = (e: FormEvent) => {
     e.preventDefault();
     if (!rf.model.trim() || (!data.runner && !rf.apiKey.trim()))
-      return pushToast({ tone: "error", title: "Model and API key are required." });
+      return pushToast({ tone: "error", title: D("modelKeyRequired") });
     void run(async () => {
       const saved = await api.upsertAgentRunner(orgId, employeeId, api.buildRunnerPatch(rf));
-      setData((d) => ({ ...d, runner: saved }));
-      setRf((f) => ({ ...f, apiKey: "" }));
+      if (empRef.current === employeeId) {
+        setData((d) => ({ ...d, runner: saved }));
+        setRf((f) => ({ ...f, apiKey: "" }));
+      }
       onUpdated?.();
-    }, "Runner configuration saved");
+    }, D("runnerSaved"));
   };
   const execConfirm = async () => {
     if (!confirm) return;
     const c = confirm;
+    const targetEmpId = employeeId;
     await run(
       async () => {
-        await api.runDrawerConfirmAction(orgId, employeeId, c);
+        await api.runDrawerConfirmAction(orgId, targetEmpId, c);
+        if (empRef.current !== targetEmpId) return;
         if (c.kind === "suspend") {
           setEmp((s) => (s ? { ...s, status: "suspended" } : s));
           onUpdated?.();
         } else if (c.kind === "delete") {
-          onDeleted?.(employeeId);
+          onDeleted?.(targetEmpId);
           onClose();
-        } else if (c.kind === "revoke") await loadSec("tokens");
+        } else if (c.kind === "revoke") await loadSec("tokens", true);
+        else if (c.kind === "removeRoom") await loadSec("rooms", true);
+        else if (c.kind === "deletePush") await loadSec("push", true);
         else setData((d) => ({ ...d, runner: null }));
       },
-      api.confirmResultMessage(c, displayName),
+      api.confirmResultMessage(c, displayName, locale),
       c.kind === "suspend" ? "warning" : "info",
     );
     setConfirm(null);
   };
   const copySecret = () => {
-    if (pf.secret && navigator.clipboard?.writeText)
-      void navigator.clipboard
-        .writeText(pf.secret)
-        .then(() => setPf((s) => ({ ...s, copied: true })))
-        .catch(() => undefined);
+    if (!pf.secret || !navigator.clipboard?.writeText)
+      return pushToast({ tone: "error", title: D("copyFailed") });
+    void navigator.clipboard
+      .writeText(pf.secret)
+      .then(() => setPf((s) => ({ ...s, copied: true })))
+      .catch(() => pushToast({ tone: "error", title: D("copyFailed") }));
   };
   const pickPreset = (id: string) => {
-    const x = BYOK_PRESETS.find((b) => b.id === id);
-    setRf((f) => ({
-      ...f,
-      preset: id,
-      provider: x?.provider ?? f.provider,
-      baseUrl: x?.baseUrl ?? "",
-      model: f.model || x?.defaultModel || "",
-    }));
+    const next = BYOK_PRESETS.find((b) => b.id === id);
+    setRf((f) => {
+      const prev = BYOK_PRESETS.find((b) => b.id === f.preset);
+      const nextProvider = next?.provider ?? f.provider;
+      const replaceModel =
+        !f.model.trim() ||
+        (prev !== undefined && f.model.trim() === prev.defaultModel) ||
+        nextProvider !== f.provider;
+      return {
+        ...f,
+        preset: id,
+        provider: nextProvider,
+        baseUrl: next?.baseUrl ?? "",
+        model: replaceModel ? (next?.defaultModel ?? "") : f.model,
+      };
+    });
   };
   const pfBind = (k: keyof typeof prof, label: string) => ({
     id: `dr-${k}`,
@@ -268,29 +332,28 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
   const revokeTk = (token: api.GatewayTokenRecord) => setConfirm({ kind: "revoke", token });
   const onRf = (k: "baseUrl" | "model" | "apiKey" | "budgetUsd", v: string) =>
     setRf((f) => ({ ...f, [k]: v }));
-  const off = DRAWER_OFF[tab];
-  const targets = data.targets ?? [];
-  const tokens = data.tokens ?? [];
+  const off = dc.DRAWER_OFF_COPY[tab];
   const offBanner =
     off && data.off[tab] ? (
-      <AlertBanner tone="info" title={off[0]}>
-        {off[1]}
+      <AlertBanner tone="info" title={dc.tr(locale, off[0])}>
+        {dc.tr(locale, off[1])}
       </AlertBanner>
     ) : null;
-  let panel: ReactNode = loading && !emp ? <p className={C.muted}>Loading agent…</p> : offBanner;
+  let panel: ReactNode =
+    loading && !emp ? <p className={C.muted}>{D("loadingAgent")}</p> : offBanner;
 
   if (!panel && tab === "profile") {
-    const dl = `Description (${prof.description.length}/500)`;
-    const pl = `System prompt (${prof.systemPrompt.length}/8000)`;
+    const dl = `${D("description")} (${prof.description.length}/500)`;
+    const pl = `${D("systemPrompt")} (${prof.systemPrompt.length}/8000)`;
     panel = (
       <form onSubmit={saveProfile} className="space-y-4">
-        <AgentInput required {...pfBind("name", "Display name")} />
-        <AgentSelect opts={MOD_OPTS} {...pfBind("moderation", "Moderation mode")} />
+        <AgentInput required {...pfBind("name", D("displayName"))} />
+        <AgentSelect opts={modOpts} {...pfBind("moderation", D("moderationMode"))} />
         <AgentArea rows={2} max={500} {...pfBind("description", dl)} />
         <AgentArea rows={4} max={8000} {...pfBind("systemPrompt", pl)} />
         <div className="flex justify-end">
           <button type="submit" disabled={busy} className={C.btnPri}>
-            {busy ? "Saving…" : "Save changes"}
+            {busy ? D("saving") : D("saveChanges")}
           </button>
         </div>
         {(emp?.permissions?.length ?? 0) > 0 && (
@@ -305,150 +368,54 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
       </form>
     );
   } else if (!panel && tab === "rooms") {
-    const addRm = () =>
-      act(
-        async () => {
-          await addRoomMember(orgId, addRoomId, employeeId);
-          setAddRoomId("");
-        },
-        "rooms",
-        "Added to room",
-      );
-    const rmRm = (rid: string) =>
-      act(
-        () => api.removeAgentFromRoom(orgId, rid, employeeId),
-        "rooms",
-        "Removed from room",
-        "info",
-      );
     panel = (
-      <div className="space-y-3">
-        {availOpts.length > 1 && (
-          <div className="flex gap-2">
-            <AgentSelect
-              aria="Select room to add"
-              value={addRoomId}
-              onVal={setAddRoomId}
-              opts={availOpts}
-              cls={`${C.field} mt-0 flex-1`}
-            />
-            <button
-              type="button"
-              disabled={!addRoomId || busy}
-              onClick={addRm}
-              className={C.btnPri}
-            >
-              <Plus className="h-3.5 w-3.5" /> Add
-            </button>
-          </div>
-        )}
-        {data.roomIds === null ? (
-          <p className={C.muted}>Checking room memberships…</p>
-        ) : data.roomIds.length === 0 ? (
-          <p className={C.empty}>Not assigned to any rooms yet.</p>
-        ) : (
-          data.roomIds.map((rid) => (
-            <div key={rid} className={C.row}>
-              <span className="font-mono text-[var(--k-text)]">
-                #{rooms.find((r) => r.id === rid)?.name ?? rid}
-              </span>
-              <button type="button" disabled={busy} onClick={() => rmRm(rid)} className={C.btnDng}>
-                Remove
-              </button>
-            </div>
-          ))
-        )}
-      </div>
+      <DrawerRoomsPanel
+        locale={locale}
+        rooms={rooms}
+        roomIds={data.roomIds}
+        addRoomId={addRoomId}
+        busy={busy}
+        onSelectRoom={setAddRoomId}
+        onAdd={() =>
+          act(
+            async () => {
+              await addRoomMember(orgId, addRoomId, employeeId);
+              setAddRoomId("");
+            },
+            "rooms",
+            D("addedToRoom"),
+          )
+        }
+        onRequestRemove={(roomId, roomName) => setConfirm({ kind: "removeRoom", roomId, roomName })}
+      />
     );
   } else if (!panel && tab === "push") {
-    const rmPush = (tid: string) =>
-      act(() => api.deleteAgentPushTarget(orgId, employeeId, tid), "push");
     panel = (
-      <div className="space-y-3">
-        <form onSubmit={addPush} className={C.box}>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <AgentSelect
-              aria="Target kind"
-              value={pf.kind}
-              onVal={(v) => setPf({ ...pf, kind: v as api.PushTargetKind })}
-              opts={PUSH_OPTS}
-              cls={`${C.field} mt-0`}
-            />
-            <input
-              type="url"
-              required
-              placeholder="https://agent.example/hook"
-              value={pf.url}
-              onChange={(e) => setPf({ ...pf, url: e.target.value })}
-              className={`${C.field} mt-0 sm:col-span-2`}
-            />
-          </div>
-          <button type="submit" disabled={busy} className={C.btnPri}>
-            Add push target
-          </button>
-        </form>
-        {pf.secret && (
-          <AlertBanner tone="warning" title="Copy signing secret now (shown once)">
-            <div className="mt-1 flex items-center gap-2">
-              <code className="min-w-0 flex-1 font-mono text-[11px] break-all">{pf.secret}</code>
-              <button type="button" onClick={copySecret} className={C.copyBtn}>
-                {pf.copied ? "Copied" : "Copy"}
-              </button>
-            </div>
-          </AlertBanner>
-        )}
-        {targets.length === 0 ? (
-          <p className={C.muted}>No push targets configured.</p>
-        ) : (
-          targets.map((t) => (
-            <div key={t.id} className={C.row}>
-              <div className="min-w-0">
-                <div className="font-semibold text-[var(--k-text)]">{t.kind}</div>
-                <div className="truncate font-mono text-[11px] text-[var(--k-text-muted)]">
-                  {t.url}
-                </div>
-              </div>
-              <button
-                type="button"
-                aria-label={`Delete ${t.url}`}
-                onClick={() => rmPush(t.id)}
-                className={C.delIcon}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ))
-        )}
-      </div>
+      <DrawerPushPanel
+        locale={locale}
+        pf={pf}
+        targets={data.targets ?? []}
+        busy={busy}
+        onChange={setPf}
+        onSubmit={addPush}
+        onCopySecret={copySecret}
+        onRequestDelete={(targetId) => setConfirm({ kind: "deletePush", targetId })}
+      />
     );
   } else if (!panel && tab === "email") {
-    panel = (
-      <div className={`${C.box} p-4`}>
-        <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[var(--k-text)]">
-          <Mail className="h-4 w-4 text-[var(--k-accent)]" /> Email-to-Room
-        </div>
-        {emp?.verified_email ? (
-          <div className="text-[13px]">
-            <div className="text-[var(--k-text-muted)]">Verified sender address</div>
-            <div className="font-mono font-medium text-[var(--k-text)]">{emp.verified_email}</div>
-          </div>
-        ) : (
-          <p className={`m-0 leading-relaxed ${C.muted}`}>{EMAIL_NOTE}</p>
-        )}
-      </div>
-    );
+    panel = <DrawerEmailPanel locale={locale} verifiedEmail={emp?.verified_email} />;
   } else if (!panel && tab === "runner") {
     panel = (
       <form onSubmit={saveRunner} className="space-y-3">
         {data.runner && (
           <div className={`${C.box} text-[12px]`}>
-            Active runner: <b>{data.runner.provider}</b> / <code>{data.runner.model}</code> (key{" "}
-            {data.runner.api_key_hint})
+            {D("activeRunner")}: <b>{data.runner.provider}</b> / <code>{data.runner.model}</code> (
+            {D("keyWord")} {data.runner.api_key_hint})
           </div>
         )}
         <AgentSelect
           id="dr-preset"
-          label="Provider preset"
+          label={D("providerPreset")}
           value={rf.preset}
           onVal={pickPreset}
           opts={PRESET_OPTS}
@@ -456,83 +423,36 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
         <ByokFields
           prefix="dr"
           {...rf}
-          keyLabel={data.runner ? "Replace API key (optional)" : "API key"}
-          keyNote={KEY_NOTE}
+          keyLabel={data.runner ? D("replaceApiKey") : D("apiKey")}
+          keyNote={D("keyNote")}
           onChange={onRf}
         />
         <div className="flex flex-wrap justify-between gap-2 pt-1">
           {data.runner && (
             <button type="button" onClick={ask("runner")} className={C.btnDng}>
-              Remove runner
+              {D("removeRunner")}
             </button>
           )}
           <button type="submit" disabled={busy} className={`${C.btnPri} ml-auto`}>
-            {busy ? "Saving…" : "Save runner"}
+            {busy ? D("saving") : D("saveRunner")}
           </button>
         </div>
       </form>
     );
   } else if (!panel && tab === "tokens") {
-    panel =
-      tokens.length === 0 ? (
-        <p className={C.muted}>No active tokens for this agent.</p>
-      ) : (
-        <div className="space-y-2.5">
-          {tokens.map((tk) => (
-            <div key={tk.id} className={C.row}>
-              <div className="min-w-0 space-y-1">
-                <div className="font-semibold text-[var(--k-text)]">{tk.name}</div>
-                <div className="font-mono text-[11px] text-[var(--k-text-muted)]">
-                  {tk.token_prefix}…
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {tk.scopes.map((s) => (
-                    <Badge key={s} tone="neutral">
-                      {s}
-                    </Badge>
-                  ))}
-                </div>
-              </div>
-              <button type="button" onClick={() => revokeTk(tk)} className={C.btnDng}>
-                Revoke
-              </button>
-            </div>
-          ))}
-        </div>
-      );
+    panel = <DrawerTokensPanel locale={locale} tokens={data.tokens ?? []} onRevoke={revokeTk} />;
   } else if (!panel) {
     panel = (
-      <div className="space-y-3">
-        <div className={C.warnCard}>
-          <div className="text-[13.5px] font-semibold text-[var(--k-warning)]">
-            Pause / Suspend agent
-          </div>
-          <p className="mt-1 text-[12px] text-[var(--k-text-secondary)]">
-            Blocks active sessions until reinstated.
-          </p>
-          <button type="button" onClick={ask("suspend")} className={C.btnWarn}>
-            <ShieldAlert className="h-3.5 w-3.5" /> Suspend agent
-          </button>
-        </div>
-        <div className={C.dngCard}>
-          <div className="text-[13.5px] font-semibold text-[var(--k-danger)]">Delete agent</div>
-          <p className="mt-1 text-[12px] text-[var(--k-text-secondary)]">
-            Permanently removes this agent seat from the workspace.
-          </p>
-          <button type="button" onClick={ask("delete")} className={C.btnDngSolid}>
-            <Trash2 className="h-3.5 w-3.5" /> Delete agent
-          </button>
-        </div>
-      </div>
+      <DrawerDangerPanel locale={locale} onSuspend={ask("suspend")} onDelete={ask("delete")} />
     );
   }
 
-  return (
+  return renderOverlay(
     <div
       data-testid="agent-detail-drawer"
       role="dialog"
       aria-modal="true"
-      aria-label={`Manage ${displayName}`}
+      aria-label={dc.manageAgentAria(locale, displayName)}
       className={C.drawerWrap}
     >
       <div
@@ -555,24 +475,24 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
                 <h2 className="m-0 truncate text-[16px] font-semibold text-[var(--k-text)]">
                   {displayName}
                 </h2>
-                <Badge tone="neutral">{agentKind}</Badge>
+                <Badge tone="neutral">{dc.agentKindLabel(locale, agentKind)}</Badge>
               </div>
               <div className="truncate font-mono text-[11px] text-[var(--k-text-muted)]">
-                {employeeId} · {statusStr}
+                {employeeId} · {dc.agentStatusLabel(locale, statusStr)}
               </div>
             </div>
           </div>
           <button
             type="button"
-            aria-label="Close agent drawer"
+            aria-label={D("closeDrawerAria")}
             onClick={onClose}
             className={C.close}
           >
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div role="tablist" aria-label="Agent settings sections" className={C.tbar}>
-          {DRAWER_TABS.map(([id, label]) => (
+        <div role="tablist" aria-label={D("settingsSectionsAria")} className={C.tbar}>
+          {dc.DRAWER_TAB_IDS.map((id) => (
             <button
               key={id}
               type="button"
@@ -582,7 +502,7 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
               onClick={() => setTab(id)}
               className={id === tab ? C.tabOn : C.tabOff}
             >
-              {label}
+              {dc.tr(locale, dc.DRAWER_TAB_LABELS[id])}
             </button>
           ))}
         </div>
@@ -593,8 +513,8 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
         busy={busy}
         onCancel={() => setConfirm(null)}
         onConfirm={execConfirm}
-        {...api.getDrawerConfirmCopy(confirm, displayName)}
+        {...api.getDrawerConfirmCopy(confirm, displayName, locale)}
       />
-    </div>
+    </div>,
   );
 }

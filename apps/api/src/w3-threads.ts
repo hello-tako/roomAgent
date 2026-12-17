@@ -224,6 +224,43 @@ function mapTaskErrorStatus(reason: string): 400 | 403 | 404 {
   return 403;
 }
 
+async function indexAndNotifyThreadMessage(
+  env: Env,
+  actor: { orgId: string; roomId: string; actorType: "human" | "employee"; actorId: string },
+  input: {
+    threadId: string;
+    parentSeq: number | null;
+    message: ThreadMessageRow;
+    messageCount: number;
+  },
+): Promise<void> {
+  if (input.parentSeq !== null && input.parentSeq > 0) {
+    await env.DB.prepare(
+      `INSERT INTO room_message_search_index (room_id, org_id, seq, body) VALUES (?, ?, ?, ?)`,
+    )
+      .bind(actor.roomId, actor.orgId, input.parentSeq, input.message.body)
+      .run()
+      .catch(() => {});
+  }
+  try {
+    // RoomDO enforces pause/mute/rate-limit/turn-cap before waking mentioned agents and omits bridges.
+    await env.ROOM.getByName(`room:${actor.orgId}:${actor.roomId}`).notifyThreadReply({
+      orgId: actor.orgId,
+      roomId: actor.roomId,
+      threadId: input.threadId,
+      parentSeq: input.parentSeq,
+      message: { ...input.message },
+      messageId: input.message.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      body: input.message.body,
+      messageCount: input.messageCount,
+    });
+  } catch {
+    // Best-effort realtime broadcast and @mention wake after durable D1 insert.
+  }
+}
+
 /** Registers Wave W3 message thread, task-linking, and deterministic summarizer routes. */
 export function registerW3ThreadRoutes(app: ApiApp): void {
   const flag = requireUltraFlag("W3_THREADS_ENABLED");
@@ -255,6 +292,22 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
         return jsonErr(c, 400, "INVALID_INPUT", "root_event_seq must be a non-negative integer.");
       }
       rootEventSeq = body.root_event_seq;
+      if (rootEventSeq > 0) {
+        const { headSeq } = await c.env.ROOM.getByName(
+          `room:${actor.orgId}:${actor.roomId}`,
+        ).getHeadSeq({
+          orgId: actor.orgId,
+          roomId: actor.roomId,
+        });
+        if (rootEventSeq > headSeq) {
+          return jsonErr(
+            c,
+            400,
+            "INVALID_INPUT",
+            "root_event_seq must not exceed the room head sequence.",
+          );
+        }
+      }
     }
 
     let linkedTaskId: string | null = null;
@@ -363,6 +416,15 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
 
     await c.env.DB.batch(statements);
     await recordRoomActivity(c.env.DB, actor, "thread.create", threadId);
+
+    if (initialMessage !== null) {
+      await indexAndNotifyThreadMessage(c.env, actor, {
+        threadId,
+        parentSeq: rootEventSeq,
+        message: initialMessage,
+        messageCount,
+      });
+    }
 
     return c.json(
       {
@@ -720,31 +782,12 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
       linked_task_id: existingThread.linked_task_id ?? resolvedTaskId,
     };
 
-    if (existingThread.root_event_seq !== null && existingThread.root_event_seq > 0) {
-      await c.env.DB.prepare(
-        `INSERT INTO room_message_search_index (room_id, org_id, seq, body) VALUES (?, ?, ?, ?)`,
-      )
-        .bind(actor.roomId, actor.orgId, existingThread.root_event_seq, message.body)
-        .run()
-        .catch(() => {});
-    }
-
-    try {
-      await c.env.ROOM.getByName(`room:${actor.orgId}:${actor.roomId}`).notifyThreadReply({
-        orgId: actor.orgId,
-        roomId: actor.roomId,
-        threadId,
-        parentSeq: existingThread.root_event_seq,
-        message: { ...message },
-        messageId: message.id,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        body: message.body,
-        messageCount: responseThread.message_count,
-      });
-    } catch {
-      // Best-effort realtime broadcast and @mention wake after durable D1 insert.
-    }
+    await indexAndNotifyThreadMessage(c.env, actor, {
+      threadId,
+      parentSeq: existingThread.root_event_seq,
+      message,
+      messageCount: responseThread.message_count,
+    });
 
     return c.json(
       {

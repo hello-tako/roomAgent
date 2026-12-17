@@ -2767,9 +2767,85 @@ export class RoomDO extends DurableObject<RoomEnv> {
           return;
         }
         const boundRoom = this.bound();
-        if (!boundRoom) {
+        if (!boundRoom || !(await this.roomExists(boundRoom))) {
           this.send(ws, this.errorEnvelope("TENANT_BOUNDARY", "Room was not found."));
           return;
+        }
+        if (humanSocket) {
+          const live = await this.env.ORGANIZATION.getByName(
+            `org:${boundRoom.orgId}`,
+          ).humanSessionOpen({
+            orgId: boundRoom.orgId,
+            sessionId: humanSocket.sessionId,
+            userId: humanSocket.userId,
+          });
+          if (live.decision !== "ALLOW") {
+            this.send(
+              ws,
+              envelope("session.revoked", createId("evt"), this.seq(), { reason: live.reason }),
+            );
+            try {
+              ws.close(4001, "session.revoked");
+            } catch {
+              // Socket already closed.
+            }
+            return;
+          }
+          const opened = await this.open(
+            {
+              orgId: boundRoom.orgId,
+              roomId: boundRoom.roomId,
+              actorType: "human",
+              actorId: humanSocket.userId,
+            },
+            "room.message.send",
+          );
+          if (opened.decision !== "ALLOW") {
+            this.send(ws, this.errorEnvelope(opened.reason, "Typing was rejected."));
+            return;
+          }
+        } else {
+          if (!(await this.requireLive(ws, boundRoom.orgId, agentSocket!, "room.message.send"))) {
+            return;
+          }
+          const opened = await this.open(
+            {
+              orgId: boundRoom.orgId,
+              roomId: boundRoom.roomId,
+              actorType: "employee",
+              actorId: agentSocket!.employeeId,
+            },
+            "room.message.send",
+          );
+          if (opened.reason === "SUSPENDED_AGENT_DENY") {
+            this.revokeSockets(agentSocket!.employeeId, "SUSPENDED_AGENT_DENY");
+            return;
+          }
+          if (opened.decision !== "ALLOW") {
+            this.send(ws, this.errorEnvelope(opened.reason, "Typing was rejected."));
+            return;
+          }
+          const readonlyRow = await this.env.DB.prepare(
+            `SELECT 1 AS ok FROM room_roles
+             WHERE org_id = ? AND room_id = ? AND actor_type = 'employee'
+               AND actor_id = ? AND role = 'agent_readonly'
+             LIMIT 1`,
+          )
+            .bind(boundRoom.orgId, boundRoom.roomId, agentSocket!.employeeId)
+            .first<{ ok: number }>();
+          if (readonlyRow) {
+            this.send(ws, this.errorEnvelope("NO_PERMISSION", "Typing was rejected."));
+            return;
+          }
+          const membership = await this.activeMembership(
+            boundRoom.orgId,
+            boundRoom.roomId,
+            agentSocket!.employeeId,
+          );
+          if (!membership) {
+            this.revokeSockets(agentSocket!.employeeId, "MEMBERSHIP_LEFT");
+            return;
+          }
         }
         this.dispatchTyping(
           boundRoom.roomId,
@@ -4288,7 +4364,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
     actorType: EventActorType,
     actorId: string,
     body: string,
-    options?: { sourceBridgeId?: string; allowAgentWakes?: boolean },
+    options?: {
+      sourceBridgeId?: string;
+      allowAgentWakes?: boolean;
+      includeBridges?: boolean;
+      threadId?: string | null;
+      triggerMessageId?: string | null;
+    },
   ): Promise<void> {
     if (
       !this.env.AGENT_DELIVERY ||
@@ -4297,7 +4379,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       return;
     }
     try {
-      const wantBridges = body.trim().length > 0;
+      const wantBridges = options?.includeBridges !== false && body.trim().length > 0;
       const wantWakes = options?.allowAgentWakes !== false && targets.length > 0;
       if (!wantBridges && !wantWakes) {
         return;
@@ -4313,7 +4395,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
       const [bridgesRes, pushChunks, runnerChunks] = await Promise.all([
         wantBridges
           ? this.env.DB.prepare(
-              `SELECT id, employee_id FROM chat_app_bridges WHERE org_id = ? AND room_id = ? AND status = 'active' LIMIT 20`,
+              `SELECT b.id, b.employee_id
+               FROM chat_app_bridges b
+               JOIN employees e
+                 ON e.org_id = b.org_id AND e.id = b.employee_id
+                AND e.status = 'active' AND e.display_name != '[deleted]'
+               JOIN room_memberships m
+                 ON m.org_id = b.org_id AND m.room_id = b.room_id AND m.employee_id = b.employee_id
+                AND m.status = 'active'
+               WHERE b.org_id = ? AND b.room_id = ? AND b.status = 'active'
+               LIMIT 20`,
             )
               .bind(orgId, roomId)
               .all<{ id: string; employee_id: string }>()
@@ -4404,6 +4495,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
           actor_id: actorId,
           body: body.slice(0, 1500),
           attempt: 1,
+          ...(options?.threadId ? { thread_id: options.threadId } : {}),
+          ...(options?.triggerMessageId ? { trigger_message_id: options.triggerMessageId } : {}),
         });
       }
 
@@ -4768,24 +4861,21 @@ export class RoomDO extends DurableObject<RoomEnv> {
   ): boolean {
     const key = `${actorType}:${actorId}`;
     const nowMs = Date.now();
-    if (isTyping) {
-      const last = this.typingLastBroadcastMs.get(key);
-      if (last !== undefined && nowMs - last < TYPING_THROTTLE_MS) {
-        return true;
+    const last = this.typingLastBroadcastMs.get(key);
+    if (last !== undefined && nowMs - last < TYPING_THROTTLE_MS) {
+      return true;
+    }
+    if (!this.typingLastBroadcastMs.has(key) && this.typingLastBroadcastMs.size >= 256) {
+      for (const [entryKey, ts] of this.typingLastBroadcastMs) {
+        if (nowMs - ts >= 10_000) this.typingLastBroadcastMs.delete(entryKey);
       }
       if (this.typingLastBroadcastMs.size >= 256) {
-        for (const [entryKey, ts] of this.typingLastBroadcastMs) {
-          if (nowMs - ts >= 10_000) this.typingLastBroadcastMs.delete(entryKey);
-        }
-        if (this.typingLastBroadcastMs.size >= 256) {
-          const oldest = this.typingLastBroadcastMs.keys().next().value;
-          if (oldest !== undefined) this.typingLastBroadcastMs.delete(oldest);
-        }
+        const oldest = this.typingLastBroadcastMs.keys().next().value;
+        if (oldest !== undefined) this.typingLastBroadcastMs.delete(oldest);
       }
-      this.typingLastBroadcastMs.set(key, nowMs);
-    } else {
-      this.typingLastBroadcastMs.delete(key);
     }
+    this.typingLastBroadcastMs.delete(key);
+    this.typingLastBroadcastMs.set(key, nowMs);
     this.broadcastRaw(
       {
         v: 1,
@@ -4846,18 +4936,26 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return { ok: true };
   }
 
+  async getHeadSeq(input: { orgId: string; roomId: string }): Promise<{ headSeq: number }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+      return { headSeq: 0 };
+    }
+    return { headSeq: this.seq() };
+  }
+
   async minSeqSince(input: {
     orgId: string;
     roomId: string;
     minCreatedAt: string;
-  }): Promise<{ minSeq: number | null }> {
+  }): Promise<{ minSeq: number | null; headSeq: number }> {
     const bound = this.bound();
     if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
-      return { minSeq: null };
+      return { minSeq: null, headSeq: 0 };
     }
     const head = this.seq();
     if (head <= 0) {
-      return { minSeq: null };
+      return { minSeq: null, headSeq: 0 };
     }
     const row = this.ctx.storage.sql
       .exec<{ min_seq: number | null }>(
@@ -4865,7 +4963,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         input.minCreatedAt,
       )
       .toArray()[0];
-    return { minSeq: row?.min_seq ?? head + 1 };
+    return { minSeq: row?.min_seq ?? head + 1, headSeq: head };
   }
 
   async notifyThreadReply(input: {
@@ -4879,12 +4977,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
     actorId: string;
     body: string;
     messageCount: number;
-  }): Promise<{ ok: boolean; woken: string[] }> {
+  }): Promise<{ ok: boolean; woken: string[]; suppressed?: string }> {
     const bound = this.bound();
     if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
       return { ok: false, woken: [] };
     }
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const redactedBody = redactSecrets(input.body);
     this.broadcastRaw({
       v: 1,
       type: "thread.reply.created",
@@ -4899,8 +4999,35 @@ export class RoomDO extends DurableObject<RoomEnv> {
         message_count: input.messageCount,
       },
     });
-    if (this.currentRoomState() === "paused" || !input.body.includes("@")) {
-      return { ok: true, woken: [] };
+    let allowAgentWakes = true;
+    let suppressed: string | undefined;
+    this.ctx.storage.transactionSync(() => {
+      if (input.actorType === "human") {
+        this.resetTurnCap();
+      } else if (input.actorType === "employee") {
+        if (this.currentRoomState() === "paused") {
+          allowAgentWakes = false;
+          suppressed = "ROOM_PAUSED";
+        } else if (this.isAgentMuted(input.actorId)) {
+          allowAgentWakes = false;
+          suppressed = "AGENT_MUTED";
+        } else if (this.checkAgentRateLimit(input.actorId, nowMs).limited) {
+          allowAgentWakes = false;
+          suppressed = "RATE_LIMITED";
+        } else {
+          const turnState = this.readTurns(nowMs);
+          if (turnState.reason) {
+            allowAgentWakes = false;
+            suppressed = turnState.reason;
+          } else if (this.recordAgentMessageMetrics(input.actorId, nowMs)) {
+            allowAgentWakes = false;
+            suppressed = this.alternatingLoop() ? "AGENT_LOOP" : "TURN_CAP";
+          }
+        }
+      }
+    });
+    if (!allowAgentWakes || this.currentRoomState() === "paused" || !redactedBody.includes("@")) {
+      return { ok: true, woken: [], ...(suppressed ? { suppressed } : {}) };
     }
     const audience = await this.messageAudience(
       {
@@ -4908,20 +5035,23 @@ export class RoomDO extends DurableObject<RoomEnv> {
         roomId: input.roomId,
         actorType: input.actorType,
         actorId: input.actorId,
-        body: input.body,
+        body: redactedBody,
         idempotencyKey: `thr_${input.messageId.slice(-24)}`,
       },
-      input.body,
-      { enforceMentionLimit: false },
+      redactedBody,
+      { enforceMentionLimit: true },
     );
     if (!audience || audience.mentionsJson === null || audience.targets.length === 0) {
       return { ok: true, woken: [] };
     }
-    const wakeTargets = audience.targets.filter(
-      (id) => !(input.actorType === "employee" && id === input.actorId),
-    );
+    const wakeTargets = audience.targets
+      .filter((id) => !(input.actorType === "employee" && id === input.actorId))
+      .slice(0, 10);
     if (wakeTargets.length === 0) {
       return { ok: true, woken: [] };
+    }
+    if (this.currentRoomState() === "paused") {
+      return { ok: true, woken: [], suppressed: "ROOM_PAUSED" };
     }
     const refSeq = input.parentSeq ?? 0;
     await this.enqueueAgentWakes(
@@ -4932,8 +5062,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
       input.messageId,
       input.actorType,
       input.actorId,
-      input.body,
-      { allowAgentWakes: true },
+      redactedBody,
+      {
+        allowAgentWakes: true,
+        includeBridges: false,
+        threadId: input.threadId,
+        triggerMessageId: input.messageId,
+      },
     );
     await Promise.allSettled(
       wakeTargets.map((employeeId) =>
@@ -4949,7 +5084,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
             event_type: "thread.reply.created",
             actor_type: input.actorType,
             actor_id: input.actorId,
-            body: input.body.slice(0, 1800),
+            body: redactedBody.slice(0, 1800),
             at: nowIso,
           },
         }),

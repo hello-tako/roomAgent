@@ -1,12 +1,23 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSession, saveSession } from "../api/session";
+import { RoomMarkdown } from "../console/RoomMarkdown";
 import { escapeTomlString, RoomPage } from "../console/RoomPage";
 import { LeaseCountdown } from "../console/room/LeaseCountdown";
+import { PendingApprovalCard } from "../console/room/PendingApprovalCard";
 import { RoomHeader, type RoomConnectionStatus } from "../console/room/RoomHeader";
+import { RoomMessageList } from "../console/room/RoomMessageList";
+import { RoomRightStage } from "../console/room/RoomRightStage";
+import { RoomTaskDetailModal, taskStateTone } from "../console/room/RoomTaskDetailModal";
+import { RoomThreadPanel } from "../console/room/RoomThreadPanel";
+import { StageDocsTab } from "../console/room/StageDocsTab";
+import { uploadInlineAttachment } from "../console/room/room-api";
+import { pickRoom } from "../console/room/room-i18n";
+import { validateAttachmentFile } from "../console/room/room-utils";
+import type { RoomEphemeralEvent, RoomSocketStatus } from "../console/useRoomSocket";
 import { I18nProvider } from "../shared/i18n";
 import { ThemeProvider } from "../shared/theme";
 import { ToastProvider } from "../shared/ui";
@@ -56,13 +67,29 @@ vi.mock("../console/ConsoleLayout", () => ({
 }));
 
 const sendTypingMock = vi.fn();
-let socketStatus: "connecting" | "live" | "reconnecting" | "fallback" = "live";
+let socketStatus: RoomSocketStatus = "live";
+let lastSocketOpts: {
+  orgId: string;
+  roomId: string;
+  enabled: boolean;
+  onEphemeralEvent?: (ev: RoomEphemeralEvent) => void;
+} | null = null;
+const socketEnabledHistory: Array<{ roomId: string; enabled: boolean }> = [];
 vi.mock("../console/useRoomSocket", () => ({
-  useRoomSocket: () => ({
-    status: socketStatus,
-    reconnectNow: () => {},
-    sendTyping: sendTypingMock,
-  }),
+  useRoomSocket: (opts: {
+    orgId: string;
+    roomId: string;
+    enabled: boolean;
+    onEphemeralEvent?: (ev: RoomEphemeralEvent) => void;
+  }) => {
+    lastSocketOpts = opts;
+    socketEnabledHistory.push({ roomId: opts.roomId, enabled: opts.enabled });
+    return {
+      status: socketStatus,
+      reconnectNow: () => {},
+      sendTyping: sendTypingMock,
+    };
+  },
 }));
 
 let host: ReturnType<typeof mountHost>;
@@ -368,7 +395,7 @@ function createFetchMock(opts: MockOpts = {}) {
     if (url.includes("/leases")) return jsonRes({ leases: opts.leases ?? [] });
     if (url.includes("/memory")) return jsonRes({ notes: [] });
     if (url.includes("/employees")) return jsonRes({ items: [], next_cursor: null });
-    if (url.includes("/github/repos")) return jsonRes({ repos: opts.linkedRepos ?? [] });
+    if (url.includes("/github/repos")) return jsonRes({ repositories: opts.linkedRepos ?? [] });
     if (url.includes("/packs")) return jsonRes({ installations: opts.packs ?? [] });
     if (url.includes("/elicitations")) return jsonRes({ elicitations: [] });
     if (url.includes("/collab/artifacts")) return jsonRes({ items: [] });
@@ -409,6 +436,8 @@ async function renderRoom(initialPath = `/app/rooms/${ROOM_ID}`) {
 beforeEach(() => {
   host = mountHost();
   socketStatus = "live";
+  lastSocketOpts = null;
+  socketEnabledHistory.length = 0;
   consoleRooms = [
     {
       id: ROOM_ID,
@@ -472,7 +501,19 @@ describe("M2 Room UX: layout, tabs, timer, header, composer, chat & governance",
     await act(async () => host.root.unmount());
     host = mountHost();
     setupGlobals(1440);
-    vi.stubGlobal("fetch", createFetchMock({ linkedRepos: [{ full_name: "acme/app" }] }).fn);
+    vi.stubGlobal(
+      "fetch",
+      createFetchMock({
+        linkedRepos: [
+          {
+            repo_full_name: "acme/app",
+            installation_id: "inst_1",
+            default_branch: "main",
+            installation_revoked: 0,
+          },
+        ],
+      }).fn,
+    );
     await renderRoom();
     const tabsDev = byTestId(host.container, "room-stage-tablist")
       .all()
@@ -719,5 +760,735 @@ describe("M2 Room UX: layout, tabs, timer, header, composer, chat & governance",
     expect(host.container.text()).toContain("No rooms yet");
     await host.container.click("Create room");
     expect(openNewRoomModal).toHaveBeenCalledTimes(1);
+  });
+
+  it("H1/L9/L10: matches message.created in Messages filter, hides pending count for non-moderators, and dismisses emoji picker on Escape", async () => {
+    setupGlobals(1280);
+    const events = [
+      {
+        id: "e1",
+        room_id: ROOM_ID,
+        seq: 1,
+        type: "message.created",
+        actor_type: "agent" as const,
+        actor_id: "emp_1",
+        actor_name: "Muse",
+        body: "From RoomDO",
+        created_at: "2026-12-17T10:00:00Z",
+        payload: {},
+      },
+      {
+        id: "e2",
+        room_id: ROOM_ID,
+        seq: 2,
+        type: "task.created",
+        actor_type: "system" as const,
+        actor_id: "sys",
+        actor_name: "System",
+        body: "Task noise",
+        created_at: "2026-12-17T10:01:00Z",
+        payload: { title: "Noise" },
+      },
+    ];
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <RoomMessageList
+            orgId={ORG_ID}
+            roomId={ROOM_ID}
+            events={events}
+            liveActivities={[]}
+            pendingApprovals={[
+              {
+                id: "p1",
+                seq: 3,
+                actor_id: "emp_1",
+                actor_name: "Muse",
+                body: "Draft",
+                created_at: "2026-12-17T10:02:00Z",
+              },
+            ]}
+            canModerate={false}
+            currentUserId="usr_1"
+            memberNames={new Map()}
+            operatorMode={true}
+            onToggleRoomMode={() => {}}
+            hasMore={false}
+            loadingMore={false}
+            onLoadMore={async () => {}}
+            reactionsBySeq={new Map()}
+            onToggleReaction={() => {}}
+            threadCountBySeq={new Map()}
+            onOpenThread={() => {}}
+            readReceipts={[]}
+            onReadToBottom={() => {}}
+            typingActors={[]}
+            elicitationAnswers={{}}
+            onRespondElicitation={async () => {}}
+            onDecidePending={async () => true}
+            onInspectTasks={() => {}}
+            onInspectCode={() => {}}
+            onClearActivities={() => {}}
+            searchOpen={false}
+            onSearchOpenChange={() => {}}
+            searchFocusNonce={0}
+          />
+        </I18nProvider>,
+      );
+    });
+    expect(byTestId(host.container, "filter-approvals").text()).toBe("Needs approval");
+    expect(host.container.text()).not.toContain("message.created");
+    await click(host.container, byTestId(host.container, "filter-messages"));
+    expect(host.container.text()).toContain("From RoomDO");
+    expect(host.container.text()).not.toContain("Noise");
+
+    await click(host.container, byTestId(host.container, "emoji-picker-trigger-1"));
+    expect(maybeTestId(host.container, "emoji-picker-1")).toBeDefined();
+    await act(async () => {
+      const esc = new Event("keydown");
+      Object.assign(esc, { key: "Escape" });
+      window.dispatchEvent?.(esc);
+    });
+    expect(maybeTestId(host.container, "emoji-picker-1")).toBeUndefined();
+  });
+
+  it("H2: ignores revoked linked repositories when unlocking Code & Leases tab", async () => {
+    setupGlobals(1440);
+    vi.stubGlobal(
+      "fetch",
+      createFetchMock({
+        linkedRepos: [
+          {
+            repo_full_name: "acme/revoked",
+            installation_id: "inst_1",
+            default_branch: "main",
+            installation_revoked: 1,
+          },
+        ],
+      }).fn,
+    );
+    await renderRoom();
+    expect(maybeTestId(host.container, "stage-tab-code")).toBeUndefined();
+  });
+
+  it("H3/M6/M3/M4: resets composer & blocks stale room responses on switch, retries artifacts after transient error, and clears ?stage= on close", async () => {
+    setupGlobals(1440);
+    let resolveRoomA!: (r: Response) => void;
+    const roomAPromise = new Promise<Response>((r) => {
+      resolveRoomA = r;
+    });
+    consoleRooms = [
+      {
+        id: "room_a",
+        name: "alpha",
+        department_id: null,
+        status: "active",
+        created_at: "2026-12-17T00:00:00Z",
+      },
+      {
+        id: "room_b",
+        name: "beta",
+        department_id: null,
+        status: "active",
+        created_at: "2026-12-17T00:00:00Z",
+      },
+    ];
+    let navTo: ((path: string) => void) | null = null;
+    function NavCapture() {
+      const nav = useNavigate();
+      navTo = (p) => void nav(p);
+      return null;
+    }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/rooms/room_a")) return roomAPromise;
+        if (url.endsWith("/rooms/room_b")) {
+          return jsonRes({
+            room: consoleRooms[1],
+            head_seq: 1,
+            members: [],
+            presence: [],
+            task_counts: [],
+          });
+        }
+        if (url.includes("/messages")) {
+          return jsonRes({ room_id: "room_b", head_seq: 0, has_more: false, events: [] });
+        }
+        if (url.includes("/github/repos")) return jsonRes({ repositories: [] });
+        if (url.includes("/tasks") && !url.includes("/ops/board")) {
+          return jsonRes({ items: [], next_cursor: null });
+        }
+        if (url.includes("/ops/board")) return jsonRes({ tasks: [] });
+        if (url.includes("/leases")) return jsonRes({ leases: [] });
+        if (url.includes("/memory")) return jsonRes({ notes: [] });
+        if (url.includes("/employees")) return jsonRes({ items: [], next_cursor: null });
+        if (url.includes("/packs")) return jsonRes({ installations: [] });
+        if (url.includes("/elicitations")) return jsonRes({ elicitations: [] });
+        if (url.includes("/read-receipts")) return jsonRes({ items: [] });
+        if (url.includes("/threads")) return jsonRes({ items: [] });
+        return jsonRes({});
+      }),
+    );
+
+    await act(async () => {
+      host.root.render(
+        <ThemeProvider>
+          <I18nProvider>
+            <ToastProvider>
+              <MemoryRouter initialEntries={["/app/rooms/room_a"]}>
+                <NavCapture />
+                <Routes>
+                  <Route path="/app/rooms/:roomId" element={<RoomPage />} />
+                </Routes>
+              </MemoryRouter>
+            </ToastProvider>
+          </I18nProvider>
+        </ThemeProvider>,
+      );
+    });
+    await flush(3);
+    await act(async () => {
+      navTo?.("/app/rooms/room_b");
+    });
+    await flush();
+    expect(document.title).toBe("#beta / Kumiro");
+
+    await act(async () => {
+      resolveRoomA(
+        jsonRes({
+          room: consoleRooms[0],
+          head_seq: 5,
+          members: [],
+          presence: [],
+          task_counts: [],
+        }),
+      );
+    });
+    await flush();
+    expect(document.title).toBe("#beta / Kumiro");
+    expect(lastSocketOpts?.roomId).toBe("room_b");
+    expect(lastSocketOpts?.enabled).toBe(true);
+    expect(
+      socketEnabledHistory.some((entry) => entry.roomId === "room_a" && entry.enabled === true),
+    ).toBe(false);
+
+    // RoomRightStage transient error retry + z-[60]
+    await act(async () => host.root.unmount());
+    host = mountHost();
+    setupGlobals(768);
+    let artCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        artCalls += 1;
+        if (artCalls === 1) return jsonRes({ error: { code: "UPSTREAM", message: "boom" } }, 502);
+        return jsonRes({
+          items: [
+            {
+              id: "art_1",
+              org_id: ORG_ID,
+              room_id: ROOM_ID,
+              kind: "doc",
+              title: "Spec.md",
+              review_status: "draft",
+              created_at: "2026-12-17T00:00:00Z",
+              updated_at: "2026-12-17T00:00:00Z",
+              content: {},
+              content_json: "{}",
+            },
+          ],
+        });
+      }),
+    );
+    const stageProps = {
+      orgId: ORG_ID,
+      roomId: ROOM_ID,
+      open: true,
+      tier: "compact" as const,
+      width: 400,
+      activeTab: "docs" as const,
+      fourthTab: null,
+      tasks: [],
+      leases: [],
+      events: [],
+      memoryNotes: [],
+      memoryDisabled: false,
+      detail: {
+        room: consoleRooms[0]!,
+        members: [],
+        presence: [],
+        task_counts: [],
+        head_seq: 0,
+      },
+      orgEmployees: [],
+      presenceMap: new Map(),
+      memberNames: new Map(),
+      currentUser: { id: "u1", displayName: "Casey" },
+      artifactsVersion: 0,
+      onSelectTab: () => {},
+      onClose: () => {},
+      onStartResize: () => {},
+      onResizeKeyDown: () => {},
+      onSelectTask: () => {},
+      onNewTask: () => {},
+      onAddNote: () => {},
+      onSelectAgent: () => {},
+      onAddAgent: () => {},
+      onRefreshMembers: () => {},
+    };
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <RoomRightStage {...stageProps} />
+        </I18nProvider>,
+      );
+    });
+    await flush();
+    expect(byTestId(host.container, "room-right-stage").attributes.class).toContain("z-[60]");
+    expect(artCalls).toBe(1);
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <RoomRightStage {...stageProps} open={false} />
+        </I18nProvider>,
+      );
+    });
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <RoomRightStage {...stageProps} open={true} />
+        </I18nProvider>,
+      );
+    });
+    await flush();
+    expect(artCalls).toBe(2);
+    expect(host.container.text()).toContain("Spec.md");
+  });
+
+  it("H6: upserts unseen thread.reply.created and replies into existing thread instead of forking createThread", async () => {
+    setupGlobals(1280);
+    const mock = createFetchMock();
+    vi.stubGlobal("fetch", mock.fn);
+    await renderRoom();
+    expect(maybeTestId(host.container, "thread-count-10")).toBeUndefined();
+    await act(async () => {
+      lastSocketOpts?.onEphemeralEvent?.({
+        type: "thread.reply.created",
+        room_id: ROOM_ID,
+        thread_id: "thr_live_1",
+        parent_seq: 10,
+        root_event_seq: 10,
+        message_count: 1,
+        message: {
+          id: "tm_1",
+          author_type: "employee",
+          author_id: "emp_1",
+          body: "First reply",
+          created_at: "2026-12-17T10:15:00Z",
+        },
+      });
+    });
+    await flush();
+    expect(byTestId(host.container, "thread-count-10").text()).toContain("1 reply");
+
+    // RoomThreadPanel receiving incomingReply while existingThread is null
+    await act(async () => host.root.unmount());
+    host = mountHost();
+    setupGlobals(1280);
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        urls.push(`${(init?.method ?? "GET").toUpperCase()} ${u}`);
+        if (u.includes("/threads/thr_new/replies") && init?.method === "POST") {
+          return jsonRes({
+            message: {
+              id: "tm_2",
+              thread_id: "thr_new",
+              org_id: ORG_ID,
+              room_id: ROOM_ID,
+              author_type: "human",
+              author_id: "u1",
+              body: "Follow up",
+              linked_task_id: null,
+              created_at: "2026-12-17T10:16:00Z",
+            },
+          });
+        }
+        return jsonRes({});
+      }),
+    );
+    const onUpdated = vi.fn();
+    const rootEvent = {
+      id: "e10",
+      room_id: ROOM_ID,
+      seq: 10,
+      type: "message.created",
+      actor_type: "agent" as const,
+      actor_id: "emp_1",
+      actor_name: "Claude",
+      body: "Root",
+      created_at: "2026-12-17T10:00:00Z",
+      payload: {},
+    };
+    const renderPanel = (incoming: Parameters<typeof RoomThreadPanel>[0]["incomingReply"]) =>
+      act(async () => {
+        host.root.render(
+          <I18nProvider>
+            <ToastProvider>
+              <RoomThreadPanel
+                orgId={ORG_ID}
+                roomId={ROOM_ID}
+                rootEvent={rootEvent}
+                existingThread={null}
+                compact={false}
+                isPaused={false}
+                memberNames={new Map()}
+                incomingReply={incoming}
+                onClose={() => {}}
+                onThreadUpdated={onUpdated}
+              />
+            </ToastProvider>
+          </I18nProvider>,
+        );
+      });
+    await renderPanel(null);
+    await renderPanel({
+      threadId: "thr_new",
+      rootSeq: 10,
+      message: {
+        id: "tm_1",
+        author_type: "employee",
+        author_id: "emp_1",
+        body: "Peer started thread",
+        created_at: "2026-12-17T10:15:00Z",
+      },
+    });
+    expect(onUpdated).toHaveBeenCalledTimes(1);
+    const ta = host.container.all().find((n) => n.tagName === "textarea")!;
+    await setInput(host.container, ta, "Follow up");
+    const form = host.container.all().find((n) => n.tagName === "form")!;
+    const submitEv = new Event("submit", { bubbles: true, cancelable: true });
+    Object.defineProperty(submitEv, "target", { value: form });
+    await act(async () => host.container.dispatchEvent(submitEv));
+    await flush();
+    expect(urls.some((u) => u.startsWith("POST ") && u.endsWith("/threads"))).toBe(false);
+    expect(urls.some((u) => u.startsWith("POST ") && u.includes("/threads/thr_new/replies"))).toBe(
+      true,
+    );
+  });
+
+  it("M13: blocks unsafe javascript: share_path and encodes share_token", async () => {
+    setupGlobals(1280);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes("/art_xss/shares")) {
+          return jsonRes({
+            items: [{ id: "s1", revoked_at: null, share_path: "javascript:alert(1)" }],
+          });
+        }
+        if (u.includes("/art_tok/shares")) {
+          return jsonRes({
+            items: [{ id: "s2", revoked_at: null, share_token: ["a/b", "c=1"].join("?") }],
+          });
+        }
+        return jsonRes({ items: [] });
+      }),
+    );
+    const baseArt = {
+      org_id: ORG_ID,
+      room_id: ROOM_ID,
+      kind: "doc" as const,
+      doc_id: null,
+      content_json: "{}",
+      content: {},
+      linked_pr_url: null,
+      mime_type: null,
+      byte_size: null,
+      r2_key: null,
+      sha256: null,
+      current_version: 1,
+      version: 1,
+      review_status: "draft" as const,
+      created_by_type: "human" as const,
+      created_by_id: "u1",
+      created_at: "2026-12-17T00:00:00Z",
+      updated_at: "2026-12-17T00:00:00Z",
+    };
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <StageDocsTab
+            orgId={ORG_ID}
+            roomId={ROOM_ID}
+            artifacts={[
+              { ...baseArt, id: "art_xss", title: "Evil" },
+              { ...baseArt, id: "art_tok", title: "Good" },
+            ]}
+            artifactsDisabled={false}
+            memoryNotes={[]}
+            memoryDisabled={false}
+            onAddNote={() => {}}
+          />
+        </I18nProvider>,
+      );
+    });
+    const buttons = host.container
+      .all()
+      .filter((n) => n.tagName === "button" && n.text() === "Share link");
+    await click(host.container, buttons[0]!);
+    await click(host.container, buttons[1]!);
+    await flush();
+    const links = host.container.all().filter((n) => n.tagName === "a");
+    expect(links.some((a) => String(a.attributes.href).includes("javascript:"))).toBe(false);
+    expect(links.some((a) => a.attributes.href === "/s/a%2Fb%3Fc%3D1")).toBe(true);
+  });
+
+  it("M14: rejects 0-byte files, escapes markdown filenames, emits inline image syntax, and renders only safe image URLs", async () => {
+    setupGlobals(1280);
+    const empty = new File([], "empty.png", { type: "image/png" });
+    expect(validateAttachmentFile(empty)).toBe("empty");
+
+    const signals: Array<AbortSignal | undefined> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        signals.push(init?.signal ?? undefined);
+        const u = String(input);
+        if (u.endsWith("/artifacts")) return jsonRes({ artifact: { id: "art_img" } }, 201);
+        if (u.endsWith("/artifacts/art_img/media")) {
+          return jsonRes({ artifact: { id: "art_img" } }, 200);
+        }
+        return jsonRes({});
+      }),
+    );
+    const ac = new AbortController();
+    const imgFile = new File(["abc"], "shot[1](a)\\b.png", { type: "image/png" });
+    const uploadedImg = await uploadInlineAttachment(ORG_ID, ROOM_ID, imgFile, ac.signal);
+    expect(signals.every((s) => s === ac.signal)).toBe(true);
+    expect(uploadedImg.referenceText).toMatch(/^!\[shot\\\[1\\\]\\\(a\\\)\\\\b\.png\]\(/);
+
+    const pdfFile = new File(["%PDF"], "doc[2].pdf", { type: "application/pdf" });
+    const uploadedPdf = await uploadInlineAttachment(ORG_ID, ROOM_ID, pdfFile);
+    expect(uploadedPdf.referenceText).toMatch(/^\[📎 doc\\\[2\\\]\.pdf\]\(/);
+
+    await act(async () => {
+      host.root.render(
+        <RoomMarkdown
+          text={[
+            uploadedImg.referenceText,
+            "![local](/api/orgs/o/rooms/r/artifacts/a/media)",
+            "![bad1](javascript:alert(1))",
+            "![bad2](data:text/html,<script>1</script>)",
+            "![bad3](//evil.example/x.png)",
+          ].join("\n")}
+        />,
+      );
+    });
+    const imgs = host.container.all().filter((n) => n.tagName === "img");
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]?.attributes.alt).toBe("shot[1](a)\\b.png");
+    expect(imgs[0]?.attributes.loading).toBe("lazy");
+    expect(imgs[1]?.attributes.src).toBe("/api/orgs/o/rooms/r/artifacts/a/media");
+  });
+
+  it("M14 retry: reuses already-uploaded attachment URL when a later attachment fails", async () => {
+    setupGlobals(1280);
+    const base = createFetchMock();
+    let uploadCount = 0;
+    let failSecond = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        const m = (init?.method ?? "GET").toUpperCase();
+        if (u.endsWith("/artifacts") && m === "POST") {
+          uploadCount += 1;
+          return jsonRes({ artifact: { id: `art_${uploadCount}` } }, 201);
+        }
+        if (u.includes("/artifacts/") && u.endsWith("/media") && m === "POST") {
+          if (u.includes("art_2") && failSecond) {
+            return jsonRes({ error: { code: "FAIL", message: "disk full" } }, 500);
+          }
+          const id = u.split("/artifacts/")[1]?.split("/")[0] ?? "art_1";
+          return jsonRes({ artifact: { id } }, 200);
+        }
+        return base.fn(input, init);
+      }),
+    );
+    await renderRoom();
+    const fileInput = byTestId(host.container, "composer-file-input");
+    const f1 = new File(["one"], "first.txt", { type: "text/plain" });
+    const f2 = new File(["two"], "second.txt", { type: "text/plain" });
+    Object.defineProperty(fileInput, "files", { value: [f1, f2], configurable: true });
+    const ch = new Event("change", { bubbles: true });
+    Object.defineProperty(ch, "target", { value: fileInput });
+    await act(async () => host.container.dispatchEvent(ch));
+    await flush(3);
+
+    const form = host.container.all().find((n) => n.tagName === "form")!;
+    const submit1 = new Event("submit", { bubbles: true, cancelable: true });
+    Object.defineProperty(submit1, "target", { value: form });
+    await act(async () => host.container.dispatchEvent(submit1));
+    await flush();
+    expect(uploadCount).toBe(2);
+    expect(byTestId(host.container, "composer-file-error").text()).toContain("second.txt");
+
+    failSecond = false;
+    const submit2 = new Event("submit", { bubbles: true, cancelable: true });
+    Object.defineProperty(submit2, "target", { value: form });
+    await act(async () => host.container.dispatchEvent(submit2));
+    await flush();
+    expect(uploadCount).toBe(3); // first.txt reused, only second.txt retried
+  });
+
+  it("H4/L13/L16/L17: localizes task status actions, shows catalog icon for Muse, maps AWAITING_APPROVAL, guards comment delete by actor_type, and preserves approval edits on error", async () => {
+    expect(pickRoom("ja", "taskActionStart")).toBe("開始");
+    expect(pickRoom("vi", "taskActionComplete")).toBe("Hoàn thành");
+    expect(taskStateTone("AWAITING_APPROVAL")).toBe("warning");
+
+    setupGlobals(1280);
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <RoomHeader
+            roomName="studio"
+            isPaused={false}
+            pauseBusy={false}
+            exportBusy={false}
+            connectionStatus="live"
+            members={[
+              {
+                employee_id: "emp_muse",
+                display_name: "Muse",
+                status: "active",
+                joined_at: "2026-12-17T00:00:00Z",
+              },
+            ]}
+            presenceMap={new Map()}
+            stageOpen={false}
+            onReconnect={() => {}}
+            onSelectAgent={() => {}}
+            onOpenMembers={() => {}}
+            onAddAgent={() => {}}
+            onToggleDetails={() => {}}
+            onExport={() => {}}
+            onRequestArchive={() => {}}
+            onRequestEmergencyStop={() => {}}
+            onResumeRoom={() => {}}
+          />
+        </I18nProvider>,
+      );
+    });
+    expect(host.container.all().some((n) => n.attributes["data-icon"] === "muse")).toBe(true);
+
+    // L16: PendingApprovalCard stays in edit mode when onDecide returns false or throws
+    await act(async () => host.root.unmount());
+    host = mountHost();
+    setupGlobals(1280);
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <PendingApprovalCard
+            item={{
+              id: "pa_1",
+              seq: 1,
+              actor_id: "emp_1",
+              actor_name: "Muse",
+              body: "Original",
+              created_at: "2026-12-17T00:00:00Z",
+            }}
+            canModerate={true}
+            onDecide={async () => false}
+          />
+        </I18nProvider>,
+      );
+    });
+    await host.container.click("Edit");
+    await host.container.click("Save & publish");
+    await flush();
+    expect(host.container.all().some((n) => n.tagName === "textarea")).toBe(true);
+
+    // L17: actor_type check on comment delete
+    await act(async () => host.root.unmount());
+    host = mountHost();
+    setupGlobals(1280);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.endsWith("/tasks/t1")) {
+          return jsonRes({
+            task: {
+              id: "t1",
+              title: "Check",
+              objective: "",
+              state: "AWAITING_APPROVAL",
+              assignee_id: null,
+              room_id: ROOM_ID,
+            },
+            dependencies: [],
+            artifacts: [],
+            reviews: [],
+            approvals: [],
+          });
+        }
+        if (u.includes("/comments")) {
+          return jsonRes({
+            items: [
+              {
+                id: "c_agent",
+                org_id: ORG_ID,
+                room_id: ROOM_ID,
+                task_id: "t1",
+                actor_type: "agent",
+                actor_id: "same_id",
+                actor_name: "Bot",
+                body: "Agent note",
+                created_at: "2026-12-17T00:00:00Z",
+              },
+            ],
+            next_cursor: null,
+          });
+        }
+        return jsonRes({});
+      }),
+    );
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <ToastProvider>
+            <RoomTaskDetailModal
+              orgId={ORG_ID}
+              task={{
+                id: "t1",
+                title: "Check",
+                state: "AWAITING_APPROVAL",
+                assignee_id: null,
+                room_id: ROOM_ID,
+                handoff_count: 0,
+                pause_reason: null,
+                updated_at: "2026-12-17T00:00:00Z",
+              }}
+              currentUserId="same_id"
+              memberNames={new Map()}
+              incomingComment={null}
+              onClose={() => {}}
+              onTaskUpdated={() => {}}
+            />
+          </ToastProvider>
+        </I18nProvider>,
+      );
+    });
+    await flush();
+    expect(host.container.text()).toContain("Agent note");
+    expect(host.container.all().some((n) => n.attributes["aria-label"] === "Delete comment")).toBe(
+      false,
+    );
   });
 });

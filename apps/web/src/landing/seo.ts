@@ -227,6 +227,7 @@ export function useLandingSeo({ pathname, lang = "en" }: { pathname: string; lan
     if (!head) return;
     const rawPath = pathname === "/" ? "/" : pathname.replace(/\/+$/, "");
     if (rawPath.startsWith("/for/") && isW6PersonaLandingEnabled()) return;
+    const isAgentGuideDetail = rawPath.startsWith("/docs/agents/");
 
     const locale: SeoLocale = lang in OG_LOCALE ? lang : "en";
     const key = resolveSeoKey(rawPath);
@@ -255,16 +256,20 @@ export function useLandingSeo({ pathname, lang = "en" }: { pathname: string; lan
     const setMeta = (attr: "name" | "property", name: string, content: string) =>
       upsert(`meta[${attr}="${name}"]`, "meta", { [attr]: name, content });
 
-    document.title = title;
-    setMeta("name", "description", description);
-    setMeta("name", "twitter:card", "summary_large_image");
-    for (const [field, value] of [
-      ["title", title],
-      ["description", description],
-      ["image", imageUrl],
-    ] as const) {
-      setMeta("property", `og:${field}`, value);
-      setMeta("name", `twitter:${field}`, value);
+    if (isAgentGuideDetail) {
+      setMeta("property", "og:image", imageUrl);
+    } else {
+      document.title = title;
+      setMeta("name", "description", description);
+      setMeta("name", "twitter:card", "summary_large_image");
+      for (const [field, value] of [
+        ["title", title],
+        ["description", description],
+        ["image", imageUrl],
+      ] as const) {
+        setMeta("property", `og:${field}`, value);
+        setMeta("name", `twitter:${field}`, value);
+      }
     }
     for (const [field, value] of [
       ["type", "website"],
@@ -297,7 +302,7 @@ export function useLandingSeo({ pathname, lang = "en" }: { pathname: string; lan
         ].map((price) => ({ "@type": "Offer", price, priceCurrency: PLANS.free.currency })),
       },
     ];
-    if (key === "/docs" || key === "/docs/agents") {
+    if (key === "/docs" || (key === "/docs/agents" && !isAgentGuideDetail)) {
       const faq = FAQ_SEO[locale] ?? FAQ_SEO.en;
       graph.push(
         { "@type": "TechArticle", headline: title, url: canonicalUrl, inLanguage: locale },

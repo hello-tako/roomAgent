@@ -110,7 +110,7 @@ export async function searchConsoleAcrossRooms(params: {
       hits.push({
         id: `mem-${note.id}`,
         label: note.title || note.key,
-        subtitle: `FTS5 · ${note.value.slice(0, 64)}`,
+        subtitle: `Memory · ${note.value.slice(0, 64)}`,
         group: "Memory & KG",
         to: params.activeRoomId
           ? `${CONSOLE_URL}/rooms/${params.activeRoomId}?stage=memory`

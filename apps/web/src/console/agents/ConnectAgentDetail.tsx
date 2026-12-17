@@ -1,13 +1,26 @@
 import { AlertBanner } from "@ai-company/ui/AlertBanner";
 import * as Lucide from "lucide-react";
-import { useEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
-import { sendAgentTestPing, type RunnerProvider } from "../../api/agents";
+import { useEffect, useRef, useState } from "react";
+import { sendAgentTestPing } from "../../api/agents";
 import { errorText } from "../../api/kumiro";
 import * as logos from "../../shared/agent-logos";
 import { useOptionalLocale } from "../../shared/i18n";
 import { Badge, useToast } from "../../shared/ui";
 import * as cat from "./agent-catalog";
 import { AGENT_UI as C, CONNECT_COPY, pick } from "./agent-catalog";
+import { AgentInput, toneBoxStyle, WakeBadge } from "./agent-primitives";
+
+export {
+  AgentArea,
+  AgentField,
+  AgentInput,
+  AgentSelect,
+  ByokFields,
+  renderOverlay,
+  toneBoxStyle,
+  useEscapeClose,
+  WakeBadge,
+} from "./agent-primitives";
 
 export interface EntryConnectionState {
   status: "idle" | "issuing" | "waiting" | "connected" | "unavailable" | "error";
@@ -16,166 +29,6 @@ export interface EntryConnectionState {
   joinCode?: string;
   roomId?: string | null;
   errorMessage?: string;
-}
-
-export function useEscapeClose(active: boolean, onClose?: () => void) {
-  const ref = useRef(onClose);
-  ref.current = onClose;
-  useEffect(() => {
-    if (!active) return;
-    const prev =
-      typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") ref.current?.();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      prev?.focus?.();
-    };
-  }, [active]);
-}
-
-export function AgentField(p: { id: string; label: string; wide?: boolean; children: ReactNode }) {
-  return (
-    <div className={p.wide ? "sm:col-span-2" : undefined}>
-      <label htmlFor={p.id} className={C.label}>
-        {p.label}
-      </label>
-      {p.children}
-    </div>
-  );
-}
-
-type AgentInputProps = {
-  id: string;
-  label: string;
-  wide?: boolean;
-  surface?: boolean;
-  mono?: boolean;
-  onVal: (v: string) => void;
-} & Omit<InputHTMLAttributes<HTMLInputElement>, "onChange" | "className">;
-
-export function AgentInput(props: AgentInputProps) {
-  const { id, label, wide, surface, mono, onVal, ...rest } = props;
-  const cls = `${surface ? C.input : C.field}${mono ? " font-mono" : ""}`;
-  return (
-    <AgentField id={id} label={label} wide={wide}>
-      <input id={id} onChange={(e) => onVal(e.target.value)} className={cls} {...rest} />
-    </AgentField>
-  );
-}
-
-export function AgentSelect(p: {
-  id?: string;
-  label?: string;
-  aria?: string;
-  value: string;
-  onVal: (v: string) => void;
-  opts: ReadonlyArray<readonly [string, string]>;
-  cls?: string;
-}) {
-  const el = (
-    <select
-      id={p.id}
-      aria-label={p.aria}
-      value={p.value}
-      onChange={(e) => p.onVal(e.target.value)}
-      className={p.cls ?? C.field}
-    >
-      {p.opts.map(([v, l]) => (
-        <option key={v} value={v}>
-          {l}
-        </option>
-      ))}
-    </select>
-  );
-  return p.label && p.id ? (
-    <AgentField id={p.id} label={p.label}>
-      {el}
-    </AgentField>
-  ) : (
-    el
-  );
-}
-
-export function AgentArea(p: {
-  id: string;
-  label: string;
-  rows: number;
-  max: number;
-  value: string;
-  onVal: (v: string) => void;
-}) {
-  return (
-    <AgentField id={p.id} label={p.label}>
-      <textarea
-        id={p.id}
-        rows={p.rows}
-        maxLength={p.max}
-        value={p.value}
-        onChange={(e) => p.onVal(e.target.value)}
-        className={C.field}
-      />
-    </AgentField>
-  );
-}
-
-export function ByokFields(p: {
-  prefix: string;
-  provider: RunnerProvider;
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-  budgetUsd: string;
-  keyLabel: string;
-  keyRequired?: boolean;
-  keyNote: string;
-  surface?: boolean;
-  onChange: (k: "baseUrl" | "model" | "apiKey" | "budgetUsd", v: string) => void;
-}) {
-  const { prefix, provider, surface, onChange } = p;
-  const b = (k: "baseUrl" | "model" | "apiKey" | "budgetUsd", label: string, slug: string) => ({
-    id: `${prefix}-${slug}`,
-    label,
-    surface,
-    value: p[k],
-    onVal: (v: string) => onChange(k, v),
-  });
-  return (
-    <>
-      {provider === "openai_compatible" && (
-        <AgentInput type="url" required wide mono {...b("baseUrl", "Base URL", "base-url")} />
-      )}
-      <AgentInput required mono {...b("model", "Model", "model")} />
-      <AgentInput
-        type="number"
-        min="1"
-        max="1000"
-        {...b("budgetUsd", "Monthly budget (USD)", "budget")}
-      />
-      <div className={surface ? "sm:col-span-2" : undefined}>
-        <AgentInput
-          type="password"
-          autoComplete="new-password"
-          required={p.keyRequired}
-          {...b("apiKey", p.keyLabel, "api-key")}
-        />
-        <p className="mt-1 mb-0 inline-flex items-center gap-1 text-[11px] text-[var(--k-text-muted)]">
-          <Lucide.Lock className="h-3 w-3 shrink-0" /> {p.keyNote}
-        </p>
-      </div>
-    </>
-  );
-}
-
-export function toneBoxStyle(id: cat.AgentCatalogEntry["iconId"]) {
-  const t = logos.getCatalogIconTone(id);
-  return {
-    backgroundColor: t.soft,
-    color: t.accent,
-    borderColor: `color-mix(in srgb, ${t.accent} 28%, var(--k-border))`,
-  };
 }
 
 const BACK_BTN =
@@ -205,18 +58,8 @@ export interface ConnectAgentDetailProps {
 }
 
 export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
-  const {
-    entry,
-    orgId,
-    roomId,
-    roomName,
-    harkMode,
-    connection,
-    onHarkModeChange,
-    onBack,
-    onSwitchToPersonal,
-    onIssueInvite,
-  } = p;
+  const { entry, orgId, roomId, roomName, harkMode, connection } = p;
+  const { onHarkModeChange, onBack, onSwitchToPersonal, onIssueInvite } = p;
   const locale = useOptionalLocale();
   const { pushToast } = useToast();
   const L = (k: keyof typeof CONNECT_COPY) => pick(CONNECT_COPY[k], locale);
@@ -225,12 +68,19 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
   const [otherOpen, setOtherOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pinging, setPinging] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setDisplayName(connection?.displayName || entry.name);
     setOtherOpen(false);
     setCopiedId(null);
   }, [entry.id, entry.name, connection?.displayName]);
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
 
   const activeMode = entry.modes?.find((m) => m.id === harkMode) ?? entry.modes?.[0];
   const primary = activeMode?.primaryMethod ?? entry.primaryMethod;
@@ -241,7 +91,12 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
   const joinCode = issuing ? undefined : connection?.joinCode;
   const effRoomId = connection?.roomId ?? roomId ?? null;
   const guideUrl = cat.buildGuideUrl(entry.guideSlug);
-  const payload = cat.buildMethodPayload(entry, primary, { joinCode, roomName, roomId: effRoomId });
+  const payload = cat.buildMethodPayload(entry, primary, {
+    joinCode,
+    roomName,
+    roomId: effRoomId,
+    locale,
+  });
   const joinPrompt =
     primary.kind === "mcp_json" && joinCode ? logos.formatMcpJoinInstruction(joinCode) : null;
   const deepLink =
@@ -255,10 +110,14 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
     if (issuing || !text?.trim()) return;
     try {
       if (typeof navigator === "undefined" || !navigator.clipboard?.writeText)
-        throw new Error("Clipboard unavailable");
+        throw new Error(L("clipboardUnavailable"));
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
-      setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(
+        () => setCopiedId((cur) => (cur === id ? null : cur)),
+        1600,
+      );
     } catch (err) {
       setCopiedId((cur) => (cur === id ? null : cur));
       pushToast({ tone: "error", title: L("copyFailed"), description: errorText(err, "") });
@@ -271,7 +130,7 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
       await sendAgentTestPing(orgId, effRoomId, connection.displayName);
       pushToast({ tone: "info", title: L("pingSent") });
     } catch (err) {
-      pushToast({ tone: "error", title: errorText(err, "Could not send test ping.") });
+      pushToast({ tone: "error", title: errorText(err, L("errTestPing")) });
     } finally {
       setPinging(false);
     }
@@ -308,9 +167,9 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="m-0 text-[16px] font-semibold text-[var(--k-text)]">{entry.name}</h3>
-            <Badge tone={activeMode?.wakeTone ?? entry.wakeTone}>
+            <WakeBadge tone={activeMode?.wakeTone ?? entry.wakeTone}>
               {pick(activeMode?.wakeBadge ?? entry.wakeBadge, locale)}
-            </Badge>
+            </WakeBadge>
             {status === "connected" && <Badge tone="success">{L("connected")}</Badge>}
           </div>
           <p className="mt-1 mb-0 text-[13px] text-[var(--k-text-muted)]">
@@ -338,7 +197,7 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
       {entry.modes && (
         <div
           role="group"
-          aria-label="Hark connection mode"
+          aria-label={L("harkConnMode")}
           className="inline-flex flex-wrap gap-1 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1"
         >
           {entry.modes.map((m) => (
@@ -395,7 +254,7 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
       {status === "error" && (
         <AlertBanner
           tone="danger"
-          title={connection?.errorMessage || "Could not create invite."}
+          title={connection?.errorMessage || L("errIssueInvite")}
           action={
             <button type="button" onClick={issue} className={C.btnDng}>
               {L("retry")}
@@ -421,7 +280,7 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
                   id={entry.deepLinkKind === "vscode" ? "vscode" : "cursor"}
                   size={14}
                 />
-                {entry.deepLinkKind === "vscode" ? "Open in VS Code" : "Open in Cursor"}
+                {entry.deepLinkKind === "vscode" ? L("openVscode") : L("openCursor")}
                 <Lucide.ArrowUpRight className="h-3.5 w-3.5" />
               </a>
             )}
@@ -546,6 +405,7 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
                   joinCode,
                   roomName,
                   roomId: effRoomId,
+                  locale,
                 });
                 return (
                   <div key={m.id} className={C.box}>

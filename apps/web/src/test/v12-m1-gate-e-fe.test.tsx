@@ -693,7 +693,7 @@ describe("M1 Gate E FE fixes", () => {
     });
     expect(sockets[0]!.closed).toBe(true);
     expect(unauth).toHaveBeenCalledTimes(1);
-    expect(currentStatus).toBe("fallback");
+    expect(currentStatus).toBe("offline");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
@@ -717,7 +717,7 @@ describe("M1 Gate E FE fixes", () => {
         await Promise.resolve();
       });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-      expect(currentStatus).toBe("fallback");
+      expect(currentStatus).toBe("offline");
       await act(async () => {
         await vi.advanceTimersByTimeAsync(60_000);
       });

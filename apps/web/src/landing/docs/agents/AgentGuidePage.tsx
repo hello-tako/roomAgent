@@ -14,7 +14,11 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { AgentBadgeAvatar } from "../../../shared/agent-logos";
+import {
+  AgentBadgeAvatar,
+  CatalogAgentIcon,
+  resolveCatalogIconId,
+} from "../../../shared/agent-logos";
 import { CONSOLE_URL, isSignupEnabled } from "../../../shared/constants";
 import { useI18n, type Locale } from "../../../shared/i18n";
 import { Badge } from "../../../shared/ui";
@@ -63,6 +67,9 @@ function syncHead(title: string, description: string): void {
     ["name", "description", description],
     ["property", "og:title", title],
     ["property", "og:description", description],
+    ["name", "twitter:card", "summary_large_image"],
+    ["name", "twitter:title", title],
+    ["name", "twitter:description", description],
   ];
   for (const [attr, key, val] of pairs) {
     const sel = `meta[${attr}="${key}"]`;
@@ -102,7 +109,17 @@ function Breadcrumb({ locale, current }: { locale: Locale; current?: string }) {
 }
 
 function AgentAvatar({ guide, size = 40 }: { guide: AgentGuide; size?: number }) {
-  if (guide.brandId) return <AgentBadgeAvatar brandId={guide.brandId} size={size} />;
+  const iconId = resolveCatalogIconId(guide.slug);
+  const hasCatalogIcon = iconId !== "mcp" || guide.slug === "mcp";
+  if (guide.brandId) {
+    return (
+      <AgentBadgeAvatar
+        brandId={guide.brandId}
+        iconId={hasCatalogIcon ? iconId : undefined}
+        size={size}
+      />
+    );
+  }
   return (
     <span
       aria-hidden="true"
@@ -115,7 +132,11 @@ function AgentAvatar({ guide, size = 40 }: { guide: AgentGuide; size?: number })
       }}
       className="inline-flex shrink-0 items-center justify-center rounded-[10px] border font-mono text-[15px] font-bold shadow-[var(--k-shadow-xs)]"
     >
-      {guide.monogram}
+      {hasCatalogIcon ? (
+        <CatalogAgentIcon id={iconId} size={Math.round(size * 0.56)} />
+      ) : (
+        guide.monogram
+      )}
     </span>
   );
 }

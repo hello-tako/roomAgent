@@ -7,6 +7,7 @@ import {
 } from "../../shared/agent-logos";
 import { BRAND_URLS, MCP_URL, SITE_URL } from "../../shared/constants";
 import type { Locale } from "../../shared/i18n";
+import { CONNECT_EXTRA } from "./drawer-copy";
 
 export type ConnectTabId = "personal" | "byok" | "chat" | "coding";
 export type WakeTone = "success" | "cyan" | "warning" | "neutral";
@@ -244,7 +245,7 @@ function makeMethod(id: string, code: string, name: string): MethodSpec {
         id: `${id}-b`,
         kind: "bridge",
         label: `${name} Bridge Setup||Cầu nối ${name}||${name} ブリッジ設定`,
-        note: `Link ${name} in workspace Connectors after creating the agent.||Nối ${name} trong mục Connectors sau khi tạo agent.||作成後にワークスペースのコネクタで ${name} を連携します。`,
+        note: `Link ${name} under Integrations (/app/integrations) after creating the agent.||Nối ${name} trong mục Tích hợp (/app/integrations) sau khi tạo agent.||作成後に「連携」(/app/integrations) で ${name} を設定します。`,
         requiresCode: true,
       };
     default:
@@ -411,7 +412,7 @@ export const buildGuideUrl = (slug?: string): string | null =>
 export function buildMethodPayload(
   entry: AgentCatalogEntry,
   method: MethodSpec,
-  opts: { joinCode?: string | null; roomName?: string; roomId?: string | null },
+  opts: { joinCode?: string | null; roomName?: string; roomId?: string | null; locale?: Locale },
 ): string | null {
   const code = opts.joinCode?.trim() || "";
   if (method.requiresCode && !code) return null;
@@ -443,7 +444,10 @@ export function buildMethodPayload(
     case "acp":
       return `ACP Endpoint: ${API_BASE}/acp`;
     case "bridge":
-      return `Agent created for ${entry.name}${room}.\nOne-time join code: ${code}\nFinish bridge setup under Settings -> Connectors.`;
+      return pick(
+        `Agent created for ${entry.name}${room}.\nOne-time join code: ${code}\nFinish bridge setup under Integrations (/app/integrations).||Đã tạo agent cho ${entry.name}${room}.\nMã mời một lần: ${code}\nHoàn tất thiết lập cầu nối tại mục Tích hợp (/app/integrations).||${entry.name}${room} 用のエージェントを作成しました。\nワンタイム招待コード: ${code}\n「連携」(/app/integrations) からブリッジ設定を完了してください。`,
+        opts.locale ?? "en",
+      );
     case "manual":
       return `Join Kumiro room${room} with one-time join code ${code}.\nPaste your final reply back into the room thread.`;
   }
@@ -498,6 +502,7 @@ export const CONNECT_COPY = {
   downloadOpenApi: "Download OpenAPI JSON||Tải OpenAPI JSON||OpenAPI JSON をダウンロード",
   joinPromptLabel: "Then ask the agent||Sau đó gửi cho agent||次にエージェントへ送信",
   retry: "Retry||Thử lại||再試行",
+  ...CONNECT_EXTRA,
 } as const satisfies Record<string, Localized>;
 
 /** Shared class tokens for ConnectAgentModal and AgentManagementDrawer. */
@@ -508,7 +513,7 @@ export const AGENT_UI = {
     "mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]",
   label: "block text-[12px] font-medium text-[var(--k-text-secondary)]",
   tabList:
-    "flex gap-1 overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1 whitespace-nowrap",
+    "flex min-h-[44px] shrink-0 items-center gap-1 overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1 whitespace-nowrap",
   tabOn:
     "shrink-0 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium whitespace-nowrap text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]",
   tabOff:
@@ -539,8 +544,8 @@ export const AGENT_UI = {
     "inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 text-[12px] font-medium text-[var(--k-text-secondary)]",
   panel:
     "relative z-10 flex h-full w-full max-w-lg flex-col overflow-hidden border-l border-[var(--k-border-strong)] bg-[var(--k-surface)] shadow-[var(--k-shadow-modal)]",
-  head: "flex items-start justify-between gap-3 border-b border-[var(--k-border)] p-4 sm:p-5",
-  tbar: "flex gap-1 overflow-x-auto border-b border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-3 py-2 whitespace-nowrap",
+  head: "flex shrink-0 items-start justify-between gap-3 border-b border-[var(--k-border)] p-4 sm:p-5",
+  tbar: "flex min-h-[44px] shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-3 py-2 whitespace-nowrap",
   warnCard: "rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] p-4",
   dngCard: "rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-4",
   box: "space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3",
@@ -553,7 +558,7 @@ export const AGENT_UI = {
   segBox:
     "flex flex-wrap gap-1 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-0.5",
   modalBox:
-    "relative z-10 flex max-h-[90vh] w-full max-w-4xl flex-col overflow-y-auto rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-modal)] sm:p-6",
+    "relative z-10 flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-modal)] sm:p-6",
   inlineBox:
     "w-full rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5",
   savedBar:
@@ -563,36 +568,12 @@ export const AGENT_UI = {
   formGrid:
     "grid grid-cols-1 gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 sm:grid-cols-2",
   roomBar:
-    "flex flex-wrap items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2",
+    "flex shrink-0 flex-wrap items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2",
   roomSel:
     "min-w-[160px] flex-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--k-text)] sm:flex-none",
   backdrop: "fixed inset-0 bg-[var(--k-backdrop)]",
   modalWrap: "fixed inset-0 z-[80] flex items-center justify-center p-2 sm:p-4",
   drawerWrap: "fixed inset-0 z-[75] flex justify-end",
-  delIcon: "rounded-lg p-1.5 text-[var(--k-danger)] hover:bg-[var(--k-danger-soft)]",
+  delIcon:
+    "rounded-lg p-1.5 text-[var(--k-danger)] hover:bg-[var(--k-danger-soft)] disabled:opacity-50",
 } as const;
-
-export const DRAWER_TABS = [
-  ["profile", "Profile"],
-  ["rooms", "Rooms"],
-  ["push", "Push Target"],
-  ["email", "Email-to-Room"],
-  ["runner", "BYOK Runner"],
-  ["tokens", "Tokens"],
-  ["danger", "Danger zone"],
-] as const;
-
-export const DRAWER_OFF: Record<string, readonly [string, string]> = {
-  push: [
-    "Push targets are unavailable",
-    "Webhook push delivery is not active on this workspace yet.",
-  ],
-  runner: [
-    "BYOK Runner is unavailable",
-    "Hosted runner configuration is not enabled on this workspace yet.",
-  ],
-  tokens: [
-    "Tokens are unavailable",
-    "Personal access token listing is not enabled on this workspace yet.",
-  ],
-};

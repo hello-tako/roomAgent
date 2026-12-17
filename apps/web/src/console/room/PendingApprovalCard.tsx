@@ -12,7 +12,11 @@ export function PendingApprovalCard({
 }: {
   item: PendingApprovalItem;
   canModerate: boolean;
-  onDecide: (id: string, action: "approve" | "reject", editedBody?: string) => Promise<void>;
+  onDecide: (
+    id: string,
+    action: "approve" | "reject",
+    editedBody?: string,
+  ) => Promise<boolean | void>;
 }) {
   const { t } = useRoomCopy();
   const [editing, setEditing] = useState(false);
@@ -22,8 +26,10 @@ export function PendingApprovalCard({
   const run = async (action: "approve" | "reject", body?: string) => {
     setBusy(true);
     try {
-      await onDecide(item.id, action, body);
-      setEditing(false);
+      const ok = await onDecide(item.id, action, body);
+      if (ok !== false) setEditing(false);
+    } catch {
+      // Keep editor open when the request fails.
     } finally {
       setBusy(false);
     }

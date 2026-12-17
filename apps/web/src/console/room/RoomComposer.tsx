@@ -1,4 +1,3 @@
-import { AtSign, Code2, Paperclip, Send } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -18,13 +17,25 @@ import {
   type RoomMentionCandidate,
   type StructuredSlashCommand,
 } from "../RoomComposerMenus";
-import { ComposerAttachments } from "./ComposerAttachments";
+import { ComposerAttachments, ComposerToolbar } from "./ComposerAttachments";
 import { useRoomCopy } from "./room-i18n";
 import {
   ATTACHMENT_ACCEPT_ATTR,
   validateAttachmentFile,
   type PendingAttachment,
 } from "./room-utils";
+
+export interface RoomComposerSendOptions {
+  signal: AbortSignal;
+  onAttachmentUploaded: (id: string, referenceText: string) => void;
+  onAttachmentFailed: (id: string) => void;
+}
+
+export interface RoomComposerSendResult {
+  ok: boolean;
+  error?: string;
+  aborted?: boolean;
+}
 
 export interface RoomComposerProps {
   isPaused: boolean;
@@ -33,7 +44,11 @@ export interface RoomComposerProps {
   roomAgentCount: number;
   onlineAgentCount: number;
   mentionRoster: readonly RoomMentionCandidate[];
-  onSend: (body: string, attachments: PendingAttachment[]) => Promise<boolean>;
+  onSend: (
+    body: string,
+    attachments: PendingAttachment[],
+    opts: RoomComposerSendOptions,
+  ) => Promise<RoomComposerSendResult>;
   onOpenCreateTask: (prefillTitle?: string) => void;
   onOpenCreateNote: (prefillBody?: string) => void;
   onTyping: (isTyping: boolean) => void;
@@ -65,10 +80,16 @@ export function RoomComposer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
+  const attachmentsRef = useRef<PendingAttachment[]>(attachments);
+  attachmentsRef.current = attachments;
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const dragDepthRef = useRef(0);
 
   useEffect(() => {
     const urls = previewUrlsRef.current;
     return () => {
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
       for (const url of urls) {
         URL.revokeObjectURL?.(url);
       }
@@ -98,6 +119,10 @@ export function RoomComposer({
       let latestErr: string | null = null;
       for (const file of list) {
         const problem = validateAttachmentFile(file);
+        if (problem === "empty") {
+          latestErr = t("fileEmpty");
+          continue;
+        }
         if (problem === "too_large") {
           latestErr = t("fileTooLarge");
           continue;
@@ -128,21 +153,33 @@ export function RoomComposer({
         setFileError(null);
       }
       if (accepted.length > 0) {
-        setAttachments((prev) => [...prev, ...accepted].slice(0, 8));
+        const remaining = Math.max(0, 8 - attachmentsRef.current.length);
+        const kept = accepted.slice(0, remaining);
+        for (const dropped of accepted.slice(remaining)) {
+          if (dropped.previewUrl) {
+            URL.revokeObjectURL?.(dropped.previewUrl);
+            previewUrlsRef.current.delete(dropped.previewUrl);
+          }
+        }
+        if (kept.length > 0) {
+          const next = [...attachmentsRef.current, ...kept].slice(0, 8);
+          attachmentsRef.current = next;
+          setAttachments(next);
+        }
       }
     },
     [onValidationError, t],
   );
 
   const removeAttachment = (id: string) => {
-    setAttachments((prev) => {
-      const target = prev.find((item) => item.id === id);
-      if (target?.previewUrl) {
-        URL.revokeObjectURL?.(target.previewUrl);
-        previewUrlsRef.current.delete(target.previewUrl);
-      }
-      return prev.filter((item) => item.id !== id);
-    });
+    const target = attachmentsRef.current.find((item) => item.id === id);
+    if (target?.previewUrl) {
+      URL.revokeObjectURL?.(target.previewUrl);
+      previewUrlsRef.current.delete(target.previewUrl);
+    }
+    const next = attachmentsRef.current.filter((item) => item.id !== id);
+    attachmentsRef.current = next;
+    setAttachments(next);
     setFileError(null);
   };
 
@@ -293,9 +330,28 @@ export function RoomComposer({
     }
 
     onTyping(false);
-    const snapshot = attachments;
-    const ok = await onSend(trimmed, snapshot);
-    if (ok) {
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    setFileError(null);
+    const snapshot = attachmentsRef.current;
+    const result = await onSend(trimmed, snapshot, {
+      signal: controller.signal,
+      onAttachmentUploaded: (id, referenceText) => {
+        attachmentsRef.current = attachmentsRef.current.map((item) =>
+          item.id === id ? { ...item, uploadedReference: referenceText, failed: false } : item,
+        );
+        setAttachments(attachmentsRef.current);
+      },
+      onAttachmentFailed: (id) => {
+        attachmentsRef.current = attachmentsRef.current.map((item) =>
+          item.id === id ? { ...item, failed: true } : item,
+        );
+        setAttachments(attachmentsRef.current);
+      },
+    });
+    if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
+    if (controller.signal.aborted || result.aborted) return;
+    if (result.ok) {
       for (const att of snapshot) {
         if (att.previewUrl) {
           URL.revokeObjectURL?.(att.previewUrl);
@@ -303,9 +359,12 @@ export function RoomComposer({
         }
       }
       setDraft("");
+      attachmentsRef.current = [];
       setAttachments([]);
       setFileError(null);
       textareaRef.current?.focus?.();
+    } else if (result.error) {
+      setFileError(result.error);
     }
   };
 
@@ -326,7 +385,7 @@ export function RoomComposer({
         closeMenu();
         return;
       }
-      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+      if ((e.key === "Enter" && !e.shiftKey && !e.nativeEvent?.isComposing) || e.key === "Tab") {
         e.preventDefault();
         if (activeMenuKind === "slash") {
           const picked = slashMatches[boundedIndex];
@@ -355,6 +414,7 @@ export function RoomComposer({
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    dragDepthRef.current = 0;
     setDragging(false);
     if (isPaused || sending) return;
     if (e.dataTransfer?.files) {
@@ -402,11 +462,20 @@ export function RoomComposer({
         )}
 
         <div
+          onDragEnter={(e) => {
+            e.preventDefault();
+            if (isPaused || sending) return;
+            dragDepthRef.current += 1;
+            setDragging(true);
+          }}
           onDragOver={(e) => {
             e.preventDefault();
-            if (!isPaused && !sending) setDragging(true);
+            if (!isPaused && !sending && !dragging) setDragging(true);
           }}
-          onDragLeave={() => setDragging(false)}
+          onDragLeave={() => {
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setDragging(false);
+          }}
           onDrop={handleDrop}
           className={`flex flex-col gap-2 rounded-2xl border bg-[var(--k-surface)] p-2.5 shadow-[var(--k-shadow-xs)] transition-colors focus-within:border-[var(--k-accent)] ${
             dragging
@@ -414,7 +483,11 @@ export function RoomComposer({
               : "border-[var(--k-border-strong)]"
           }`}
         >
-          <ComposerAttachments attachments={attachments} onRemove={removeAttachment} />
+          <ComposerAttachments
+            attachments={attachments}
+            disabled={sending}
+            onRemove={removeAttachment}
+          />
 
           {dragging && (
             <div className="rounded-lg border border-dashed border-[var(--k-accent-border)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-accent)]">
@@ -468,77 +541,27 @@ export function RoomComposer({
             className="hidden"
           />
 
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--k-border-subtle)] pt-1.5">
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                disabled={isPaused || sending}
-                data-testid="composer-attach-btn"
-                aria-label={t("attachFile")}
-                title={t("attachFile")}
-                onClick={() => fileInputRef.current?.click?.()}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--k-text-muted)] transition-colors hover:bg-[var(--k-hover)] hover:text-[var(--k-text)] disabled:opacity-45"
-              >
-                <Paperclip className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                disabled={isPaused || sending}
-                data-testid="composer-mention-trigger"
-                aria-label={t("mentionSomeone")}
-                aria-expanded={mentionMatches.length > 0}
-                title={t("mentionSomeone")}
-                onClick={() => {
-                  if (mentionMatches.length > 0) {
-                    closeMenu();
-                  } else {
-                    setActiveIndex(0);
-                    setDismissedKey(null);
-                    setManualMenu("mention");
-                  }
-                  textareaRef.current?.focus?.();
-                }}
-                className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-45 ${
-                  mentionMatches.length > 0
-                    ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                    : "text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
-                }`}
-              >
-                <AtSign className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                disabled={isPaused || sending}
-                data-testid="composer-code-btn"
-                aria-label={t("insertCode")}
-                title={t("insertCode")}
-                onClick={insertCodeBlock}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--k-text-muted)] transition-colors hover:bg-[var(--k-hover)] hover:text-[var(--k-text)] disabled:opacity-45"
-              >
-                <Code2 className="h-3.5 w-3.5" />
-              </button>
-
-              {broadcastCount !== null && (
-                <span
-                  data-testid="composer-broadcast-hint"
-                  className="ml-1.5 text-[11px] font-medium text-[var(--k-accent)]"
-                >
-                  {t("willNotifyPrefix")} {broadcastCount}{" "}
-                  {broadcastCount === 1 ? t("agentSingular") : t("agentPlural")}
-                </span>
-              )}
-            </div>
-
-            <button
-              type="submit"
-              data-testid="composer-send-btn"
-              disabled={isPaused || sending || (!draft.trim() && attachments.length === 0)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 text-[12px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-45"
-            >
-              <Send className="h-3.5 w-3.5" />
-              <span>{t("send")}</span>
-            </button>
-          </div>
+          <ComposerToolbar
+            isPaused={isPaused}
+            sending={sending}
+            canCancelUpload={sending && attachments.length > 0}
+            canSend={Boolean(draft.trim() || attachments.length > 0)}
+            mentionOpen={mentionMatches.length > 0}
+            broadcastCount={broadcastCount}
+            onAttachClick={() => fileInputRef.current?.click?.()}
+            onToggleMention={() => {
+              if (mentionMatches.length > 0) {
+                closeMenu();
+              } else {
+                setActiveIndex(0);
+                setDismissedKey(null);
+                setManualMenu("mention");
+              }
+              textareaRef.current?.focus?.();
+            }}
+            onInsertCode={insertCodeBlock}
+            onCancelUpload={() => uploadAbortRef.current?.abort()}
+          />
         </div>
 
         {fileError && (

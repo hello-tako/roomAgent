@@ -1425,6 +1425,8 @@ export async function sweepPlanHistoryRetention(
   pruned_idempotency: number;
   pruned_room_activity: number;
   pruned_thread_messages: number;
+  pruned_search_index: number;
+  pruned_reactions: number;
 }> {
   if (
     (!flagOn(env?.BILLING_ENABLED) && !isUltraFlagEnabled(env, "W7_ENTITLEMENTS_V2_ENABLED")) ||
@@ -1435,6 +1437,8 @@ export async function sweepPlanHistoryRetention(
       pruned_idempotency: 0,
       pruned_room_activity: 0,
       pruned_thread_messages: 0,
+      pruned_search_index: 0,
+      pruned_reactions: 0,
     };
   }
   const nowIso = new Date(nowMs).toISOString();
@@ -1501,11 +1505,87 @@ export async function sweepPlanHistoryRetention(
     .bind(nowIso, nowIso, teamDays, nowIso, proDays, freeDays)
     .run();
 
+  let prunedSearchIndex = 0;
+  let prunedReactions = 0;
+  if (env.ROOM && typeof env.ROOM.getByName === "function") {
+    let remainingSearch = 500;
+    let remainingReactions = 500;
+    const roomRows = await env.DB.prepare(
+      `SELECT u.org_id, u.room_id, (${orgHistoryDaysSql("u.org_id")}) AS history_days
+       FROM (
+         SELECT DISTINCT org_id, room_id FROM room_message_search_index
+         UNION
+         SELECT DISTINCT org_id, room_id FROM room_message_reactions
+       ) u
+       LIMIT 50`,
+    )
+      .bind(nowIso, teamDays, nowIso, proDays, freeDays)
+      .all<{ org_id: string; room_id: string; history_days: number }>()
+      .catch(() => ({
+        results: [] as Array<{ org_id: string; room_id: string; history_days: number }>,
+      }));
+    for (const row of roomRows.results ?? []) {
+      if (remainingSearch <= 0 && remainingReactions <= 0) break;
+      if (!isId(row.org_id, "org") || !isId(row.room_id, "room")) continue;
+      const historyDays = Number(row.history_days);
+      if (!Number.isFinite(historyDays) || historyDays < 1) continue;
+      const cutoffIso = new Date(nowMs - historyDays * 86_400_000).toISOString();
+      let minSeq: number | null;
+      try {
+        const stub = env.ROOM.getByName(`room:${row.org_id}:${row.room_id}`);
+        if (typeof stub.minSeqSince !== "function") continue;
+        const seqRes = await stub.minSeqSince({
+          orgId: row.org_id,
+          roomId: row.room_id,
+          minCreatedAt: cutoffIso,
+        });
+        minSeq = seqRes?.minSeq ?? null;
+      } catch {
+        continue;
+      }
+      if (minSeq === null) continue;
+      if (remainingSearch > 0) {
+        const delSearch = await env.DB.prepare(
+          `DELETE FROM room_message_search_index
+           WHERE rowid IN (
+             SELECT rowid FROM room_message_search_index
+             WHERE org_id = ? AND room_id = ? AND CAST(seq AS INTEGER) < ?
+             LIMIT ?
+           )`,
+        )
+          .bind(row.org_id, row.room_id, minSeq, remainingSearch)
+          .run()
+          .catch(() => null);
+        const changes = delSearch?.meta?.changes ?? 0;
+        prunedSearchIndex += changes;
+        remainingSearch -= changes;
+      }
+      if (remainingReactions > 0) {
+        const delReactions = await env.DB.prepare(
+          `DELETE FROM room_message_reactions
+           WHERE rowid IN (
+             SELECT rowid FROM room_message_reactions
+             WHERE org_id = ? AND room_id = ? AND CAST(seq AS INTEGER) < ?
+             LIMIT ?
+           )`,
+        )
+          .bind(row.org_id, row.room_id, minSeq, remainingReactions)
+          .run()
+          .catch(() => null);
+        const changes = delReactions?.meta?.changes ?? 0;
+        prunedReactions += changes;
+        remainingReactions -= changes;
+      }
+    }
+  }
+
   return {
     pruned_outbox: outboxRes.meta?.changes ?? 0,
     pruned_idempotency: idemRes.meta?.changes ?? 0,
     pruned_room_activity: activityRes.meta?.changes ?? 0,
     pruned_thread_messages: threadRes.meta?.changes ?? 0,
+    pruned_search_index: prunedSearchIndex,
+    pruned_reactions: prunedReactions,
   };
 }
 

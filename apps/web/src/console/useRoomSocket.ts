@@ -10,7 +10,7 @@ import {
 import type { TaskComment } from "../api/room-chat";
 import { getHuman, notifyUnauthorized } from "../api/session";
 
-export type RoomSocketStatus = "connecting" | "live" | "reconnecting" | "fallback";
+export type RoomSocketStatus = "connecting" | "live" | "reconnecting" | "fallback" | "offline";
 
 const TYPING_SEND_MIN_INTERVAL_MS = 700;
 
@@ -466,7 +466,7 @@ export function useRoomSocket({
             closed = true;
             clearTimers();
             stopFallbackPoll();
-            setStatus("fallback");
+            setStatus("offline");
             return;
           }
           handleDisconnect();
@@ -542,7 +542,7 @@ export function useRoomSocket({
           clearTimers();
           stopFallbackPoll();
           ws.close();
-          setStatus("fallback");
+          setStatus("offline");
           notifyUnauthorized();
           return;
         }

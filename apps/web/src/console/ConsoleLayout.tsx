@@ -294,7 +294,11 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 function sanitizeSubtitle(subtitle?: string): string | undefined {
-  return subtitle?.replace(/^FTS5\s*·\s*/i, "").replace(/^KG\s+/i, "");
+  return subtitle?.replace(/^Memory\s*·\s*/i, "").replace(/^KG\s+/i, "");
+}
+
+function paletteOptionId(group: string, id: string): string {
+  return `palette-opt-${group}-${id}`.replace(/\s+/g, "-");
 }
 
 function mapAsyncGroup(grp: OmniHitGroup, msg: (k: CopyKey) => string): [string, NavIcon] {
@@ -806,24 +810,18 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
     );
   }
 
-  const renderAccountLinks = (asMenuItem: boolean) => {
+  const renderAccountLinks = () => {
     const close = () => {
       setOpenMenu(null);
       setMobileMenuOpen(false);
     };
-    const role = asMenuItem ? "menuitem" : undefined;
     return (
       <div className="space-y-0.5">
-        <Link role={role} to={`${CONSOLE_URL}/settings`} onClick={close} className={MENU_ITEM}>
+        <Link to={`${CONSOLE_URL}/settings`} onClick={close} className={MENU_ITEM}>
           <User className="h-4 w-4 shrink-0" aria-hidden="true" />
           {msg("profile")}
         </Link>
-        <Link
-          role={role}
-          to={`${CONSOLE_URL}/settings#w1-totp-heading`}
-          onClick={close}
-          className={MENU_ITEM}
-        >
+        <Link to={`${CONSOLE_URL}/settings#w1-totp-heading`} onClick={close} className={MENU_ITEM}>
           <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
           {msg("twoFactor")}
         </Link>
@@ -972,7 +970,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                 aria-label={msg("switchWs")}
                 value={orgId}
                 onChange={(e) => switchWorkspace(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-2 font-sans text-[13px] font-medium text-[var(--k-text)] normal-case outline-none focus:border-[var(--k-accent)]"
+                className="mt-1.5 w-full rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-2 font-sans text-[16px] font-medium text-[var(--k-text)] normal-case outline-none focus:border-[var(--k-accent)] md:text-[14px]"
               >
                 {(workspaces.length ? workspaces : [activeWorkspace]).map((ws) => (
                   <option key={ws.id} value={ws.id}>
@@ -1009,7 +1007,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         <div className="space-y-2 border-t border-[var(--k-border)] p-2.5">
           {inDrawer && (
             <>
-              <div className="pb-1">{renderAccountLinks(false)}</div>
+              <div className="pb-1">{renderAccountLinks()}</div>
               <ThemeToggle variant="row" />
             </>
           )}
@@ -1127,7 +1125,10 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                     data-testid="workspace-switcher-menu"
                     className="absolute top-11 left-0 z-50 w-64 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2 shadow-[var(--k-shadow-float)]"
                   >
-                    <div className="px-2.5 py-1.5 font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                    <div
+                      role="presentation"
+                      className="px-2.5 py-1.5 font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase"
+                    >
                       {msg("workspaces")}
                     </div>
                     {workspaces.map((ws) => (
@@ -1216,7 +1217,15 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                         <button
                           type="button"
                           onClick={() =>
-                            void markAllNotificationsRead(orgId).then(() => refreshRooms())
+                            void markAllNotificationsRead(orgId)
+                              .then(() => refreshRooms())
+                              .catch(() => {
+                                pushToast({
+                                  tone: "error",
+                                  title: msg("notifications"),
+                                  description: msg("tryAgain"),
+                                });
+                              })
                           }
                           className="font-mono text-[11px] text-[var(--k-accent)] hover:underline"
                         >
@@ -1267,7 +1276,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                   ref={userTriggerRef}
                   type="button"
                   data-testid="user-menu-trigger"
-                  aria-haspopup="menu"
+                  aria-haspopup="true"
                   aria-expanded={openMenu === "user"}
                   onClick={() => toggleMenu("user")}
                   className="inline-flex h-9 items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 text-[12.5px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-accent-border)]"
@@ -1283,7 +1292,8 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                 </button>
                 {openMenu === "user" && (
                   <div
-                    role="menu"
+                    role="group"
+                    aria-label={`${msg("accountMenuFor")} ${user?.display_name ?? ""}`.trim()}
                     data-testid="user-menu-popover"
                     className="absolute top-11 right-0 z-50 w-64 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 shadow-[var(--k-shadow-float)]"
                   >
@@ -1296,9 +1306,8 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                       </div>
                     </div>
                     <div className="my-2">
-                      {renderAccountLinks(true)}
+                      {renderAccountLinks()}
                       <button
-                        role="menuitem"
                         type="button"
                         onClick={() => {
                           setOpenMenu(null);
@@ -1314,7 +1323,6 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                       </button>
                     </div>
                     <button
-                      role="menuitem"
                       type="button"
                       onClick={() => void handleSignOut()}
                       className="flex w-full items-center gap-2 rounded-xl border-t border-[var(--k-border)] px-2.5 pt-2.5 pb-1.5 text-[13px] font-medium text-[var(--k-danger)] hover:bg-[var(--k-danger-soft)]"
@@ -1384,7 +1392,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             aria-controls="command-palette-listbox"
             aria-activedescendant={
               paletteItems[paletteIndex]
-                ? `palette-opt-${paletteItems[paletteIndex].group}-${paletteItems[paletteIndex].id}`
+                ? paletteOptionId(paletteItems[paletteIndex].group, paletteItems[paletteIndex].id)
                 : undefined
             }
             autoFocus
@@ -1409,7 +1417,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
               }
             }}
             placeholder={t.console.searchPlaceholder}
-            className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 pr-3.5 pl-10 text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+            className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 pr-3.5 pl-10 text-[16px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)] md:text-[14px]"
           />
         </div>
         <div
@@ -1445,7 +1453,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                     </div>
                   )}
                   <button
-                    id={`palette-opt-${item.group}-${item.id}`}
+                    id={paletteOptionId(item.group, item.id)}
                     role="option"
                     aria-selected={selected}
                     type="button"
@@ -1523,7 +1531,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
               value={newRoomName}
               onChange={(e) => setNewRoomName(e.target.value)}
               placeholder={msg("roomPlaceholder")}
-              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 pr-3.5 pl-10 font-mono text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 pr-3.5 pl-10 font-mono text-[16px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)] md:text-[14px]"
             />
           </div>
           <div className="flex justify-end gap-2">

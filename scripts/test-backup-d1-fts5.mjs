@@ -700,3 +700,87 @@ test("sanitizeD1SqlDump extracts CREATE VIRTUAL TABLE from Python 3.12 / sqlite3
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("sanitizeD1SqlDump strips room_message_search_index (0133) shadow tables with and without virtual table DDL and rebuilds trigram index", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "d1-fts5-room-msg-search-"));
+  try {
+    // 1. Full dump matching migration 0133 (standalone FTS5 table without _fts suffix)
+    const fullDump = [
+      "BEGIN TRANSACTION;",
+      "CREATE TABLE room_message_reactions (org_id TEXT NOT NULL, room_id TEXT NOT NULL, seq INTEGER NOT NULL, actor_id TEXT NOT NULL, emoji TEXT NOT NULL, created_at TEXT NOT NULL);",
+      "INSERT INTO room_message_reactions VALUES ('org_1', 'room_1', 1, 'usr_1', '👍', '2026-12-17T00:00:00.000Z');",
+      "CREATE VIRTUAL TABLE IF NOT EXISTS room_message_search_index USING fts5(room_id UNINDEXED, org_id UNINDEXED, seq UNINDEXED, body, tokenize = 'trigram');",
+      "CREATE TABLE 'room_message_search_index_config'(k PRIMARY KEY, v) WITHOUT ROWID;",
+      "INSERT INTO 'room_message_search_index_config' VALUES('version', 4);",
+      "CREATE TABLE 'room_message_search_index_content'(id INTEGER PRIMARY KEY, c0, c1, c2, c3);",
+      "INSERT INTO 'room_message_search_index_content' VALUES(10, 'room_1', 'org_1', 1, 'Triển khai bản phát hành multilingual search');",
+      "INSERT INTO 'room_message_search_index_content' VALUES(11, 'room_1', 'org_1', 2, 'リリース手順の確認が完了しました');",
+      "CREATE TABLE 'room_message_search_index_data'(id INTEGER PRIMARY KEY, block BLOB);",
+      "INSERT INTO 'room_message_search_index_data' VALUES(1, X'0102');",
+      "CREATE TABLE 'room_message_search_index_docsize'(id INTEGER PRIMARY KEY, sz BLOB);",
+      "CREATE TABLE 'room_message_search_index_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;",
+      "COMMIT;",
+    ].join("\n");
+
+    const sanitizedFull = sanitizeD1SqlDump(fullDump);
+    for (const sfx of ["_config", "_content", "_data", "_docsize", "_idx"]) {
+      assert.equal(
+        sanitizedFull.sql.includes(`room_message_search_index${sfx}`),
+        false,
+        `expected room_message_search_index${sfx} to be stripped`,
+      );
+    }
+    assert.match(
+      sanitizedFull.sql,
+      /INSERT INTO "room_message_search_index"\("room_message_search_index"\) VALUES\('rebuild'\);/,
+    );
+
+    const cleanPath = join(workDir, "room-msg-clean.sql");
+    writeFileSync(cleanPath, sanitizedFull.sql, "utf8");
+    const restoredDb = join(workDir, "room-msg-restored.sqlite");
+    const restored = restoreSqliteWithFtsRebuild(cleanPath, restoredDb, { engine: "node" });
+    assert.equal(restored.ok, true);
+
+    const conn = new DatabaseSync(restoredDb, { readOnly: true });
+    try {
+      const viHits = conn
+        .prepare(
+          "SELECT rowid, seq FROM room_message_search_index WHERE room_message_search_index MATCH 'phát hành'",
+        )
+        .all();
+      assert.equal(viHits.length, 1);
+      assert.equal(Number(viHits[0].rowid), 10);
+
+      const jaHits = conn
+        .prepare(
+          "SELECT rowid, seq FROM room_message_search_index WHERE room_message_search_index MATCH 'リリース手順'",
+        )
+        .all();
+      assert.equal(jaHits.length, 1);
+      assert.equal(Number(jaHits[0].rowid), 11);
+    } finally {
+      conn.close();
+    }
+
+    // 2. Partial/orphan dump lacking CREATE VIRTUAL TABLE exercises the fallback regex
+    const orphanDump = [
+      "BEGIN TRANSACTION;",
+      "INSERT INTO room_message_reactions VALUES ('org_1', 'room_1', 2, 'usr_1', '🚀', '2026-12-17T00:01:00.000Z');",
+      "CREATE TABLE room_message_search_index_data(id INTEGER PRIMARY KEY, block BLOB);",
+      "INSERT INTO room_message_search_index_data VALUES(1, X'01');",
+      "INSERT INTO room_message_search_index_idx VALUES(1, X'', 2);",
+      "INSERT INTO room_message_search_index_content VALUES(1, 'room_1', 'org_1', 1, 'hello');",
+      "INSERT INTO room_message_search_index_docsize VALUES(1, X'05');",
+      "INSERT INTO room_message_search_index_config VALUES('version', 4);",
+      "CREATE TRIGGER trg_shadow_guard BEFORE DELETE ON room_message_search_index_data BEGIN SELECT 1; END;",
+      "COMMIT;",
+    ].join("\n");
+
+    const sanitizedOrphan = sanitizeD1SqlDump(orphanDump);
+    assert.equal(sanitizedOrphan.stripped_statements, 7);
+    assert.equal(sanitizedOrphan.sql.includes("room_message_search_index_"), false);
+    assert.equal(sanitizedOrphan.sql.includes("room_message_reactions"), true);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

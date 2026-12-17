@@ -31,13 +31,22 @@ export async function roomAccess(
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     scope,
+    c.req.raw,
   );
   const { actorType, actorId } = auth;
   if (auth.decision !== "ALLOW" || !actorType || !actorId) {
     if (auth.reason === "TENANT_BOUNDARY") return missing();
-    return auth.reason === "SESSION_INVALID"
-      ? c.json({ error: { code: "SESSION_INVALID" } }, 401)
-      : denied();
+    if (
+      auth.reason === "SESSION_INVALID" ||
+      auth.reason === "SESSION_EXPIRED" ||
+      auth.reason === "TOTP_REQUIRED"
+    ) {
+      return c.json({ error: { code: auth.reason } }, 401);
+    }
+    if (auth.reason === "CSRF_INVALID") {
+      return c.json({ error: { code: "CSRF_INVALID" } }, 403);
+    }
+    return denied();
   }
   const row = await c.env.DB.prepare(
     `SELECT o.created_by_user_id AS owner, rr.role,

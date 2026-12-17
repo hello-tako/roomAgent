@@ -627,7 +627,7 @@ describe("useRoomSocket ephemeral frames and sendTyping", () => {
     });
     expect(secondSocket.closed).toBe(true);
     expect(unauth).toHaveBeenCalledTimes(1);
-    expect(currentStatus).toBe("fallback");
+    expect(currentStatus).toBe("offline");
     expect(sockets).toHaveLength(2);
     unsub();
   });

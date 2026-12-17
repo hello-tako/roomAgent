@@ -1,7 +1,6 @@
 import {
   ArrowRight,
   BellRing,
-  Check,
   ChevronDown,
   Cloud,
   KeyRound,
@@ -11,7 +10,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState, type ComponentType, type MouseEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { PLANS, formatUsd } from "../../../../packages/domain/src/plans";
+import { PLANS, clampSeats, formatUsd } from "../../../../packages/domain/src/plans";
 import { readReferralCode, rememberReferralCode } from "../api/session-probe";
 import { CONSOLE_URL, isSignupEnabled } from "../shared/constants";
 import { useI18n, type Locale } from "../shared/i18n";
@@ -21,7 +20,8 @@ import {
   PackDevIcon,
   PackSupportIcon,
 } from "../shared/kumiro-icons";
-import { Badge, navigateWithTransition } from "../shared/ui";
+import { navigateWithTransition } from "../shared/ui";
+import { PricingCards } from "./PricingCards";
 
 const REF_CODE_RE = /^[A-Za-z0-9_-]{2,64}$/;
 type Loc = readonly [en: string, vi: string, ja: string];
@@ -29,16 +29,6 @@ type Tone = "accent" | "cyan" | "violet" | "success";
 const localeIndex = (locale: Locale): 0 | 1 | 2 => (locale === "vi" ? 1 : locale === "ja" ? 2 : 0);
 const same = (v: string): Loc => [v, v, v];
 const { trialDays: DONE_TRIAL, refundDays: DONE_REFUND } = PLANS.pro;
-const TIER_BTN = {
-  free: "k-btn-secondary mt-5 w-full py-2.5 text-[13px]",
-  pro: "k-btn-primary mt-5 w-full py-2.5 text-[13px]",
-  team: "k-pricing-team-btn",
-} as const;
-const TIER_TONE = {
-  free: "text-[var(--k-text-muted)]",
-  pro: "text-[var(--k-accent)]",
-  team: "text-[var(--k-violet)]",
-} as const;
 
 const CONNECT_WAYS: ReadonlyArray<readonly [string, typeof KeyRound, Tone, Loc, Loc, Loc]> = [
   [
@@ -213,8 +203,6 @@ const FAQ_ITEMS: ReadonlyArray<readonly [string, string, string, string, string,
   ],
 ];
 
-const CUR = PLANS.free.currency;
-const MIN_SEATS = PLANS.team.minSeats;
 const COPY = {
   en: {
     cEye: "CONNECT",
@@ -227,13 +215,6 @@ const COPY = {
     sCta: "Try setup →",
     pTit: "Simple plans for personal and team rooms",
     pSub: `Personal assistants and coding agents on one plan. Paid plans include a ${DONE_TRIAL}-day trial and 100% ${DONE_REFUND}-day refund.`,
-    rec: "Recommended",
-    fSub: `${CUR} | No card needed`,
-    tSub: `${DONE_TRIAL}-day free trial | Cancel anytime`,
-    min: `Min ${MIN_SEATS} seats`,
-    d_free: "Try your first room with personal assistants or coding tools.",
-    d_pro: "For power users running multiple assistants and coding agents daily.",
-    d_team: "For teams needing shared governance, roles, and audit logs.",
     cmp: "Compare full plan limits",
   },
   vi: {
@@ -247,13 +228,6 @@ const COPY = {
     sCta: "Dùng mẫu này →",
     pTit: "Bảng giá gọn nhẹ cho phòng cá nhân và nhóm",
     pSub: `Trợ lý cá nhân và agent lập trình chung một gói. Gói trả phí có ${DONE_TRIAL} ngày dùng thử và hoàn tiền 100% trong ${DONE_REFUND} ngày.`,
-    rec: "Phổ biến",
-    fSub: `${CUR} | Không cần thẻ`,
-    tSub: `Dùng thử ${DONE_TRIAL} ngày | Hủy bất cứ lúc nào`,
-    min: `Tối thiểu ${MIN_SEATS} seat`,
-    d_free: "Trải nghiệm phòng đầu tiên với trợ lý cá nhân hoặc agent lập trình.",
-    d_pro: "Dành cho cá nhân chạy nhiều trợ lý và agent lập trình mỗi ngày.",
-    d_team: "Dành cho nhóm cần phân quyền, phê duyệt và nhật ký kiểm toán.",
     cmp: "Xem bảng so sánh đầy đủ",
   },
   ja: {
@@ -267,13 +241,6 @@ const COPY = {
     sCta: "試してみる →",
     pTit: "個人からチームまでシンプルな料金",
     pSub: `パーソナルAIもコーディングエージェントも同じプラン。有料プランは${DONE_TRIAL}日間トライアル・${DONE_REFUND}日間返金保証付き。`,
-    rec: "おすすめ",
-    fSub: `${CUR} | カード不要`,
-    tSub: `${DONE_TRIAL}日間無料トライアル | いつでも解約可能`,
-    min: `最小${MIN_SEATS}シート`,
-    d_free: "パーソナルAIや開発ツールで最初のルームを試す方向け。",
-    d_pro: "複数のアシスタントと開発エージェントを毎日使う方向け。",
-    d_team: "権限制御・承認フロー・監査ログが必要なチーム向け。",
     cmp: "全プラン比較を見る",
   },
 } as const;
@@ -326,15 +293,6 @@ function FeatureTile(p: TileProps) {
   );
 }
 
-const TIER_UNITS = (
-  tp: ReturnType<typeof useI18n>["t"]["pricing"],
-  yearly: boolean,
-): Record<"free" | "pro" | "team", string> => ({
-  free: tp.perMonth,
-  pro: yearly ? tp.perYear : tp.perMonth,
-  team: yearly ? tp.perSeatYear : tp.perSeatMonth,
-});
-
 export default function HomeBelowFold() {
   const { locale, t } = useI18n();
   const li = localeIndex(locale);
@@ -343,6 +301,7 @@ export default function HomeBelowFold() {
   const navigate = useNavigate();
   const location = useLocation();
   const [yearly, setYearly] = useState(true);
+  const [teamSeats, setTeamSeats] = useState(() => PLANS.team.minSeats);
 
   useEffect(() => {
     const refParam = new URLSearchParams(location.search).get("ref");
@@ -352,9 +311,10 @@ export default function HomeBelowFold() {
   const signupOpen = isSignupEnabled();
   const rawRef = new URLSearchParams(location.search).get("ref")?.trim() ?? "";
   const activeRef = (REF_CODE_RE.test(rawRef) ? rawRef : null) ?? readReferralCode();
-  const authHref = (plan?: string) => {
+  const authHref = (plan?: string, seats?: number) => {
     const qs = new URLSearchParams();
     if (plan) qs.set("plan", plan);
+    if (seats !== undefined) qs.set("seats", String(clampSeats("team", seats)));
     if (activeRef) qs.set("ref", activeRef);
     const q = qs.toString();
     return `${CONSOLE_URL}/${signupOpen ? "signup" : "login"}${q ? `?${q}` : ""}`;
@@ -486,70 +446,19 @@ export default function HomeBelowFold() {
 
           <div role="status" className="sr-only">
             {yearly
-              ? `Yearly: Pro ${formatUsd(PLANS.pro.yearlyPriceUsd)}/year, Team ${formatUsd(PLANS.team.yearlyPriceUsd)}/seat/year`
-              : `Monthly: Pro ${formatUsd(PLANS.pro.monthlyPriceUsd)}/month, Team ${formatUsd(PLANS.team.monthlyPriceUsd)}/seat/month`}
+              ? `${t.pricing.yearly}: Pro ${formatUsd(PLANS.pro.yearlyPriceUsd)}${t.pricing.perYear}, Team ${formatUsd(PLANS.team.yearlyPriceUsd)}${t.pricing.perSeatYear}`
+              : `${t.pricing.monthly}: Pro ${formatUsd(PLANS.pro.monthlyPriceUsd)}${t.pricing.perMonth}, Team ${formatUsd(PLANS.team.monthlyPriceUsd)}${t.pricing.perSeatMonth}`}
           </div>
 
-          <div className="mt-7 grid grid-cols-1 gap-5 lg:grid-cols-3">
-            {(["free", "pro", "team"] as const).map((tier) => {
-              const plan = PLANS[tier];
-              const isFree = tier === "free";
-              const isPro = tier === "pro";
-              const isTeam = tier === "team";
-              const subnote = isFree ? cp.fSub : isTeam ? `${cp.tSub} | ${cp.min}` : cp.tSub;
-              const openCta = isFree ? t.pricing.startFree : t.pricing.startTrial;
-              const planCode = isFree ? undefined : `${tier}_${yearly ? "yearly" : "monthly"}`;
-              return (
-                <div
-                  key={tier}
-                  data-testid={`home-pricing-card-${tier}`}
-                  className={
-                    isPro ? "k-pricing-pro" : "k-card-optical flex flex-col rounded-[20px] p-5"
-                  }
-                >
-                  {isPro && (
-                    <div className="k-prism-rule absolute inset-x-0 top-0 h-1" aria-hidden="true" />
-                  )}
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[17px] font-bold text-[var(--k-text)]">{plan.name}</span>
-                    {isPro && <Badge tone="accent">{cp.rec}</Badge>}
-                  </div>
-                  <p className="mt-1 text-[13px] leading-snug text-[var(--k-text-muted)]">
-                    {cp[`d_${tier}`]}
-                  </p>
-                  <div className="mt-4 flex items-baseline gap-1.5">
-                    <span className="font-mono text-[38px] leading-none font-bold tracking-tight text-[var(--k-text)] tabular-nums">
-                      {formatUsd(yearly ? plan.yearlyPriceUsd : plan.monthlyPriceUsd)}
-                    </span>
-                    <span className="text-[12.5px] text-[var(--k-text-muted)]">
-                      {TIER_UNITS(t.pricing, yearly)[tier]}
-                    </span>
-                  </div>
-                  <div className={`mt-1.5 font-mono text-[11px] font-medium ${TIER_TONE[tier]}`}>
-                    {subnote}
-                  </div>
-                  <ul className="mt-4 flex-1 space-y-2 text-[12.5px] leading-snug text-[var(--k-text-secondary)]">
-                    {t.pricing.plans[tier].features.map((feat) => (
-                      <li key={feat} className="flex items-start gap-2">
-                        <Check
-                          className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${isTeam ? "text-[var(--k-violet)]" : "text-[var(--k-accent)]"}`}
-                          aria-hidden="true"
-                        />
-                        <span>{feat.replaceAll(" · ", " | ")}</span>
-                      </li>
-                    ))}
-                  </ul>
-                  <button
-                    type="button"
-                    onClick={() => go(authHref(planCode))}
-                    className={TIER_BTN[tier]}
-                  >
-                    {signupOpen ? openCta : t.nav.signIn}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
+          <PricingCards
+            variant="compact"
+            yearly={yearly}
+            teamSeats={teamSeats}
+            onTeamSeatsChange={setTeamSeats}
+            signupOpen={signupOpen}
+            buildHref={authHref}
+            onSelect={go}
+          />
 
           <div className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[12.5px] text-[var(--k-text-muted)]">
             <span>{t.pricing.dodoNote}</span>

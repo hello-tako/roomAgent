@@ -1,6 +1,6 @@
 import { AlertBanner } from "@ai-company/ui/AlertBanner";
 import { AlertTriangle, CheckCircle2, Send, Sparkles, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import * as api from "../../api/agents";
 import { isFeatureDisabledError } from "../../api/errors";
 import { errorText } from "../../api/kumiro";
@@ -27,8 +27,10 @@ import {
   AgentInput,
   ByokFields,
   ConnectAgentDetail,
+  renderOverlay,
   toneBoxStyle,
   useEscapeClose,
+  WakeBadge,
   type EntryConnectionState,
 } from "./ConnectAgentDetail";
 
@@ -41,11 +43,13 @@ export interface UniversalConnectAgentModalProps {
   rooms?: Array<{ id: string; name: string }>;
   onClose?: () => void;
   onAgentConnected?: (employee: { id: string; display_name: string }) => void;
+  onProvisioned?: () => void;
   onRoomChange?: (roomId: string) => void;
 }
 
 const FIRST = BYOK_PRESETS[0]!;
-const HEAD = "flex items-start justify-between gap-3 border-b border-[var(--k-border-subtle)] pb-3";
+const HEAD =
+  "flex shrink-0 items-start justify-between gap-3 border-b border-[var(--k-border-subtle)] pb-3";
 
 function AgentCard(p: {
   entry: AgentCatalogEntry;
@@ -59,95 +63,92 @@ function AgentCard(p: {
   const { entry, featured, locale, harkMode, conn, onSelect, onHark } = p;
   const ms = entry.modes?.find((m) => m.id === harkMode) ?? entry.modes?.[0];
   const L = (k: keyof typeof CONNECT_COPY) => pick(CONNECT_COPY[k], locale);
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      onSelect(entry.id);
-    }
-  };
   return (
     <div
       data-testid={`agent-card-${entry.id}`}
-      role="button"
-      tabIndex={0}
-      onClick={() => onSelect(entry.id)}
-      onKeyDown={onKey}
+      onClick={(e) => {
+        const t = e.target as HTMLElement | null;
+        if (t && typeof t.closest === "function" && t.closest("button")) return;
+        onSelect(entry.id);
+      }}
       className={featured ? C.cardFeat : C.card}
     >
-      <div className="space-y-2">
-        <div className="flex items-start justify-between gap-2">
-          <span style={toneBoxStyle(entry.iconId)} className={C.iconBox}>
-            <CatalogAgentIcon id={entry.iconId} size={18} />
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelect(entry.id);
+        }}
+        className="flex w-full min-w-0 flex-1 cursor-pointer flex-col justify-between gap-2.5 rounded-xl text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--k-accent)]"
+      >
+        <span className="block w-full space-y-2">
+          <span className="flex items-start justify-between gap-2">
+            <span style={toneBoxStyle(entry.iconId)} className={C.iconBox}>
+              <CatalogAgentIcon id={entry.iconId} size={18} />
+            </span>
+            <span className="flex flex-wrap justify-end gap-1">
+              {conn?.status === "connected" && <Badge tone="success">{L("connected")}</Badge>}
+              {conn?.status === "waiting" && <Badge tone="cyan">{L("waitingShort")}</Badge>}
+              {featured && conn?.status !== "connected" && (
+                <Badge tone="accent">
+                  <Sparkles className="h-2.5 w-2.5" />
+                  {L("featured")}
+                </Badge>
+              )}
+              {entry.showTelegramWarning && (
+                <Badge tone="warning">
+                  <AlertTriangle className="h-2.5 w-2.5" />
+                  {L("noteBadge")}
+                </Badge>
+              )}
+            </span>
           </span>
-          <div className="flex flex-wrap justify-end gap-1">
-            {conn?.status === "connected" && <Badge tone="success">{L("connected")}</Badge>}
-            {conn?.status === "waiting" && <Badge tone="cyan">Waiting</Badge>}
-            {featured && conn?.status !== "connected" && (
-              <Badge tone="accent">
-                <Sparkles className="h-2.5 w-2.5" />
-                {L("featured")}
-              </Badge>
-            )}
-            {entry.showTelegramWarning && (
-              <Badge tone="warning">
-                <AlertTriangle className="h-2.5 w-2.5" />
-                Note
-              </Badge>
-            )}
-          </div>
+          <span className="block">
+            <span className="block text-[13.5px] font-semibold text-[var(--k-text)]">
+              {entry.name}
+            </span>
+            <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--k-text-muted)]">
+              {pick(entry.summary, locale)}
+            </span>
+          </span>
+        </span>
+        <span className="block w-full space-y-1.5">
+          <WakeBadge tone={ms?.wakeTone ?? entry.wakeTone}>
+            {pick(ms?.wakeBadge ?? entry.wakeBadge, locale)}
+          </WakeBadge>
+          <span className="block truncate font-mono text-[10.5px] text-[var(--k-text-muted)]">
+            {pick((ms?.primaryMethod ?? entry.primaryMethod).label, locale)}
+          </span>
+        </span>
+      </button>
+      {entry.modes && (
+        <div
+          role="group"
+          aria-label={L("harkMode")}
+          className={C.segBox}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {entry.modes.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              aria-pressed={m.id === (ms?.id ?? "pro")}
+              data-testid={`hark-card-mode-${m.id}`}
+              onClick={() => onHark(m.id)}
+              className={m.id === (ms?.id ?? "pro") ? C.segOn : C.segOff}
+            >
+              {m.label}
+            </button>
+          ))}
         </div>
-        <div>
-          <div className="text-[13.5px] font-semibold text-[var(--k-text)]">{entry.name}</div>
-          <div className="mt-0.5 text-[11.5px] leading-snug text-[var(--k-text-muted)]">
-            {pick(entry.summary, locale)}
-          </div>
-        </div>
-      </div>
-      <div className="space-y-1.5">
-        {entry.modes && (
-          <div
-            role="group"
-            aria-label="Hark mode"
-            className={C.segBox}
-            onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => e.stopPropagation()}
-          >
-            {entry.modes.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                aria-pressed={m.id === (ms?.id ?? "pro")}
-                data-testid={`hark-card-mode-${m.id}`}
-                onClick={() => onHark(m.id)}
-                className={m.id === (ms?.id ?? "pro") ? C.segOn : C.segOff}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
-        )}
-        <Badge tone={ms?.wakeTone ?? entry.wakeTone}>
-          {pick(ms?.wakeBadge ?? entry.wakeBadge, locale)}
-        </Badge>
-        <div className="truncate font-mono text-[10.5px] text-[var(--k-text-muted)]">
-          {pick((ms?.primaryMethod ?? entry.primaryMethod).label, locale)}
-        </div>
-      </div>
+      )}
     </div>
   );
 }
 
-export function UniversalConnectAgentModal({
-  open,
-  mode = "modal",
-  orgId,
-  roomId,
-  roomName,
-  rooms = [],
-  onClose,
-  onAgentConnected,
-  onRoomChange,
-}: UniversalConnectAgentModalProps) {
+export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProps) {
+  const { open, mode = "modal", orgId, roomId, roomName, rooms = [] } = props;
+  const { onClose, onAgentConnected, onProvisioned, onRoomChange } = props;
   const locale = useOptionalLocale();
   const { pushToast } = useToast();
   const visible = mode === "inline" ? open !== false : Boolean(open);
@@ -175,15 +176,23 @@ export function UniversalConnectAgentModal({
   }>({ busy: false, err: null, off: false, saved: null });
 
   const dialogRef = useRef<HTMLDivElement>(null);
-  const refs = useRef({ onClose, onAgentConnected });
-  refs.current = { onClose, onAgentConnected };
+  const refs = useRef({ onClose, onAgentConnected, onProvisioned });
+  refs.current = { onClose, onAgentConnected, onProvisioned };
   const notified = useRef<Set<string>>(new Set());
+  const provisionedAnyRef = useRef(false);
+  const handleClose = () => {
+    if (provisionedAnyRef.current) {
+      provisionedAnyRef.current = false;
+      refs.current.onProvisioned?.();
+    }
+    refs.current.onClose?.();
+  };
 
   useEffect(() => {
     if (!pickedRoom && rooms[0]) setPickedRoom(rooms[0].id);
   }, [pickedRoom, rooms]);
 
-  useEscapeClose(mode === "modal" && visible, () => refs.current.onClose?.());
+  useEscapeClose(mode === "modal" && visible, handleClose);
   useEffect(() => {
     if (mode !== "modal" || !visible) return;
     dialogRef.current
@@ -194,8 +203,8 @@ export function UniversalConnectAgentModal({
   const waitingKey = useMemo(
     () =>
       Object.entries(conns)
-        .filter(([, s]) => s.status === "waiting" && s.employeeId && s.roomId)
-        .map(([id, s]) => `${id}:${s.employeeId}:${s.roomId}`)
+        .filter(([, s]) => s.status === "waiting" && s.employeeId)
+        .map(([id, s]) => `${id}:${s.employeeId}:${s.roomId ?? ""}`)
         .sort()
         .join("|"),
     [conns],
@@ -258,6 +267,7 @@ export function UniversalConnectAgentModal({
           avatar_key: entry.iconId,
         },
       });
+      provisionedAnyRef.current = true;
       setConns((p) => ({
         ...p,
         [entry.id]: {
@@ -277,7 +287,7 @@ export function UniversalConnectAgentModal({
           : {
               ...base,
               status: "error",
-              errorMessage: errorText(err, "Could not issue invite code."),
+              errorMessage: errorText(err, L("errIssueInvite")),
             },
       }));
     }
@@ -287,7 +297,7 @@ export function UniversalConnectAgentModal({
     e.preventDefault();
     if (!orgId || bUi.busy) return;
     if (!byok.model.trim() || !byok.apiKey.trim()) {
-      setBUi((u) => ({ ...u, err: "Model and API key are required." }));
+      setBUi((u) => ({ ...u, err: L("errModelKey") }));
       return;
     }
     setBUi((u) => ({ ...u, busy: true, err: null, off: false }));
@@ -302,6 +312,7 @@ export function UniversalConnectAgentModal({
         systemPrompt: role?.prompt,
         roomId: effRoomId,
       });
+      provisionedAnyRef.current = true;
       setByok((s) => ({ ...s, apiKey: "" }));
       setBUi({
         busy: false,
@@ -317,7 +328,7 @@ export function UniversalConnectAgentModal({
         ...u,
         busy: false,
         off,
-        err: off ? null : errorText(err, "Could not save hosted runner."),
+        err: off ? null : errorText(err, L("errSaveRunner")),
       }));
     }
   };
@@ -328,13 +339,152 @@ export function UniversalConnectAgentModal({
       await api.sendAgentTestPing(orgId, bUi.saved.roomId, bUi.saved.name);
       pushToast({ tone: "info", title: L("pingSent") });
     } catch (err) {
-      pushToast({ tone: "error", title: errorText(err, "Could not send test ping.") });
+      pushToast({ tone: "error", title: errorText(err, L("errTestPing")) });
     }
   };
 
   const cp = { locale, harkMode, onSelect: setSelectedId, onHark: setHarkMode };
+  const panel = selected ? (
+    <ConnectAgentDetail
+      entry={selected}
+      orgId={orgId}
+      roomId={effRoomId}
+      roomName={effRoomName}
+      harkMode={harkMode}
+      connection={conns[selected.id]}
+      onHarkModeChange={setHarkMode}
+      onBack={() => setSelectedId(null)}
+      onSwitchToPersonal={() => {
+        setTab("personal");
+        setSelectedId(null);
+      }}
+      onIssueInvite={(entry, name) => void issueInvite(entry, name)}
+    />
+  ) : tab === "personal" ? (
+    <div className="space-y-4">
+      <div data-testid="featured-personal-agents" className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        {PERSONAL_AGENTS.filter((a) => a.featured).map((a) => (
+          <AgentCard key={a.id} entry={a} featured conn={conns[a.id]} {...cp} />
+        ))}
+      </div>
+      <div className="space-y-2">
+        <h3 className="m-0 text-[12px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+          {L("morePersonal")}
+        </h3>
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {PERSONAL_AGENTS.filter((a) => !a.featured).map((a) => (
+            <AgentCard key={a.id} entry={a} conn={conns[a.id]} {...cp} />
+          ))}
+        </div>
+      </div>
+    </div>
+  ) : tab === "chat" || tab === "coding" ? (
+    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+      {(tab === "chat" ? CHAT_AGENTS : CODING_AGENTS).map((a) => (
+        <AgentCard key={a.id} entry={a} conn={conns[a.id]} {...cp} />
+      ))}
+    </div>
+  ) : (
+    <div className="space-y-4" data-testid="byok-runner-panel">
+      <div className="flex flex-wrap gap-2">
+        {BYOK_PRESETS.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            data-testid={`byok-preset-${p.id}`}
+            aria-pressed={p.id === preset.id}
+            onClick={() => {
+              setByok((s) => ({
+                ...s,
+                presetId: p.id,
+                name: `${p.name} Agent`,
+                baseUrl: p.baseUrl ?? "",
+                model: p.defaultModel,
+              }));
+              setBUi((u) => ({ ...u, err: null, off: false }));
+            }}
+            className={p.id === preset.id ? C.presetOn : p.featured ? C.presetFeat : C.presetOff}
+          >
+            <CatalogAgentIcon id={p.iconId} size={15} />
+            <span>{p.name}</span>
+            {p.featured && <Badge tone="accent">{L("recommended")}</Badge>}
+          </button>
+        ))}
+      </div>
+      {bUi.off && (
+        <AlertBanner
+          tone="warning"
+          title={L("unavailableTitle")}
+          action={
+            <button type="button" onClick={() => setTab("personal")} className={C.btnWarn}>
+              {L("tryAnother")}
+            </button>
+          }
+        >
+          {L("unavailableBody")}
+        </AlertBanner>
+      )}
+      {bUi.err && <AlertBanner tone="danger" title={bUi.err} />}
+      {bUi.saved && (
+        <div className={C.savedBar}>
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <CheckCircle2 className="h-4 w-4" />
+            {L("runnerSaved")} ({bUi.saved.name})
+          </span>
+          {bUi.saved.roomId && (
+            <button type="button" onClick={() => void pingByok()} className={C.pingBtn}>
+              <Send className="h-3 w-3" /> {L("testPing")}
+            </button>
+          )}
+        </div>
+      )}
+      <form onSubmit={(e) => void saveByok(e)} className={C.formGrid}>
+        <AgentInput
+          id="byok-name"
+          label={L("displayName")}
+          required
+          surface
+          value={byok.name}
+          onVal={(v) => setByok((s) => ({ ...s, name: v }))}
+        />
+        <AgentField id="byok-role" label={L("rolePreset")}>
+          <select
+            id="byok-role"
+            value={byok.roleId}
+            onChange={(e) => setByok((s) => ({ ...s, roleId: e.target.value }))}
+            className={C.input}
+          >
+            {BYOK_ROLE_PRESETS.map((r) => (
+              <option key={r.id} value={r.id}>
+                {pick(r.label, locale)}
+              </option>
+            ))}
+          </select>
+        </AgentField>
+        <ByokFields
+          prefix="byok"
+          provider={preset.provider}
+          baseUrl={byok.baseUrl}
+          model={byok.model}
+          apiKey={byok.apiKey}
+          budgetUsd={byok.budgetUsd}
+          keyLabel={L("apiKey")}
+          keyRequired
+          keyNote={L("byokKeyNote")}
+          surface
+          onChange={(k, v) => setByok((s) => ({ ...s, [k]: v }))}
+        />
+        <div className="flex justify-end sm:col-span-2">
+          <button type="submit" disabled={bUi.busy} className={C.btnPri}>
+            {bUi.busy ? L("savingRunner") : L("saveRunner")}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+
   const body = (
-    <div className="flex min-h-0 flex-col gap-4">
+    <div className="flex min-h-0 flex-1 flex-col gap-4">
       <div className={HEAD}>
         <div className="min-w-0">
           <h2 className="m-0 text-[18px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
@@ -343,7 +493,12 @@ export function UniversalConnectAgentModal({
           <p className="mt-1 mb-0 text-[13px] text-[var(--k-text-muted)]">{L("subtitle")}</p>
         </div>
         {mode === "modal" && onClose && (
-          <button type="button" aria-label="Close modal" onClick={onClose} className={C.close}>
+          <button
+            type="button"
+            aria-label={L("closeModal")}
+            onClick={handleClose}
+            className={C.close}
+          >
             <X className="h-4 w-4" />
           </button>
         )}
@@ -371,11 +526,13 @@ export function UniversalConnectAgentModal({
           </select>
         </div>
       )}
-      {!roomId && rooms.length === 0 && <p className={`m-0 ${C.muted}`}>{L("noRoomsNote")}</p>}
+      {!roomId && rooms.length === 0 && (
+        <p className={`m-0 shrink-0 ${C.muted}`}>{L("noRoomsNote")}</p>
+      )}
 
       <div
         role="tablist"
-        aria-label="Agent connection categories"
+        aria-label={L("categoriesAria")}
         data-testid="connect-agent-tablist"
         className={C.tabList}
       >
@@ -397,148 +554,10 @@ export function UniversalConnectAgentModal({
         ))}
       </div>
 
-      {selected ? (
-        <ConnectAgentDetail
-          entry={selected}
-          orgId={orgId}
-          roomId={effRoomId}
-          roomName={effRoomName}
-          harkMode={harkMode}
-          connection={conns[selected.id]}
-          onHarkModeChange={setHarkMode}
-          onBack={() => setSelectedId(null)}
-          onSwitchToPersonal={() => {
-            setTab("personal");
-            setSelectedId(null);
-          }}
-          onIssueInvite={(entry, name) => void issueInvite(entry, name)}
-        />
-      ) : tab === "personal" ? (
-        <div className="space-y-4">
-          <div
-            data-testid="featured-personal-agents"
-            className="grid grid-cols-1 gap-3 md:grid-cols-3"
-          >
-            {PERSONAL_AGENTS.filter((a) => a.featured).map((a) => (
-              <AgentCard key={a.id} entry={a} featured conn={conns[a.id]} {...cp} />
-            ))}
-          </div>
-          <div className="space-y-2">
-            <h3 className="m-0 text-[12px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
-              {L("morePersonal")}
-            </h3>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-              {PERSONAL_AGENTS.filter((a) => !a.featured).map((a) => (
-                <AgentCard key={a.id} entry={a} conn={conns[a.id]} {...cp} />
-              ))}
-            </div>
-          </div>
-        </div>
-      ) : tab === "chat" || tab === "coding" ? (
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-          {(tab === "chat" ? CHAT_AGENTS : CODING_AGENTS).map((a) => (
-            <AgentCard key={a.id} entry={a} conn={conns[a.id]} {...cp} />
-          ))}
-        </div>
+      {mode === "modal" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">{panel}</div>
       ) : (
-        <div className="space-y-4" data-testid="byok-runner-panel">
-          <div className="flex flex-wrap gap-2">
-            {BYOK_PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                data-testid={`byok-preset-${p.id}`}
-                aria-pressed={p.id === preset.id}
-                onClick={() => {
-                  setByok((s) => ({
-                    ...s,
-                    presetId: p.id,
-                    name: `${p.name} Agent`,
-                    baseUrl: p.baseUrl ?? "",
-                    model: p.defaultModel,
-                  }));
-                  setBUi((u) => ({ ...u, err: null, off: false }));
-                }}
-                className={
-                  p.id === preset.id ? C.presetOn : p.featured ? C.presetFeat : C.presetOff
-                }
-              >
-                <CatalogAgentIcon id={p.iconId} size={15} />
-                <span>{p.name}</span>
-                {p.featured && <Badge tone="accent">{L("recommended")}</Badge>}
-              </button>
-            ))}
-          </div>
-          {bUi.off && (
-            <AlertBanner
-              tone="warning"
-              title={L("unavailableTitle")}
-              action={
-                <button type="button" onClick={() => setTab("personal")} className={C.btnWarn}>
-                  {L("tryAnother")}
-                </button>
-              }
-            >
-              {L("unavailableBody")}
-            </AlertBanner>
-          )}
-          {bUi.err && <AlertBanner tone="danger" title={bUi.err} />}
-          {bUi.saved && (
-            <div className={C.savedBar}>
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                <CheckCircle2 className="h-4 w-4" />
-                {L("runnerSaved")} ({bUi.saved.name})
-              </span>
-              {bUi.saved.roomId && (
-                <button type="button" onClick={() => void pingByok()} className={C.pingBtn}>
-                  <Send className="h-3 w-3" /> {L("testPing")}
-                </button>
-              )}
-            </div>
-          )}
-          <form onSubmit={(e) => void saveByok(e)} className={C.formGrid}>
-            <AgentInput
-              id="byok-name"
-              label={L("displayName")}
-              required
-              surface
-              value={byok.name}
-              onVal={(v) => setByok((s) => ({ ...s, name: v }))}
-            />
-            <AgentField id="byok-role" label="Role preset">
-              <select
-                id="byok-role"
-                value={byok.roleId}
-                onChange={(e) => setByok((s) => ({ ...s, roleId: e.target.value }))}
-                className={C.input}
-              >
-                {BYOK_ROLE_PRESETS.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {pick(r.label, locale)}
-                  </option>
-                ))}
-              </select>
-            </AgentField>
-            <ByokFields
-              prefix="byok"
-              provider={preset.provider}
-              baseUrl={byok.baseUrl}
-              model={byok.model}
-              apiKey={byok.apiKey}
-              budgetUsd={byok.budgetUsd}
-              keyLabel="API key"
-              keyRequired
-              keyNote={L("byokKeyNote")}
-              surface
-              onChange={(k, v) => setByok((s) => ({ ...s, [k]: v }))}
-            />
-            <div className="flex justify-end sm:col-span-2">
-              <button type="submit" disabled={bUi.busy} className={C.btnPri}>
-                {bUi.busy ? L("savingRunner") : L("saveRunner")}
-              </button>
-            </div>
-          </form>
-        </div>
+        panel
       )}
     </div>
   );
@@ -549,7 +568,7 @@ export function UniversalConnectAgentModal({
         {body}
       </div>
     );
-  return (
+  return renderOverlay(
     <div
       ref={dialogRef}
       role="dialog"
@@ -561,10 +580,10 @@ export function UniversalConnectAgentModal({
       <div
         data-testid="connect-agent-backdrop"
         className={C.backdrop}
-        onClick={() => onClose?.()}
+        onClick={handleClose}
         aria-hidden="true"
       />
       <div className={C.modalBox}>{body}</div>
-    </div>
+    </div>,
   );
 }

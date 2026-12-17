@@ -82,7 +82,7 @@ const TS_SDK_SNIPPET = `import { KumiroClient } from "@kumiro/sdk";
 
 const client = new KumiroClient({
   baseUrl: "https://api.kumiro.example",
-  token: "placeholder-api-key",
+  token: "Enter API key",
 });
 
 const status = await client.getStatus();
@@ -92,7 +92,7 @@ const PY_SDK_SNIPPET = `from kumiro_sdk import KumiroClient
 
 client = KumiroClient(
     base_url="https://api.kumiro.example",
-    token="placeholder-api-key",
+    token="Enter API key",
 )
 
 status = client.get_status()

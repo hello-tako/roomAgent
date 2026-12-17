@@ -220,7 +220,21 @@ export function securityHeaders(c: GuardContext): void {
   }
   c.header("referrer-policy", "no-referrer");
   c.header("x-frame-options", "DENY");
-  c.header("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
+  const existingDisposition = c.finalized
+    ? (c.res.headers.get("content-disposition") ?? "").trim().toLowerCase()
+    : "";
+  const existingCsp = c.finalized
+    ? (c.res.headers.get("content-security-policy") ?? "").toLowerCase()
+    : "";
+  const hasSandboxDirective = existingCsp
+    .split(";")
+    .some((part) => part.trim().split(/\s+/)[0] === "sandbox");
+  c.header(
+    "content-security-policy",
+    existingDisposition.startsWith("attachment") || hasSandboxDirective
+      ? "default-src 'none'; frame-ancestors 'none'; sandbox"
+      : "default-src 'none'; frame-ancestors 'none'",
+  );
 }
 
 function appendVary(c: GuardContext, values: readonly string[]): void {

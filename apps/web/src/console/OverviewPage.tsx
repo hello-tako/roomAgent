@@ -1,5 +1,5 @@
 import { ArrowUpRight, Plus, RefreshCw, UserPlus } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   errorText,
@@ -10,8 +10,9 @@ import {
   type RoomSummary,
   type TaskListItem,
 } from "../api/kumiro";
+import type { EmployeeMetadata } from "../api/agents";
 import { listApprovals } from "../api/w6";
-import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
+import { AgentBadgeAvatar, resolveAgentBrandId, resolveCatalogIconId } from "../shared/agent-logos";
 import { CONSOLE_URL } from "../shared/constants";
 import { useI18n, type Locale } from "../shared/i18n";
 import {
@@ -222,6 +223,11 @@ export function OverviewPage() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [failure, setFailure] = useState<{ orgId: string; message: string } | null>(null);
   const [revision, setRevision] = useState(0);
+  const errorFallbackRef = useRef<string>(copy.error);
+
+  useEffect(() => {
+    errorFallbackRef.current = copy.error;
+  }, [copy.error]);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -244,7 +250,7 @@ export function OverviewPage() {
         agentsRes.status === "rejected" &&
         tasksRes.status === "rejected";
       if (coreFailed) {
-        setFailure({ orgId, message: errorText(roomsRes.reason, copy.error) });
+        setFailure({ orgId, message: errorText(roomsRes.reason, errorFallbackRef.current) });
         return;
       }
 
@@ -278,7 +284,7 @@ export function OverviewPage() {
     return () => {
       current = false;
     };
-  }, [orgId, revision, copy.error]);
+  }, [orgId, revision]);
 
   const data = snapshot?.orgId === orgId ? snapshot : null;
   const error = failure?.orgId === orgId ? failure.message : null;
@@ -429,10 +435,10 @@ export function OverviewPage() {
             key={id}
             to={`${CONSOLE_URL}/${href}`}
             data-testid={`overview-metric-${id}`}
-            className={`${panel} group transition-all hover:border-[var(--k-accent-border)]`}
+            className={`${panel} group flex flex-col justify-between transition-all hover:border-[var(--k-accent-border)]`}
           >
-            <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-sm font-medium text-[var(--k-text-secondary)]">
+            <div className="flex items-start justify-between gap-2">
+              <span className="min-w-0 text-[13px] leading-snug font-medium text-[var(--k-text-secondary)] sm:text-sm">
                 {label}
               </span>
               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-accent)] transition-colors group-hover:border-[var(--k-accent-border)] group-hover:bg-[var(--k-accent-soft)]">
@@ -503,25 +509,34 @@ export function OverviewPage() {
             </Link>
           </div>
           <div className="space-y-2">
-            {sortedAgents.map((agent) => (
-              <Link key={agent.id} to={`${CONSOLE_URL}/agents`} className={rowStyle}>
-                <AgentBadgeAvatar
-                  brandId={resolveAgentBrandId(agent.display_name)}
-                  size={30}
-                  status={agent.online ? "online" : "idle"}
-                />
-                <span className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--k-text)]">
-                  {agent.display_name}
-                </span>
-                <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11.5px] text-[var(--k-text-secondary)]">
-                  <span
-                    aria-hidden="true"
-                    className={`h-2 w-2 rounded-full ${agent.online ? "bg-[var(--k-success)]" : "bg-[var(--k-text-muted)]"}`}
+            {sortedAgents.map((agent) => {
+              const meta = agent as EmployeeSummary & EmployeeMetadata;
+              const fromAvatar = meta.avatar_key ? resolveCatalogIconId(meta.avatar_key) : "mcp";
+              const iconId =
+                fromAvatar !== "mcp"
+                  ? fromAvatar
+                  : resolveCatalogIconId(agent.display_name, meta.template_id, meta.client_kind);
+              return (
+                <Link key={agent.id} to={`${CONSOLE_URL}/agents`} className={rowStyle}>
+                  <AgentBadgeAvatar
+                    brandId={resolveAgentBrandId(agent.display_name)}
+                    iconId={iconId}
+                    size={30}
+                    status={agent.online ? "online" : "idle"}
                   />
-                  {agent.online ? copy.online : copy.offline}
-                </span>
-              </Link>
-            ))}
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--k-text)]">
+                    {agent.display_name}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11.5px] text-[var(--k-text-secondary)]">
+                    <span
+                      aria-hidden="true"
+                      className={`h-2 w-2 rounded-full ${agent.online ? "bg-[var(--k-success)]" : "bg-[var(--k-text-muted)]"}`}
+                    />
+                    {agent.online ? copy.online : copy.offline}
+                  </span>
+                </Link>
+              );
+            })}
             {data?.agents.length === 0 && (
               <div className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 px-4 py-6 text-center">
                 <p className="text-sm text-[var(--k-text-muted)]">{copy.noAgents}</p>

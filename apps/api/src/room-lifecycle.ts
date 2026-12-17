@@ -34,8 +34,17 @@ async function ownerAccess(
   if (!isV7GatewayEnabled(c.env) || !isId(orgId, "org") || !isId(roomId, "room")) return missing();
   const bearer = c.req.header("authorization");
   if (bearer && !bearer.startsWith("Bearer hum_")) return denied();
-  const auth = await resolveHttpPrincipal(c.env, orgId, bearer, undefined, "agent.remove");
-  if (auth.reason === "SESSION_INVALID") return c.json({ error: { code: "SESSION_INVALID" } }, 401);
+  const auth = await resolveHttpPrincipal(
+    c.env,
+    orgId,
+    bearer,
+    undefined,
+    "agent.remove",
+    c.req.raw,
+  );
+  if (auth.reason === "SESSION_INVALID" || auth.reason === "TOTP_REQUIRED") {
+    return c.json({ error: { code: auth.reason } }, 401);
+  }
   if (auth.reason === "TENANT_BOUNDARY") return missing();
   const { actorId, actorType } = auth;
   if (auth.decision !== "ALLOW" || !actorId || actorType !== "human") return denied();

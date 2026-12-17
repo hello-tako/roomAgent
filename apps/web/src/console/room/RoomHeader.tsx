@@ -10,7 +10,11 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { RoomDetailResponse } from "../../api/kumiro";
-import { AgentBadgeAvatar, resolveAgentBrandId } from "../../shared/agent-logos";
+import {
+  AgentBadgeAvatar,
+  resolveAgentBrandId,
+  resolveCatalogIconId,
+} from "../../shared/agent-logos";
 import { ConvergenceRoomIcon } from "../../shared/kumiro-icons";
 import { Badge } from "../../shared/ui";
 import type { RoomSocketStatus } from "../useRoomSocket";
@@ -150,6 +154,7 @@ export function RoomHeader({
               <div className="hidden items-center -space-x-1 sm:flex">
                 {visibleMembers.map((member) => {
                   const brandId = resolveAgentBrandId(member.display_name);
+                  const iconId = resolveCatalogIconId(member.display_name);
                   const avatarStatus = resolveAvatarStatus(presenceMap.get(member.employee_id));
                   return (
                     <button
@@ -160,7 +165,12 @@ export function RoomHeader({
                       aria-label={member.display_name}
                       className="rounded-[10px] ring-2 ring-[var(--k-surface)] transition-transform hover:z-10 hover:scale-105 focus-visible:z-10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
                     >
-                      <AgentBadgeAvatar brandId={brandId} size={24} status={avatarStatus} />
+                      <AgentBadgeAvatar
+                        brandId={brandId}
+                        iconId={iconId}
+                        size={24}
+                        status={avatarStatus}
+                      />
                     </button>
                   );
                 })}

@@ -29,6 +29,12 @@ const SQL = {
   getHook: `SELECT id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, allow_agent_trigger, status FROM chat_app_bridges WHERE id = ? AND platform = ? AND status = 'active'`,
   listRoom: `SELECT id, room_id, employee_id, platform, external_channel_id, bot_token_hint, allow_agent_trigger, status, created_at, updated_at FROM chat_app_bridges WHERE org_id = ? AND room_id = ? ORDER BY created_at DESC`,
   memOk: `SELECT 1 AS ok FROM room_memberships WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
+  activeMember: `SELECT 1 AS ok
+    FROM room_memberships m
+    JOIN employees e
+      ON e.org_id = m.org_id AND e.id = m.employee_id
+     AND e.status = 'active' AND e.display_name != '[deleted]'
+    WHERE m.org_id = ? AND m.room_id = ? AND m.employee_id = ? AND m.status = 'active'`,
 
   delBridge: `DELETE FROM chat_app_bridges WHERE org_id = ? AND room_id = ? AND id = ?`,
   upsert: `INSERT INTO chat_app_bridges (id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, bot_token_hint, allow_agent_trigger, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(org_id, platform, external_channel_id, employee_id) DO UPDATE SET room_id = excluded.room_id, bot_token_enc = excluded.bot_token_enc, webhook_secret_enc = excluded.webhook_secret_enc, bot_token_hint = excluded.bot_token_hint, allow_agent_trigger = excluded.allow_agent_trigger, status = 'active', updated_at = excluded.updated_at RETURNING id`,
@@ -133,6 +139,10 @@ export async function executeChatBridgeJob(
 
   if (b.room_id !== job.room_id || b.employee_id !== job.employee_id)
     return { outcome: "skipped" as const };
+  const activeMember = await env.DB.prepare(SQL.activeMember)
+    .bind(job.org_id, b.room_id, b.employee_id)
+    .first<{ ok: number }>();
+  if (!activeMember) return { outcome: "skipped" as const };
   const destination = await sha256Hex(JSON.stringify([b.external_channel_id, b.bot_token_enc]));
   const approval = await externalApproval(
     env,

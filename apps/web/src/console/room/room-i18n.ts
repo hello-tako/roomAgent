@@ -92,6 +92,17 @@ export const ROOM_COPY = {
     "Không tìm thấy tin nhắn phù hợp.",
     "一致するメッセージが見つかりません。",
   ],
+  searchFailed: [
+    "Could not search messages. Check your connection and try again.",
+    "Không thể tìm kiếm tin nhắn. Kiểm tra kết nối và thử lại.",
+    "メッセージを検索できませんでした。接続を確認して再試行してください。",
+  ],
+  dismiss: ["Dismiss", "Đóng", "閉じる"],
+  activityStreamLabel: [
+    "Room activity stream",
+    "Luồng hoạt động phòng",
+    "ルームアクティビティストリーム",
+  ],
   searchOutsideWindow: [
     "Matched message is older than the currently loaded messages.",
     "Tin nhắn khớp nằm trước danh sách tin đang tải.",
@@ -184,6 +195,11 @@ export const ROOM_COPY = {
   insertCode: ["Insert code block", "Chèn khối mã", "コードブロックを挿入"],
   send: ["Send", "Gửi", "送信"],
   removeAttachment: ["Remove attachment", "Xóa tệp đính kèm", "添付ファイルを削除"],
+  fileEmpty: [
+    "File is empty and cannot be uploaded.",
+    "Tệp trống và không thể tải lên.",
+    "空のファイルはアップロードできません。",
+  ],
   fileTooLarge: [
     "File exceeds the 10 MB limit.",
     "Tệp vượt quá giới hạn 10 MB.",
@@ -199,6 +215,8 @@ export const ROOM_COPY = {
     "Tải tệp lên hiện chưa khả dụng cho không gian làm việc này.",
     "ファイルアップロードはこのワークスペースで現在利用できません。",
   ],
+  uploadFileFailedPrefix: ["Failed to upload", "Không thể tải lên", "アップロードに失敗しました:"],
+  cancelUpload: ["Cancel upload", "Hủy tải lên", "アップロードをキャンセル"],
   dropFilesHint: [
     "Drop files to attach (max 10 MB)",
     "Thả tệp để đính kèm (tối đa 10 MB)",
@@ -273,6 +291,10 @@ export const ROOM_COPY = {
   postComment: ["Post", "Gửi", "投稿"],
   deleteComment: ["Delete comment", "Xóa bình luận", "コメントを削除"],
   taskStatusActions: ["Status actions", "Cập nhật trạng thái", "ステータス変更"],
+  taskActionStart: ["Start", "Bắt đầu", "開始"],
+  taskActionSubmit: ["Submit", "Gửi duyệt", "提出"],
+  taskActionComplete: ["Complete", "Hoàn thành", "完了"],
+  taskActionCancel: ["Cancel", "Hủy", "キャンセル"],
   taskUpdated: ["Task status updated", "Đã cập nhật trạng thái công việc", "タスクを更新しました"],
 
   // Docs & Memory tab & note modal

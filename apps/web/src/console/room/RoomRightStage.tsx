@@ -97,9 +97,15 @@ export function RoomRightStage(props: RoomRightStageProps) {
   }, [onClose, open, tier]);
 
   useEffect(() => {
-    if (!open) return;
+    setArtifacts([]);
+    setArtifactsDisabled(false);
+    loadedKeyRef.current = null;
+  }, [orgId, roomId]);
+
+  useEffect(() => {
+    if (!open || !orgId || !roomId) return;
     if (effectiveTab !== "docs" && effectiveTab !== "code" && effectiveTab !== "media") return;
-    const loadKey = `${roomId}:${artifactsVersion}`;
+    const loadKey = `${orgId}:${roomId}:${artifactsVersion}`;
     if (loadedKeyRef.current === loadKey) return;
     let cancelled = false;
     void listRichArtifacts(orgId, roomId)
@@ -111,8 +117,10 @@ export function RoomRightStage(props: RoomRightStageProps) {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        loadedKeyRef.current = loadKey;
-        if (isFeatureDisabledError(err)) setArtifactsDisabled(true);
+        if (isFeatureDisabledError(err)) {
+          loadedKeyRef.current = loadKey;
+          setArtifactsDisabled(true);
+        }
       });
     return () => {
       cancelled = true;
@@ -229,7 +237,7 @@ export function RoomRightStage(props: RoomRightStageProps) {
       role="dialog"
       aria-modal="true"
       aria-label={t("details")}
-      className="fixed inset-0 z-40"
+      className="fixed inset-0 z-[60]"
     >
       <div
         aria-hidden="true"

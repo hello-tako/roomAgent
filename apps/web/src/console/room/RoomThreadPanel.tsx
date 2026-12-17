@@ -13,7 +13,7 @@ import {
 import { useToast } from "../../shared/ui";
 import { RoomMarkdown } from "../RoomMarkdown";
 import { useRoomCopy } from "./room-i18n";
-import { formatTimeShort } from "./room-utils";
+import { buildSyntheticThread, formatTimeShort } from "./room-utils";
 
 export interface IncomingThreadReply {
   threadId: string;
@@ -78,6 +78,10 @@ export function RoomThreadPanel({
   const endRef = useRef<HTMLDivElement>(null);
   const tRef = useRef(t);
   tRef.current = t;
+  const onThreadUpdatedRef = useRef(onThreadUpdated);
+  onThreadUpdatedRef.current = onThreadUpdated;
+  const activeThreadIdRef = useRef<string | null>(existingThread?.id ?? null);
+  activeThreadIdRef.current = thread?.id ?? null;
 
   useEffect(() => {
     if (!rootEvent) return;
@@ -89,28 +93,41 @@ export function RoomThreadPanel({
   }, [onClose, rootEvent]);
 
   useEffect(() => {
+    setDraft("");
+    setDisabled(false);
+  }, [orgId, roomId, rootEvent?.id]);
+
+  useEffect(() => {
     if (!rootEvent) {
       setThread(null);
       setMessages([]);
-      setDisabled(false);
-      setDraft("");
+      setLoading(false);
       return;
     }
-    setDisabled(false);
-    setDraft("");
     if (!existingThread) {
       setThread(null);
       setMessages([]);
+      setLoading(false);
       return;
     }
     let cancelled = false;
+    const sameThread = activeThreadIdRef.current === existingThread.id;
     setThread(existingThread);
+    if (!sameThread) setMessages(existingThread.messages ?? []);
     setLoading(true);
     void getThread(orgId, roomId, existingThread.id)
       .then((loaded) => {
         if (cancelled) return;
-        setThread(loaded);
-        setMessages(loaded.messages ?? []);
+        const resolvedId = loaded.id || existingThread.id;
+        if (loaded.id) setThread(loaded);
+        setMessages((prev) => {
+          const loadedMsgs = loaded.messages ?? [];
+          const seen = new Set(loadedMsgs.map((m) => m.id));
+          return [
+            ...loadedMsgs,
+            ...prev.filter((m) => m.thread_id === resolvedId && !seen.has(m.id)),
+          ];
+        });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -137,8 +154,25 @@ export function RoomThreadPanel({
     const msg = toThreadMessage(incomingReply.message, incomingReply.threadId);
     if (!msg) return;
     setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+    if (matchesRoot) {
+      const synthetic = buildSyntheticThread({
+        id: incomingReply.threadId,
+        orgId,
+        roomId,
+        rootEventSeq: rootEvent.seq,
+        title: rootEvent.body ?? "",
+        messageCount: 1,
+        authorType: msg.author_type,
+        authorId: msg.author_id,
+        timestamp: msg.created_at,
+        messages: [msg],
+      });
+      activeThreadIdRef.current = synthetic.id;
+      setThread(synthetic);
+      onThreadUpdatedRef.current(synthetic);
+    }
     endRef.current?.scrollIntoView?.({ behavior: "smooth" });
-  }, [incomingReply, rootEvent, thread]);
+  }, [incomingReply, orgId, roomId, rootEvent, thread]);
 
   if (!rootEvent) return null;
 
@@ -284,7 +318,7 @@ export function RoomThreadPanel({
 
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 pb-[env(safe-area-inset-bottom)]"
+          className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
         >
           <div className="flex items-end gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2">
             <textarea

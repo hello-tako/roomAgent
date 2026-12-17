@@ -38,18 +38,26 @@ export function useRoomLayout(
     () => typeof navigator !== "undefined" && navigator.onLine === false,
   );
 
+  const tierRef = useRef<ViewportTier>(tier);
+  tierRef.current = tier;
+  const stageOpenRef = useRef<boolean>(stageOpen);
+  stageOpenRef.current = stageOpen;
+  const stageWidthRef = useRef<number>(stageWidth);
+  stageWidthRef.current = stageWidth;
   const userToggledRef = useRef(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const sync = () => {
       const nextTier = viewportTierFor(getViewportWidth());
-      setTier((prev) => {
-        if (prev !== nextTier && !userToggledRef.current) {
-          setStageOpen(readInitialStageOpen(nextTier));
-        }
-        return nextTier;
-      });
+      const changed = tierRef.current !== nextTier;
+      tierRef.current = nextTier;
+      setTier(nextTier);
+      if (changed && !userToggledRef.current) {
+        const nextOpen = readInitialStageOpen(nextTier);
+        stageOpenRef.current = nextOpen;
+        setStageOpen(nextOpen);
+      }
     };
     window.addEventListener?.("resize", sync);
     const mqWide = window.matchMedia?.("(min-width: 1440px)");
@@ -94,20 +102,34 @@ export function useRoomLayout(
     }
   }, [searchParams]);
 
+  const clearStageParam = useCallback(() => {
+    setSearchParams(
+      (prev) => {
+        if (!prev.has("stage")) return prev;
+        const updated = new URLSearchParams(prev);
+        updated.delete("stage");
+        return updated;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
+
   const toggleDetails = useCallback(() => {
     userToggledRef.current = true;
-    setStageOpen((prev) => {
-      const next = !prev;
-      if (tier === "wide") persistStageOpen(next);
-      return next;
-    });
-  }, [tier]);
+    const next = !stageOpenRef.current;
+    stageOpenRef.current = next;
+    setStageOpen(next);
+    if (tier === "wide") persistStageOpen(next);
+    if (!next) clearStageParam();
+  }, [clearStageParam, tier]);
 
   const closeDetails = useCallback(() => {
     userToggledRef.current = true;
+    stageOpenRef.current = false;
     setStageOpen(false);
     if (tier === "wide") persistStageOpen(false);
-  }, [tier]);
+    clearStageParam();
+  }, [clearStageParam, tier]);
 
   const openStageTab = useCallback(
     (next: StageTab) => {
@@ -138,6 +160,7 @@ export function useRoomLayout(
           STAGE_MIN_WIDTH,
           Math.min(STAGE_MAX_WIDTH, startW + (startX - ev.clientX)),
         );
+        stageWidthRef.current = latestW;
         setStageWidth(latestW);
       };
       const onUp = () => {
@@ -157,11 +180,13 @@ export function useRoomLayout(
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     e.preventDefault();
     const delta = e.key === "ArrowLeft" ? 24 : -24;
-    setStageWidth((w) => {
-      const next = Math.max(STAGE_MIN_WIDTH, Math.min(STAGE_MAX_WIDTH, w + delta));
-      persistStageWidth(next);
-      return next;
-    });
+    const next = Math.max(
+      STAGE_MIN_WIDTH,
+      Math.min(STAGE_MAX_WIDTH, stageWidthRef.current + delta),
+    );
+    stageWidthRef.current = next;
+    setStageWidth(next);
+    persistStageWidth(next);
   }, []);
 
   return {

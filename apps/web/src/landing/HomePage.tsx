@@ -99,12 +99,12 @@ export function HomePage() {
   const location = useLocation();
 
   useEffect(() => {
-    if (location.hash === "#how-it-works" || location.hash === "#story") {
-      window.setTimeout(() => {
-        const target = document.getElementById("how-it-works") ?? document.getElementById("story");
-        target?.scrollIntoView({ behavior: reduced ? "instant" : "smooth", block: "start" });
-      }, 60);
-    }
+    if (location.hash !== "#how-it-works" && location.hash !== "#story") return;
+    const timer = window.setTimeout(() => {
+      const target = document.getElementById("how-it-works") ?? document.getElementById("story");
+      target?.scrollIntoView({ behavior: reduced ? "instant" : "smooth", block: "start" });
+    }, 60);
+    return () => window.clearTimeout(timer);
   }, [location.hash, reduced]);
 
   useEffect(() => {

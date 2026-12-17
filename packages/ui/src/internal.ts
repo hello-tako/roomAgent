@@ -81,7 +81,7 @@ export function fieldBaseStyle(options: { invalid: boolean; disabled: boolean })
     backgroundColor: options.disabled ? "var(--k-bg-tonal)" : "var(--k-surface)",
     color: "var(--k-text)",
     fontFamily: "var(--k-font-sans)",
-    fontSize: "14px",
+    fontSize: "var(--k-input-font-size, 16px)",
     fontWeight: 400,
     lineHeight: 1.45,
     opacity: options.disabled ? 0.65 : 1,

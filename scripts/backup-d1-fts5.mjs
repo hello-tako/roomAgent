@@ -959,6 +959,9 @@ function extractWritableSchemaVirtualTableSql(stmt) {
   return ensureSemicolon(rawCreateSql);
 }
 
+const FALLBACK_FTS5_SHADOW_RE =
+  /(?:_fts|^room_message_search_index)_(?:data|idx|content|docsize|config)$/i;
+
 export function sanitizeD1SqlDump(rawSql) {
   const rawStatements = splitSqlStatements(rawSql);
   let strippedCount = 0;
@@ -1033,8 +1036,7 @@ export function sanitizeD1SqlDump(rawSql) {
       const triggerTable = triggerTableMatch?.[1]?.toLowerCase() ?? null;
       if (
         triggerTable &&
-        (shadowToFts.has(triggerTable) ||
-          /_fts_(?:data|idx|content|docsize|config)$/i.test(triggerTable))
+        (shadowToFts.has(triggerTable) || FALLBACK_FTS5_SHADOW_RE.test(triggerTable))
       ) {
         strippedCount += 1;
         continue;
@@ -1082,7 +1084,7 @@ export function sanitizeD1SqlDump(rawSql) {
           continue;
         }
       }
-      if (meta || /_fts_(?:data|idx|content|docsize|config)$/i.test(targetName)) {
+      if (meta || FALLBACK_FTS5_SHADOW_RE.test(targetName)) {
         strippedCount += 1;
         continue;
       }

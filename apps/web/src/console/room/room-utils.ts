@@ -1,5 +1,6 @@
 import type { RoomDetailResponse, RoomEvent, TaskListItem } from "../../api/kumiro";
 import type { RoomReactionGroup } from "../../api/room-chat";
+import type { MessageThreadRecord, ThreadMessageRecord } from "../../api/w3";
 
 export function escapeTomlString(value: string): string {
   return value
@@ -41,6 +42,8 @@ export interface PendingAttachment {
   id: string;
   file: File;
   previewUrl: string | null;
+  uploadedReference?: string;
+  failed?: boolean;
 }
 
 export interface TypingActor {
@@ -158,9 +161,76 @@ export function resolveFileMime(file: File): string {
   return "";
 }
 
-export function validateAttachmentFile(file: File): "too_large" | "unsupported_type" | null {
+export function validateAttachmentFile(
+  file: File,
+): "empty" | "too_large" | "unsupported_type" | null {
+  if (file.size <= 0) return "empty";
   if (file.size > MAX_ATTACHMENT_BYTES) return "too_large";
   return ALLOWED_ATTACHMENT_MIMES.has(resolveFileMime(file)) ? null : "unsupported_type";
+}
+
+export function escapeMarkdownLabel(name: string): string {
+  return name.replace(/[\\[\]()]/g, "\\$&");
+}
+
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+export function buildSyntheticThread(input: {
+  id: string;
+  orgId: string;
+  roomId: string;
+  rootEventSeq: number | null;
+  title: string;
+  messageCount: number;
+  authorType: unknown;
+  authorId: string;
+  timestamp: string;
+  messages?: ThreadMessageRecord[];
+}): MessageThreadRecord {
+  return {
+    id: input.id,
+    org_id: input.orgId,
+    room_id: input.roomId,
+    root_event_seq: input.rootEventSeq,
+    title: input.title.trim().slice(0, 120),
+    linked_task_id: null,
+    summary_text: null,
+    summarized_at: null,
+    message_count: Math.max(1, input.messageCount),
+    created_by_type:
+      input.authorType === "employee" || input.authorType === "agent" ? "employee" : "human",
+    created_by_id: input.authorId,
+    created_at: input.timestamp,
+    updated_at: input.timestamp,
+    messages: input.messages ?? [],
+  };
+}
+
+export function registerOutsideDismiss(
+  wrapRef: { current: { contains?: (node: Node) => boolean } | null },
+  onClose: () => void,
+): () => void {
+  const onPointerDown = (ev: Event) => {
+    const target = ev.target as Node | null;
+    if (target && wrapRef.current?.contains?.(target)) return;
+    onClose();
+  };
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key === "Escape") onClose();
+  };
+  document.addEventListener?.("pointerdown", onPointerDown);
+  document.addEventListener?.("mousedown", onPointerDown);
+  window.addEventListener?.("keydown", onKeyDown);
+  return () => {
+    document.removeEventListener?.("pointerdown", onPointerDown);
+    document.removeEventListener?.("mousedown", onPointerDown);
+    window.removeEventListener?.("keydown", onKeyDown);
+  };
 }
 
 export function formatFileSize(bytes: number): string {

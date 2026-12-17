@@ -2,7 +2,11 @@ import { ExternalLink, FileCode2, Maximize2, Plus, RefreshCw, User } from "lucid
 import { useMemo, useState } from "react";
 import type { EmployeeSummary, LeaseItem, RoomDetailResponse, RoomEvent } from "../../api/kumiro";
 import type { RichArtifactRecord } from "../../api/w3";
-import { AgentBadgeAvatar, resolveAgentBrandId } from "../../shared/agent-logos";
+import {
+  AgentBadgeAvatar,
+  resolveAgentBrandId,
+  resolveCatalogIconId,
+} from "../../shared/agent-logos";
 import { Badge, Modal } from "../../shared/ui";
 import { DiffCodeView, isSafeHttpUrl } from "../RoomMarkdown";
 import { LeaseCountdown } from "./LeaseCountdown";
@@ -187,6 +191,7 @@ export function StageMembersTab({
                 >
                   <AgentBadgeAvatar
                     brandId={resolveAgentBrandId(agent.name)}
+                    iconId={resolveCatalogIconId(agent.name)}
                     size={30}
                     status={status}
                   />

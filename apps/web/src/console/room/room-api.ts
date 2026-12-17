@@ -33,6 +33,7 @@ import {
 import { listRoomPacks } from "../../api/w4";
 import type { ElicitationAnswerState } from "../RoomEventCard";
 import {
+  escapeMarkdownLabel,
   formatFileSize,
   resolveFileMime,
   type NormalizedMemoryNote,
@@ -198,7 +199,7 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     listLeases(orgId, roomId),
     fetchRoomMemoryNotes(orgId, roomId),
     listEmployees(orgId).catch(() => ({ items: [] as EmployeeSummary[], next_cursor: null })),
-    listLinkedRepos(orgId).catch(() => ({ repos: [] as unknown[] })),
+    listLinkedRepos(orgId).catch(() => ({ repositories: [] })),
     listRoomPacks(orgId, roomId).catch(() => ({ installations: [] as unknown[] })),
     listRoomReadReceipts(orgId, roomId).catch(() => ({ items: [] as RoomReadReceipt[] })),
     listThreads(orgId, roomId).catch(() => ({ items: [] as MessageThreadRecord[] })),
@@ -215,12 +216,7 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     ),
   ]);
 
-  const reposObj = repoRes as { repos?: unknown[]; items?: unknown[] };
-  const repos = Array.isArray(reposObj.repos)
-    ? reposObj.repos
-    : Array.isArray(reposObj.items)
-      ? reposObj.items
-      : [];
+  const hasLinkedRepos = (repoRes.repositories ?? []).some((r) => !r.installation_revoked);
 
   const packsObj = packRes as {
     installations?: Array<Record<string, unknown>>;
@@ -260,7 +256,7 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     memoryNotes: memRes.notes,
     memoryDisabled: memRes.disabled,
     orgEmployees: (empRes.items ?? []).filter((e) => e.status === "active"),
-    hasLinkedRepos: repos.length > 0,
+    hasLinkedRepos,
     roomPackKind,
     readReceipts: Array.isArray(receiptRes.items) ? receiptRes.items : [],
     threads: Array.isArray(threadRes.items) ? threadRes.items : [],
@@ -272,18 +268,28 @@ export async function uploadInlineAttachment(
   orgId: string,
   roomId: string,
   file: File,
+  signal?: AbortSignal,
 ): Promise<{ artifact: RichArtifactRecord; referenceText: string }> {
   const mime = resolveFileMime(file) || "application/octet-stream";
-  const created = await createRichArtifact(orgId, roomId, {
-    kind: "media",
-    title: file.name.slice(0, 180) || "attachment",
-    mime_type: mime,
-  });
-  const uploaded = await uploadArtifactMedia(orgId, roomId, created.id, file, mime);
+  const created = await createRichArtifact(
+    orgId,
+    roomId,
+    {
+      kind: "media",
+      title: file.name.slice(0, 180) || "attachment",
+      mime_type: mime,
+    },
+    signal,
+  );
+  const uploaded = await uploadArtifactMedia(orgId, roomId, created.id, file, mime, signal);
   const href = artifactMediaUrl(orgId, roomId, uploaded.id || created.id);
-  const referenceText = /^https?:\/\//i.test(href)
-    ? `[📎 ${file.name}](${href})`
-    : `📎 ${file.name} (${formatFileSize(file.size)})`;
+  const escapedName = escapeMarkdownLabel(file.name);
+  const safeHref = /^https?:\/\//i.test(href) || /^\/api\/(?!\/)/.test(href) ? href : null;
+  const referenceText = safeHref
+    ? mime.startsWith("image/")
+      ? `![${escapedName}](${safeHref})`
+      : `[📎 ${escapedName}](${safeHref})`
+    : `📎 ${escapedName} (${formatFileSize(file.size)})`;
   return { artifact: uploaded, referenceText };
 }
 

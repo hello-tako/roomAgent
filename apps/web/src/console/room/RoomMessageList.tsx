@@ -11,6 +11,7 @@ import {
   QUICK_REACTION_EMOJIS,
   isApprovalEvent,
   isPendingApprovalEvent,
+  registerOutsideDismiss,
   type PendingApprovalItem,
   type TimelineFilter,
   type TypingActor,
@@ -43,7 +44,11 @@ export interface RoomMessageListProps {
     selectedOptionId?: string;
     responseText?: string;
   }) => Promise<void>;
-  onDecidePending: (id: string, action: "approve" | "reject", editedBody?: string) => Promise<void>;
+  onDecidePending: (
+    id: string,
+    action: "approve" | "reject",
+    editedBody?: string,
+  ) => Promise<boolean | void>;
   onInspectTasks: () => void;
   onInspectCode: () => void;
   onClearActivities: () => void;
@@ -93,40 +98,66 @@ export function RoomMessageList({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const pickerWrapRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const didInitialScrollRef = useRef(false);
   const prevTailSeqRef = useRef(0);
+  const prevHeadSeqRef = useRef<number | null>(null);
   const prevScrollHeightRef = useRef<number | null>(null);
+  const loadMorePendingRef = useRef(false);
+
+  useEffect(() => {
+    if (openPickerSeq === null) return;
+    return registerOutsideDismiss(pickerWrapRef, () => setOpenPickerSeq(null));
+  }, [openPickerSeq]);
 
   const approvalEventCount = useMemo(
     () => events.filter((ev) => isApprovalEvent(ev) && !isPendingApprovalEvent(ev)).length,
     [events],
   );
-  const totalApprovalsCount = pendingApprovals.length + approvalEventCount;
+  const totalApprovalsCount = (canModerate ? pendingApprovals.length : 0) + approvalEventCount;
 
   const filteredEvents = useMemo(() => {
     const visible = events.filter((ev) => !isPendingApprovalEvent(ev));
     if (filter === "messages") {
-      return visible.filter((ev) => ev.type === "room.message" || ev.type === "message.delta");
+      return visible.filter(
+        (ev) =>
+          ev.type === "message.created" ||
+          ev.type === "room.message" ||
+          ev.type === "message.delta",
+      );
     }
     if (filter === "approvals") return visible.filter(isApprovalEvent);
     return visible;
   }, [events, filter]);
 
-  const latestSeq = useMemo(
-    () => events.reduce((max, ev) => (ev.seq > max ? ev.seq : max), 0),
-    [events],
-  );
+  const { oldestSeq, latestSeq } = useMemo(() => {
+    let min = Number.POSITIVE_INFINITY;
+    let max = 0;
+    for (const ev of events) {
+      if (ev.seq > 0 && ev.seq < min) min = ev.seq;
+      if (ev.seq > max) max = ev.seq;
+    }
+    return { oldestSeq: Number.isFinite(min) ? min : null, latestSeq: max };
+  }, [events]);
 
   useLayoutEffect(() => {
     const prevHeight = prevScrollHeightRef.current;
+    const prevHead = prevHeadSeqRef.current;
+    prevHeadSeqRef.current = oldestSeq;
+    if (prevHeight === null) return;
     const el = scrollRef.current;
-    if (prevHeight !== null && el && typeof el.scrollHeight === "number") {
+    const prepended = prevHead !== null && oldestSeq !== null && oldestSeq < prevHead;
+    if (prepended && el && typeof el.scrollHeight === "number") {
       const delta = el.scrollHeight - prevHeight;
       if (delta > 0 && typeof el.scrollTop === "number") el.scrollTop += delta;
       prevScrollHeightRef.current = null;
+    } else if (!loadMorePendingRef.current && !loadingMore) {
+      prevScrollHeightRef.current = null;
+    } else if (el && typeof el.scrollHeight === "number") {
+      prevScrollHeightRef.current = el.scrollHeight;
     }
-  }, [events]);
+  }, [events, loadingMore, oldestSeq]);
 
   useEffect(() => {
     if (latestSeq <= 0) return;
@@ -152,8 +183,13 @@ export function RoomMessageList({
   const triggerLoadMore = () => {
     if (!hasMore || loadingMore) return;
     const el = scrollRef.current;
-    if (el && typeof el.scrollHeight === "number") prevScrollHeightRef.current = el.scrollHeight;
-    void onLoadMore();
+    if (el && typeof el.scrollHeight === "number") {
+      prevScrollHeightRef.current = el.scrollHeight;
+      loadMorePendingRef.current = true;
+    }
+    void onLoadMore().finally(() => {
+      loadMorePendingRef.current = false;
+    });
   };
 
   const handleScroll = () => {
@@ -361,7 +397,10 @@ export function RoomMessageList({
 
               const actions =
                 ev.seq > 0 ? (
-                  <div className="relative flex items-center gap-0.5 opacity-90 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
+                  <div
+                    ref={pickerOpen ? pickerWrapRef : undefined}
+                    className="relative flex items-center gap-0.5 opacity-90 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
+                  >
                     <button
                       type="button"
                       data-testid={`emoji-picker-trigger-${ev.seq}`}

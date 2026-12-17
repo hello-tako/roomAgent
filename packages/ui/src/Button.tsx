@@ -117,6 +117,7 @@ export function Button({
           stroke="currentColor"
           strokeWidth="2.5"
           strokeLinecap="round"
+          className="animate-spin"
           aria-hidden="true"
         >
           <circle cx="12" cy="12" r="9" strokeOpacity="0.3" />

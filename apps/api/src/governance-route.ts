@@ -117,6 +117,7 @@ async function openSession(
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     scope,
+    c.req.raw,
   );
   if (principal.decision === "DENY" || !principal.actorType || !principal.actorId) {
     return {
@@ -217,7 +218,7 @@ function sessionStatus(reason: string): 401 | 403 | 404 {
   if (reason === "TENANT_BOUNDARY") {
     return 404;
   }
-  if (reason === "NO_SCOPE" || reason === "SUSPENDED_AGENT_DENY") {
+  if (reason === "NO_SCOPE" || reason === "SUSPENDED_AGENT_DENY" || reason === "CSRF_INVALID") {
     return 403;
   }
   return 401;

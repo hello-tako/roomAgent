@@ -29,6 +29,7 @@ export function RoomSearchBar({
   const [hits, setHits] = useState<RoomMessageSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [done, setDone] = useState(false);
+  const [error, setError] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -40,6 +41,7 @@ export function RoomSearchBar({
       setQuery("");
       setHits([]);
       setDone(false);
+      setError(false);
       onClearOutsideHit();
       return;
     }
@@ -47,21 +49,25 @@ export function RoomSearchBar({
     if (!q) {
       setHits([]);
       setDone(false);
+      setError(false);
       setSearching(false);
       return;
     }
     let cancelled = false;
     setSearching(true);
+    setError(false);
     const timer = window.setTimeout(() => {
       void searchRoomMessages(orgId, roomId, q, 20)
         .then((res) => {
           if (cancelled) return;
           setHits(res.items ?? []);
+          setError(false);
           setDone(true);
         })
         .catch(() => {
           if (cancelled) return;
           setHits([]);
+          setError(true);
           setDone(true);
         })
         .finally(() => {
@@ -110,7 +116,16 @@ export function RoomSearchBar({
         {searching && (
           <p className="mt-1.5 mb-0 text-[11.5px] text-[var(--k-text-muted)]">{t("searching")}</p>
         )}
-        {!searching && done && hits.length === 0 && (
+        {!searching && error && (
+          <p
+            role="alert"
+            data-testid="room-search-error"
+            className="mt-1.5 mb-0 text-[11.5px] font-medium text-[var(--k-danger)]"
+          >
+            {t("searchFailed")}
+          </p>
+        )}
+        {!searching && !error && done && hits.length === 0 && (
           <p className="mt-1.5 mb-0 text-[11.5px] text-[var(--k-text-muted)]">
             {t("searchNoResults")}
           </p>
@@ -120,8 +135,8 @@ export function RoomSearchBar({
             data-testid="room-search-results"
             className="mt-2 max-h-48 space-y-1 overflow-y-auto p-0"
           >
-            {hits.map((hit) => (
-              <li key={hit.seq} className="list-none">
+            {hits.map((hit, idx) => (
+              <li key={`${hit.seq}-${idx}`} className="list-none">
                 <button
                   type="button"
                   onClick={() => onSelectHit(hit)}
@@ -142,6 +157,7 @@ export function RoomSearchBar({
               <span className="font-medium">{t("searchOutsideWindow")}</span>
               <button
                 type="button"
+                aria-label={t("dismiss")}
                 onClick={onClearOutsideHit}
                 className="text-[11px] text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
               >

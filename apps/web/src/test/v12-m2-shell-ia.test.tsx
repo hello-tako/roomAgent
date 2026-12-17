@@ -539,6 +539,7 @@ describe("V12 M2 T026 single shell, 7-item IA, popovers, shortcuts, and merged O
     await clickNode(userTrigger);
     expect(maybeTestId("workspace-switcher-menu")).toBeUndefined();
     const userPopover = byTestId("user-menu-popover");
+    expect(userPopover.attributes.role).toBe("group");
     expect(countThemeToggles()).toBe(1);
     const userMenuText = userPopover.text();
     expect(userMenuText).toContain("Profile");
@@ -616,15 +617,21 @@ describe("V12 M2 T026 single shell, 7-item IA, popovers, shortcuts, and merged O
       expect(dialogText).not.toContain(stale);
     }
 
-    const optionKbds = dialog!
-      .all()
-      .filter((n) => n.attributes.role === "option")
-      .flatMap((opt) =>
-        opt
-          .all()
-          .filter((n) => n.tagName === "kbd")
-          .map((k) => k.text()),
-      );
+    const options = dialog!.all().filter((n) => n.attributes.role === "option");
+    expect(options.length).toBeGreaterThan(0);
+    for (const opt of options) {
+      expect(opt.attributes.id).toMatch(/^palette-opt-\S+$/);
+      expect(opt.attributes.id).not.toMatch(/\s/);
+    }
+    const combobox = dialog!.all().find((n) => n.attributes.role === "combobox");
+    expect(combobox?.attributes["aria-activedescendant"]).toBe(options[0]!.attributes.id);
+
+    const optionKbds = options.flatMap((opt) =>
+      opt
+        .all()
+        .filter((n) => n.tagName === "kbd")
+        .map((k) => k.text()),
+    );
     expect(optionKbds).toEqual(["Alt+Shift+T"]);
 
     const addAgentBtn = dialog!
@@ -702,5 +709,45 @@ describe("V12 M2 T026 single shell, 7-item IA, popovers, shortcuts, and merged O
       await flushUi(14);
       expect(latestLocation, `redirect from ${from}`).toBe(expected);
     }
+  });
+
+  it("does not refetch OverviewPage data on locale switch and renders CatalogAgentIcon from avatar_key", async () => {
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const pathname = new URL(typeof input === "string" ? input : input.toString()).pathname;
+      if (pathname.endsWith("/rooms")) return jsonRes({ items: [ROOM_1], next_cursor: null });
+      if (pathname.endsWith("/employees")) {
+        return jsonRes({
+          items: [
+            {
+              id: "emp_muse",
+              display_name: "Personal Helper",
+              avatar_key: "muse",
+              status: "active",
+              created_at: "2026-12-01T00:00:00.000Z",
+              online: true,
+            },
+          ],
+          next_cursor: null,
+        });
+      }
+      if (pathname.endsWith("/tasks")) return jsonRes({ items: [], next_cursor: null });
+      if (pathname.endsWith("/approvals")) return jsonRes({ pending_workflows: [] });
+      if (pathname.endsWith("/notifications")) return jsonRes([]);
+      return jsonRes({ items: [] });
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    await renderLayout("/app/overview");
+    const callsBefore = fetchSpy.mock.calls.length;
+    const museSvg = host.container
+      .all()
+      .find((n) => n.tagName.toLowerCase() === "svg" && n.attributes["data-icon"] === "muse");
+    expect(museSvg).toBeDefined();
+
+    await act(async () => latestSetLocale!("vi"));
+    await flushUi(6);
+    await act(async () => latestSetLocale!("ja"));
+    await flushUi(6);
+    expect(fetchSpy.mock.calls.length).toBe(callsBefore);
   });
 });

@@ -115,6 +115,16 @@ function setupDomForLocale(locale: Locale, path = "/pricing") {
     title: "",
     querySelector: () => null,
   });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(JSON.stringify({ billing_enabled: true, pricing_public: true, plans: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    ),
+  );
   return host;
 }
 

@@ -543,15 +543,17 @@ export function OnboardingPage() {
             </div>
           )}
           {step === 4 && (
-            <dl className={S.dl}>
+            <dl className={roomId ? S.dl : S.dl.replace("sm:grid-cols-3", "sm:grid-cols-2")}>
               <div>
                 <dt className={C.muted}>{L("st1")}</dt>
                 <dd className={S.dd}>{ws.trim() || L("st1")}</dd>
               </div>
-              <div>
-                <dt className={C.muted}>{L("st2")}</dt>
-                <dd className={`${S.dd} font-mono`}>#{room.trim() || ROOMS[purpose][0]}</dd>
-              </div>
+              {roomId && (
+                <div>
+                  <dt className={C.muted}>{L("st2")}</dt>
+                  <dd className={`${S.dd} font-mono`}>#{room.trim() || ROOMS[purpose][0]}</dd>
+                </div>
+              )}
               <div>
                 <dt className={C.muted}>{L("ag")}</dt>
                 <dd data-ok={hasAg} className={S.ok}>

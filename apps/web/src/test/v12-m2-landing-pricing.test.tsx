@@ -164,7 +164,8 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const FORBIDDEN_DEMO_RE = /V10 LIVE|Tarjan SCC|RFC 9449|1\.4M|\bocsf\b|Hyperion|raw[_]token|JOIN-94/i;
+const FORBIDDEN_DEMO_RE =
+  /V10 LIVE|Tarjan SCC|RFC 9449|1\.4M|\bocsf\b|Hyperion|raw[_]token|JOIN-94/i;
 
 describe("v12 M2 T032: Landing & Pricing repositioning", () => {
   it.each([
@@ -504,5 +505,175 @@ describe("v12 M2 T032: Landing & Pricing repositioning", () => {
     expect(indexHtml).toContain('<script src="/theme-init.js"></script>');
     expect(indexHtml).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
     expect(host.container).toBeDefined();
+  });
+
+  it("shares PricingCards (<= 350 LOC, zero hardcoded colors), drives Team seat stepper (2..200), and passes ?plan=team_yearly&seats=3", async () => {
+    const cardsSrc = readFileSync(
+      resolve(ROOT_DIR, "apps/web/src/landing/PricingCards.tsx"),
+      "utf8",
+    );
+    const loc = cardsSrc.endsWith("\n")
+      ? cardsSrc.split("\n").length - 1
+      : cardsSrc.split("\n").length;
+    expect(loc).toBeLessThanOrEqual(350);
+    expect(cardsSrc).not.toMatch(
+      /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b|\b(?:rgba?|hsla?)\s*\(/,
+    );
+    expect(
+      readFileSync(resolve(ROOT_DIR, "apps/web/src/landing/HomeBelowFold.tsx"), "utf8"),
+    ).toContain("PricingCards");
+    expect(
+      readFileSync(resolve(ROOT_DIR, "apps/web/src/landing/SatellitePages.tsx"), "utf8"),
+    ).toContain("PricingCards");
+
+    for (const [locale, expectedTwo, expectedThree] of [
+      ["en", "2 seats × $200/yr = $400/yr", "3 seats × $200/yr = $600/yr"],
+      ["vi", "2 seat × $200/năm = $400/năm", "3 seat × $200/năm = $600/năm"],
+      ["ja", "2シート × $200/年 = $400/年", "3シート × $200/年 = $600/年"],
+    ] as const) {
+      if (activeHost) {
+        await act(async () => {
+          activeHost?.root.unmount();
+        });
+      }
+      const host = setupDom(locale, "/pricing");
+      await renderView(
+        <MemoryRouter initialEntries={["/pricing?ref=ally_3"]}>
+          <I18nProvider>
+            <Routes>
+              <Route path="/pricing" element={<PricingPage />} />
+              <Route path="*" element={<LocationProbe />} />
+            </Routes>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+
+      expect(byTestId(host.container, "pricing-team-seat-count").text()).toBe("2");
+      expect(byTestId(host.container, "pricing-team-seat-dec").attributes).toHaveProperty(
+        "disabled",
+      );
+      expect(byTestId(host.container, "pricing-team-seat-total").text()).toBe(expectedTwo);
+
+      await clickNode(host.container, byTestId(host.container, "pricing-team-seat-inc"));
+      expect(byTestId(host.container, "pricing-team-seat-count").text()).toBe("3");
+      expect(byTestId(host.container, "pricing-team-seat-dec").attributes).not.toHaveProperty(
+        "disabled",
+      );
+      expect(byTestId(host.container, "pricing-team-seat-total").text()).toBe(expectedThree);
+
+      await clickNode(host.container, byTestId(host.container, "pricing-cta-team"));
+      expect(byTestId(host.container, "loc-probe").text()).toBe(
+        "/app/signup?plan=team_yearly&seats=3&ref=ally_3",
+      );
+    }
+
+    // HomeBelowFold shares the same stepper and passes seats=3 on monthly toggle + localizes sr-only status.
+    if (activeHost) {
+      await act(async () => {
+        activeHost?.root.unmount();
+      });
+    }
+    const jaHome = setupDom("ja", "/");
+    await renderView(
+      <MemoryRouter initialEntries={["/"]}>
+        <I18nProvider>
+          <Routes>
+            <Route path="/" element={<HomeBelowFold />} />
+            <Route path="*" element={<LocationProbe />} />
+          </Routes>
+        </I18nProvider>
+      </MemoryRouter>,
+    );
+    const status = jaHome.container.all().find((n) => n.attributes.role === "status");
+    expect(status?.text()).toContain("年払い");
+    expect(status?.text()).toContain("$80/年");
+    const monthlyBtn = jaHome.container
+      .all()
+      .find((n) => n.tagName === "button" && n.text().startsWith("月払い"))!;
+    await clickNode(jaHome.container, monthlyBtn);
+    await clickNode(jaHome.container, byTestId(jaHome.container, "pricing-team-seat-inc"));
+    expect(byTestId(jaHome.container, "pricing-team-seat-total").text()).toBe(
+      "3シート × $20/月 = $60/月",
+    );
+    await clickNode(jaHome.container, byTestId(jaHome.container, "pricing-cta-team"));
+    expect(byTestId(jaHome.container, "loc-probe").text()).toBe(
+      "/app/signup?plan=team_monthly&seats=3",
+    );
+  });
+
+  it("checks GET /billing/plans on mount for PRICING_PUBLIC and fails gracefully on network errors", async () => {
+    const cases: Array<{
+      label: string;
+      handler: () => Promise<Response>;
+      expectPrivate: boolean;
+    }> = [
+      {
+        label: "200 pricing_public=false",
+        handler: async () =>
+          new Response(JSON.stringify({ pricing_public: false, plans: [] }), { status: 200 }),
+        expectPrivate: true,
+      },
+      {
+        label: "403 PRICING_PRIVATE",
+        handler: async () =>
+          new Response(JSON.stringify({ code: "PRICING_PRIVATE" }), { status: 403 }),
+        expectPrivate: true,
+      },
+      {
+        label: "404 disabled feature code",
+        handler: async () =>
+          new Response(JSON.stringify({ error: { code: "FEATURE_DISABLED" } }), { status: 404 }),
+        expectPrivate: true,
+      },
+      {
+        label: "network failure",
+        handler: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+        expectPrivate: false,
+      },
+    ];
+
+    for (const c of cases) {
+      if (activeHost) {
+        await act(async () => {
+          activeHost?.root.unmount();
+        });
+      }
+      const host = setupDom("en", "/pricing");
+      let capturedSignal: AbortSignal | undefined;
+      const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return c.handler();
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      await renderView(
+        <MemoryRouter initialEntries={["/pricing"]}>
+          <I18nProvider>
+            <PricingPage />
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+
+      expect(fetchMock, c.label).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0]?.[0]), c.label).toMatch(/\/billing\/plans$/);
+      const notice = host.container
+        .all()
+        .find((n) => n.attributes["data-testid"] === "pricing-private-notice");
+      const proCard = host.container
+        .all()
+        .find((n) => n.attributes["data-testid"] === "pricing-card-pro");
+      if (c.expectPrivate) {
+        expect(notice, c.label).toBeDefined();
+        expect(notice?.text(), c.label).toContain("invitation");
+        expect(proCard, c.label).toBeUndefined();
+        byTestId(host.container, "pricing-contact-sales-btn");
+      } else {
+        expect(notice, c.label).toBeUndefined();
+        expect(proCard, c.label).toBeDefined();
+      }
+      expect(capturedSignal?.aborted, c.label).toBe(false);
+    }
   });
 });

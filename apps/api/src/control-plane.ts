@@ -51,6 +51,7 @@ import {
   storeFixtureReplay,
 } from "./product-fixture";
 import { dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
+import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { limitedBody } from "./platform-control";
 import { registerV9GlassBoxRoutes } from "./v9-glassbox-route";
 import { provisionStarterAgentBinding, registerV9StarterAgentRoutes } from "./v9-starter-agent";
@@ -135,6 +136,7 @@ type GitHubClientFactory = (env: GitHubAppEnvironment) => GitHubClient;
 
 const KEY = /^[A-Za-z0-9_-]{8,80}$/;
 const MAX_BODY = 16_384;
+const MAX_EMPLOYEE_PATCH_BODY = 32_768;
 const BATCH_IN_CHUNK = 80;
 const AGENT_KINDS = new Set(["personal", "coding", "byok", "starter", "bridge", "custom"]);
 const MODERATION_MODES = new Set(["auto", "approve_before_post", "read_only"]);
@@ -368,8 +370,8 @@ async function summary(c: Ctx): Promise<Response> {
   const counts = await c.env.DB.prepare(
     `SELECT
        (SELECT COUNT(*) FROM rooms WHERE org_id = ? AND status = 'active') AS rooms,
-       (SELECT COUNT(*) FROM employees WHERE org_id = ?) AS employees,
-       (SELECT COUNT(*) FROM employees WHERE org_id = ? AND status = 'suspended') AS suspended,
+       (SELECT COUNT(*) FROM employees WHERE org_id = ? AND display_name != '[deleted]') AS employees,
+       (SELECT COUNT(*) FROM employees WHERE org_id = ? AND status = 'suspended' AND display_name != '[deleted]') AS suspended,
        (SELECT COUNT(*) FROM runtime_sessions WHERE org_id = ? AND revoked_at IS NULL AND expires_at > ?) AS online,
        (SELECT COUNT(*) FROM tasks WHERE org_id = ? AND state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED')) AS active_tasks,
        (SELECT COUNT(*) FROM tasks WHERE org_id = ? AND state = 'REVIEW') AS review_tasks,
@@ -461,7 +463,7 @@ function formatEmployeeMetadata(
   viewerUserId: string,
   viewerIsAdmin: boolean,
 ) {
-  const canSeeEmail =
+  const canSeePrivate =
     viewerIsAdmin || (row.owner_user_id !== null && row.owner_user_id === viewerUserId);
   return {
     agent_kind: row.agent_kind ?? "custom",
@@ -471,9 +473,9 @@ function formatEmployeeMetadata(
     owner_user_id: row.owner_user_id ?? null,
     is_guest: row.is_guest === 1,
     moderation_mode: row.moderation_mode ?? "auto",
-    ...(canSeeEmail ? { verified_email: row.verified_email ?? null } : {}),
+    ...(canSeePrivate ? { verified_email: row.verified_email ?? null } : {}),
     description: row.description ?? null,
-    system_prompt: row.system_prompt ?? null,
+    system_prompt: canSeePrivate ? (row.system_prompt ?? null) : null,
   };
 }
 
@@ -711,7 +713,6 @@ async function updateEmployee(c: Ctx): Promise<Response> {
     }
     const forbidden =
       principal.reason === "CSRF_INVALID" ||
-      principal.reason === "TOTP_REQUIRED" ||
       principal.reason === "NO_SCOPE" ||
       principal.reason === "NO_PERMISSION" ||
       principal.reason === "SUSPENDED_AGENT_DENY";
@@ -719,7 +720,11 @@ async function updateEmployee(c: Ctx): Promise<Response> {
       c,
       forbidden ? 403 : 401,
       principal.reason || "SESSION_INVALID",
-      forbidden ? "Request was rejected." : "Session is not valid.",
+      principal.reason === "TOTP_REQUIRED"
+        ? "Two-factor TOTP verification is required for this session."
+        : forbidden
+          ? "Request was rejected."
+          : "Session is not valid.",
     );
   }
   if (principal.actorType !== "human") {
@@ -746,12 +751,12 @@ async function updateEmployee(c: Ctx): Promise<Response> {
   }
   let raw: string | null;
   try {
-    raw = await limitedBody(c.req.raw, MAX_BODY);
+    raw = await limitedBody(c.req.raw, MAX_EMPLOYEE_PATCH_BODY);
   } catch {
     return jsonError(c, 400, "INVALID_INPUT", "Request body is not valid.");
   }
   if (raw === null) {
-    return jsonError(c, 413, "PAYLOAD_TOO_LARGE", "Request body exceeds 16 KiB limit.");
+    return jsonError(c, 413, "PAYLOAD_TOO_LARGE", "Request body exceeds 32 KiB limit.");
   }
   let parsed: unknown;
   try {
@@ -783,7 +788,7 @@ async function updateEmployee(c: Ctx): Promise<Response> {
     }
     try {
       const cleaned = assertName(record.display_name);
-      if (cleaned === "[deleted]") {
+      if (cleaned.trim().toLowerCase() === "[deleted]") {
         return jsonError(c, 400, "INVALID_INPUT", "display_name is reserved.");
       }
       sets.push("display_name = ?");
@@ -842,21 +847,14 @@ async function updateEmployee(c: Ctx): Promise<Response> {
   const now = new Date().toISOString();
   sets.push("updated_at = ?");
   binds.push(now, orgId, employeeId);
-  const updated = await c.env.DB.prepare(
-    `UPDATE employees SET ${sets.join(", ")} WHERE org_id = ? AND id = ? AND display_name != '[deleted]'`,
+  const row = await c.env.DB.prepare(
+    `UPDATE employees SET ${sets.join(", ")}
+     WHERE org_id = ? AND id = ? AND display_name != '[deleted]'
+     RETURNING id, display_name, status, created_at, updated_at,
+               agent_kind, client_kind, template_id, avatar_key, owner_user_id,
+               is_guest, moderation_mode, verified_email, description, system_prompt`,
   )
     .bind(...binds)
-    .run();
-  if ((updated.meta.changes ?? 0) !== 1) {
-    return jsonError(c, 404, "NOT_FOUND", "Employee was not found.");
-  }
-  const row = await c.env.DB.prepare(
-    `SELECT id, display_name, status, created_at, updated_at,
-            agent_kind, client_kind, template_id, avatar_key, owner_user_id,
-            is_guest, moderation_mode, verified_email, description, system_prompt
-     FROM employees WHERE org_id = ? AND id = ?`,
-  )
-    .bind(orgId, employeeId)
     .first<
       EmployeeMetadataRow & {
         id: string;
@@ -869,6 +867,16 @@ async function updateEmployee(c: Ctx): Promise<Response> {
   if (!row) {
     return jsonError(c, 404, "NOT_FOUND", "Employee was not found.");
   }
+  await recordSensitiveAuditIfEnabled(c.env, {
+    orgId,
+    category: "role.change",
+    action: "employee.updated",
+    actorType: "human",
+    actorId: principal.actorId,
+    targetType: "employee",
+    targetId: employeeId,
+    metadata: { updated_fields: [...keys].sort() },
+  });
   return c.json({
     id: row.id,
     display_name: row.display_name,
@@ -930,7 +938,7 @@ async function createEmployee(c: Ctx): Promise<Response> {
     try {
       if (
         typeof body.value.display_name === "string" &&
-        assertName(body.value.display_name) === "[deleted]"
+        assertName(body.value.display_name).trim().toLowerCase() === "[deleted]"
       ) {
         return failure(400, "INVALID_INPUT", "display_name is reserved.");
       }
@@ -987,7 +995,6 @@ async function deleteEmployee(c: Ctx): Promise<Response> {
     }
     const forbidden =
       principal.reason === "CSRF_INVALID" ||
-      principal.reason === "TOTP_REQUIRED" ||
       principal.reason === "NO_SCOPE" ||
       principal.reason === "NO_PERMISSION" ||
       principal.reason === "SUSPENDED_AGENT_DENY";
@@ -995,7 +1002,11 @@ async function deleteEmployee(c: Ctx): Promise<Response> {
       c,
       forbidden ? 403 : 401,
       principal.reason || "SESSION_INVALID",
-      forbidden ? "Request was rejected." : "Session is not valid.",
+      principal.reason === "TOTP_REQUIRED"
+        ? "Two-factor TOTP verification is required for this session."
+        : forbidden
+          ? "Request was rejected."
+          : "Session is not valid.",
     );
   }
   if (principal.actorType !== "human") {
@@ -1028,7 +1039,9 @@ async function deleteEmployee(c: Ctx): Promise<Response> {
   }
   await closeEmployeeSockets(c.env, orgId, employeeId, "SUSPENDED_AGENT_DENY");
   const now = new Date().toISOString();
-  await c.env.DB.batch([
+  // Note: agent_directory_profiles (0060) is org-scoped and has no employee_id column.
+  // v10_acp_sessions (0127) keys actors via (actor_type, actor_id) rather than employee_id.
+  const deleteBatch = [
     c.env.DB.prepare(
       `UPDATE room_memberships SET status = 'left', left_at = COALESCE(left_at, ?)
        WHERE org_id = ? AND employee_id = ? AND status = 'active'`,
@@ -1066,6 +1079,32 @@ async function deleteEmployee(c: Ctx): Promise<Response> {
     c.env.DB.prepare(
       `DELETE FROM v11_pair_claims WHERE org_id = ? AND approved_employee_id = ?`,
     ).bind(orgId, employeeId),
+    c.env.DB.prepare(`DELETE FROM chat_app_bridges WHERE org_id = ? AND employee_id = ?`).bind(
+      orgId,
+      employeeId,
+    ),
+    c.env.DB.prepare(`DELETE FROM w5_chat_connectors WHERE org_id = ? AND employee_id = ?`).bind(
+      orgId,
+      employeeId,
+    ),
+    c.env.DB.prepare(
+      `DELETE FROM v9_starter_agent_bindings WHERE org_id = ? AND employee_id = ?`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(
+      `DELETE FROM room_roles WHERE org_id = ? AND actor_type = 'employee' AND actor_id = ?`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(
+      `UPDATE mcp_oauth_grants SET status = 'denied'
+       WHERE org_id = ? AND actor_type = 'employee' AND actor_id = ? AND status IN ('pending', 'approved')`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(
+      `UPDATE v9_ephemeral_task_tokens SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?)
+       WHERE org_id = ? AND employee_id = ? AND status = 'active'`,
+    ).bind(now, orgId, employeeId),
+    c.env.DB.prepare(
+      `UPDATE v10_acp_sessions SET status = 'closed', updated_at = ?
+       WHERE org_id = ? AND actor_type = 'employee' AND actor_id = ? AND status = 'active'`,
+    ).bind(now, orgId, employeeId),
     c.env.DB.prepare(
       `UPDATE employees
        SET status = 'suspended',
@@ -1075,10 +1114,14 @@ async function deleteEmployee(c: Ctx): Promise<Response> {
            system_prompt = NULL,
            avatar_key = NULL,
            updated_at = ?
-       WHERE org_id = ? AND id = ?`,
+       WHERE org_id = ? AND id = ? AND display_name != '[deleted]'`,
     ).bind(now, orgId, employeeId),
-  ]);
-  const { recordSensitiveAuditIfEnabled } = await import("./w1-audit-log");
+  ];
+  const batchResults = await c.env.DB.batch(deleteBatch);
+  const employeeUpdateResult = batchResults[deleteBatch.length - 1];
+  if ((employeeUpdateResult?.meta?.changes ?? 0) !== 1) {
+    return jsonError(c, 404, "NOT_FOUND", "Employee was not found.");
+  }
   await recordSensitiveAuditIfEnabled(c.env, {
     orgId,
     category: "privacy.delete",
@@ -2071,18 +2114,28 @@ async function hydrateTaskIncludes(
             const ph = chunk.map(() => "?").join(", ");
             return db
               .prepare(
-                `SELECT a.id, a.task_id, a.canonical_version, a.creator_type, a.creator_id,
-                        v.sha256, v.media_type, v.size, v.filename,
-                        g.repo_full_name AS github_repo_full_name, g.pr_number AS github_pr_number,
-                        g.head_sha AS github_head_sha, g.ci_state AS github_ci_state,
-                        g.review_state AS github_review_state, g.mergeable AS github_mergeable,
-                        g.lease_check AS github_lease_check, g.violation_paths_json AS github_violation_paths_json
-                 FROM artifacts a
-                 JOIN artifact_versions v
-                   ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
-                 LEFT JOIN artifact_github_state g ON g.artifact_id = a.id
-                 WHERE a.org_id = ? AND a.task_id IN (${ph})
-                 ORDER BY a.id ASC`,
+                `SELECT id, task_id, canonical_version, creator_type, creator_id,
+                        sha256, media_type, size, filename,
+                        github_repo_full_name, github_pr_number,
+                        github_head_sha, github_ci_state,
+                        github_review_state, github_mergeable,
+                        github_lease_check, github_violation_paths_json
+                 FROM (
+                   SELECT a.id, a.task_id, a.canonical_version, a.creator_type, a.creator_id,
+                          v.sha256, v.media_type, v.size, v.filename,
+                          g.repo_full_name AS github_repo_full_name, g.pr_number AS github_pr_number,
+                          g.head_sha AS github_head_sha, g.ci_state AS github_ci_state,
+                          g.review_state AS github_review_state, g.mergeable AS github_mergeable,
+                          g.lease_check AS github_lease_check, g.violation_paths_json AS github_violation_paths_json,
+                          ROW_NUMBER() OVER (PARTITION BY a.task_id ORDER BY a.id ASC) AS rn
+                   FROM artifacts a
+                   JOIN artifact_versions v
+                     ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
+                   LEFT JOIN artifact_github_state g ON g.artifact_id = a.id
+                   WHERE a.org_id = ? AND a.task_id IN (${ph})
+                 )
+                 WHERE rn <= 50
+                 ORDER BY task_id ASC, rn ASC`,
               )
               .bind(orgId, ...chunk)
               .all<Record<string, string | number | null>>();
@@ -2095,12 +2148,18 @@ async function hydrateTaskIncludes(
             const ph = chunk.map(() => "?").join(", ");
             return db
               .prepare(
-                `SELECT a.task_id, ap.id, ap.artifact_id, ap.artifact_version, ap.kind,
-                        ap.actor_type, ap.actor_id, ap.decision, ap.reason, ap.created_at
-                 FROM approvals ap
-                 JOIN artifacts a ON a.org_id = ap.org_id AND a.id = ap.artifact_id
-                 WHERE ap.org_id = ? AND a.task_id IN (${ph})
-                 ORDER BY ap.created_at ASC`,
+                `SELECT task_id, id, artifact_id, artifact_version, kind,
+                        actor_type, actor_id, decision, reason, created_at
+                 FROM (
+                   SELECT a.task_id, ap.id, ap.artifact_id, ap.artifact_version, ap.kind,
+                          ap.actor_type, ap.actor_id, ap.decision, ap.reason, ap.created_at,
+                          ROW_NUMBER() OVER (PARTITION BY a.task_id ORDER BY ap.created_at ASC, ap.id ASC) AS rn
+                   FROM approvals ap
+                   JOIN artifacts a ON a.org_id = ap.org_id AND a.id = ap.artifact_id
+                   WHERE ap.org_id = ? AND a.task_id IN (${ph})
+                 )
+                 WHERE rn <= 50
+                 ORDER BY task_id ASC, rn ASC`,
               )
               .bind(orgId, ...chunk)
               .all<Record<string, string | number | null>>();
@@ -2114,8 +2173,13 @@ async function hydrateTaskIncludes(
             return db
               .prepare(
                 `SELECT task_id, room_id, work_kind
-                 FROM task_plan_nodes
-                 WHERE org_id = ? AND task_id IN (${ph})`,
+                 FROM (
+                   SELECT task_id, room_id, work_kind,
+                          ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY room_id ASC, plan_id ASC) AS rn
+                   FROM task_plan_nodes
+                   WHERE org_id = ? AND task_id IN (${ph})
+                 )
+                 WHERE rn <= 20`,
               )
               .bind(orgId, ...chunk)
               .all<{ task_id: string; room_id: string; work_kind: WorkKind | null }>();
@@ -2165,13 +2229,18 @@ async function hydrateTaskIncludes(
         const ph = chunk.map(() => "?").join(", ");
         return db
           .prepare(
-            `SELECT task_id, room_id, artifact_id, artifact_version AS version, sha256, kind,
-                    CASE WHEN approved_by IS NULL THEN 'pending' ELSE 'approved' END AS approval
-             FROM typed_task_handoffs
-             WHERE org_id = ? AND task_id IN (${ph})
-             ORDER BY task_version DESC`,
+            `SELECT task_id, room_id, artifact_id, version, sha256, kind, approval
+             FROM (
+               SELECT task_id, room_id, artifact_id, artifact_version AS version, sha256, kind,
+                      CASE WHEN approved_by IS NULL THEN 'pending' ELSE 'approved' END AS approval,
+                      ROW_NUMBER() OVER (PARTITION BY task_id, room_id ORDER BY task_version DESC) AS rn
+               FROM typed_task_handoffs
+               WHERE org_id = ? AND task_id IN (${ph})
+             )
+             WHERE rn = 1
+             LIMIT ?`,
           )
-          .bind(orgId, ...chunk)
+          .bind(orgId, ...chunk, chunk.length * 50)
           .all<Record<string, string | number | null>>();
       }),
     );
@@ -2691,9 +2760,11 @@ async function leases(c: Ctx): Promise<Response> {
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     "room.read",
+    c.req.raw,
   );
   if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {
-    const status = principal.reason === "SESSION_INVALID" ? 401 : 403;
+    const status =
+      principal.reason === "SESSION_INVALID" || principal.reason === "TOTP_REQUIRED" ? 401 : 403;
     return jsonError(c, status, principal.reason, "Request was rejected.");
   }
   const roomId = c.req.query("room_id");
@@ -3309,18 +3380,25 @@ async function requireManagerActor(
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     "organization.policy.manage",
+    c.req.raw,
   );
   if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {
+    if (principal.reason === "SESSION_INVALID" || principal.reason === "TOTP_REQUIRED") {
+      return {
+        ok: false,
+        response: jsonError(
+          c,
+          401,
+          principal.reason,
+          principal.reason === "TOTP_REQUIRED"
+            ? "Two-factor TOTP verification is required for this session."
+            : "Session is not valid.",
+        ),
+      };
+    }
     return {
       ok: false,
-      response: jsonError(
-        c,
-        principal.reason === "SESSION_INVALID" ? 401 : 403,
-        principal.reason === "SESSION_INVALID" ? "SESSION_INVALID" : "FORBIDDEN",
-        principal.reason === "SESSION_INVALID"
-          ? "Session is not valid."
-          : "Manager access is required.",
-      ),
+      response: jsonError(c, 403, "FORBIDDEN", "Manager access is required."),
     };
   }
   if (principal.actorType === "human" && isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
