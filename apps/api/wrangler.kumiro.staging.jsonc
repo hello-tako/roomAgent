@@ -8,6 +8,7 @@
   "compatibility_date": "2026-10-08",
   "workers_dev": false,
   "preview_urls": false,
+  // TODO(H1): Keep true until all live Cloudflare dashboard vars for kumiro-staging are mirrored in git.
   "keep_vars": true,
   "routes": [{ "pattern": "api-staging.kumiro.dev", "custom_domain": true }],
   "vars": {
@@ -17,6 +18,8 @@
     "ADMIN_ORIGIN": "https://admin-staging.kumiro.dev",
     "LANDING_ORIGIN": "https://staging.kumiro.dev",
     "CORS_ORIGINS": "https://console-staging.kumiro.dev,https://admin-staging.kumiro.dev",
+    "KUMIRO_FIRST_OWNER": "disabled",
+    "PLATFORM_BREAK_GLASS": "disabled",
     "OBSERVABILITY_LOGS": "enabled",
     "V7_GATEWAY_ENABLED": "1",
     "W1_OBSERVABILITY_ADMIN_ENABLED": "1",

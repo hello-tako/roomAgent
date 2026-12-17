@@ -7,6 +7,7 @@ type GuardContext = Context<{ Bindings: Env; Variables: { requestId: string } }>
 export type OriginDecision = "absent" | "match" | "reject";
 
 const LOOPBACK_ORIGINS = new Set(["http://127.0.0.1:5173", "http://localhost:5173"]);
+const API_LOOPBACK_ORIGINS = new Set(["http://127.0.0.1:8787", "http://localhost:8787"]);
 
 const PUBLIC_DISCOVERY_PATHS = new Set([
   "/.well-known/oauth-protected-resource",
@@ -82,6 +83,20 @@ export function configuredOrigin(env: Env): string | null {
   return null;
 }
 
+export function configuredApiOrigin(env: Env): string | null {
+  const value = (env as unknown as { API_ORIGIN?: unknown }).API_ORIGIN;
+  if (typeof value !== "string" || value.length > 200) {
+    return null;
+  }
+  if (API_LOOPBACK_ORIGINS.has(value)) {
+    return value;
+  }
+  if (/^https:\/\/[a-z0-9.-]+$/.test(value) && isValidPublicBrowserOrigin(value)) {
+    return value;
+  }
+  return null;
+}
+
 function isPublicLandingReadPath(path: string): boolean {
   return (
     path === "/v1/status/public" ||
@@ -90,12 +105,16 @@ function isPublicLandingReadPath(path: string): boolean {
   );
 }
 
+// Per-surface origin vars (WEB_ORIGIN, ADMIN_ORIGIN, LANDING_ORIGIN, plus API_ORIGIN for
+// same-origin API requests) are the sole CORS allowlist; legacy CORS_ORIGINS is intentionally not
+// consulted as a flat list so console/admin/landing isolation cannot be weakened across routes.
 export function originDecision(c: GuardContext): OriginDecision {
   const origin = c.req.header("origin");
   if (!origin) {
     return "absent";
   }
   const vars = c.env as Env & { LANDING_ORIGIN?: string; ADMIN_ORIGIN?: string };
+  const apiOrigin = configuredApiOrigin(c.env);
   const path = c.req.path;
   if (PUBLIC_DISCOVERY_PATHS.has(path) && (c.req.method === "GET" || c.req.method === "OPTIONS")) {
     return isValidPublicBrowserOrigin(origin) ? "match" : "reject";
@@ -110,7 +129,8 @@ export function originDecision(c: GuardContext): OriginDecision {
       (typeof vars.LANDING_ORIGIN === "string" &&
         vars.LANDING_ORIGIN.length > 0 &&
         origin === vars.LANDING_ORIGIN) ||
-      (webOrigin !== null && origin === webOrigin)
+      (webOrigin !== null && origin === webOrigin) ||
+      (apiOrigin !== null && origin === apiOrigin)
     ) {
       return "match";
     }
@@ -124,7 +144,8 @@ export function originDecision(c: GuardContext): OriginDecision {
         typeof vars.LANDING_ORIGIN === "string" &&
         vars.LANDING_ORIGIN.length > 0 &&
         origin === vars.LANDING_ORIGIN) ||
-      (webOrigin !== null && origin === webOrigin)
+      (webOrigin !== null && origin === webOrigin) ||
+      (apiOrigin !== null && origin === apiOrigin)
     ) {
       return "match";
     }
@@ -136,19 +157,35 @@ export function originDecision(c: GuardContext): OriginDecision {
       (typeof vars.LANDING_ORIGIN === "string" &&
         vars.LANDING_ORIGIN.length > 0 &&
         origin === vars.LANDING_ORIGIN) ||
-      (webOrigin !== null && origin === webOrigin)
+      (webOrigin !== null && origin === webOrigin) ||
+      (apiOrigin !== null && origin === apiOrigin)
     ) {
       return "match";
     }
     return "reject";
   }
-  const allowed =
-    path === "/public/waitlist"
-      ? vars.LANDING_ORIGIN
-      : path === "/admin" || path.startsWith("/admin/")
-        ? vars.ADMIN_ORIGIN
-        : configuredOrigin(c.env);
-  return allowed !== null && origin === allowed ? "match" : "reject";
+  if (path === "/public/waitlist") {
+    return typeof vars.LANDING_ORIGIN === "string" &&
+      vars.LANDING_ORIGIN.length > 0 &&
+      origin === vars.LANDING_ORIGIN
+      ? "match"
+      : "reject";
+  }
+  if (path === "/admin" || path.startsWith("/admin/")) {
+    return typeof vars.ADMIN_ORIGIN === "string" &&
+      vars.ADMIN_ORIGIN.length > 0 &&
+      origin === vars.ADMIN_ORIGIN
+      ? "match"
+      : "reject";
+  }
+  const webOrigin = configuredOrigin(c.env);
+  if (
+    (webOrigin !== null && origin === webOrigin) ||
+    (apiOrigin !== null && origin === apiOrigin)
+  ) {
+    return "match";
+  }
+  return "reject";
 }
 
 export function securityHeaders(c: GuardContext): void {
@@ -173,7 +210,29 @@ export function securityHeaders(c: GuardContext): void {
   c.header("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
 }
 
+function appendVary(c: GuardContext, values: readonly string[]): void {
+  const existingVary = c.finalized ? (c.res.headers.get("vary") ?? "") : "";
+  const seenVary = new Set(
+    existingVary
+      .split(",")
+      .map((v) => v.trim().toLowerCase())
+      .filter((v) => v.length > 0),
+  );
+  for (const value of values) {
+    const lower = value.toLowerCase();
+    if (!seenVary.has(lower)) {
+      seenVary.add(lower);
+      c.header("vary", value, { append: true });
+    }
+  }
+}
+
 export function applyCors(c: GuardContext, decision: OriginDecision): Response | undefined {
+  const varyValues =
+    c.req.method === "OPTIONS"
+      ? ["Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"]
+      : ["Origin"];
+  appendVary(c, varyValues);
   if (decision !== "match") {
     return c.body(null, 403);
   }
@@ -185,24 +244,6 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
     vars.LANDING_ORIGIN.length > 0 &&
     origin === vars.LANDING_ORIGIN;
   c.header("access-control-allow-origin", origin);
-  const varyValues =
-    c.req.method === "OPTIONS"
-      ? ["Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"]
-      : ["Origin"];
-  const existingVary = c.finalized ? (c.res.headers.get("vary") ?? "") : "";
-  const seenVary = new Set(
-    existingVary
-      .split(",")
-      .map((v) => v.trim().toLowerCase())
-      .filter((v) => v.length > 0),
-  );
-  for (const value of varyValues) {
-    const lower = value.toLowerCase();
-    if (!seenVary.has(lower)) {
-      seenVary.add(lower);
-      c.header("vary", value, { append: true });
-    }
-  }
   if (
     c.req.path !== "/public/waitlist" &&
     !isPublicLandingReadPath(c.req.path) &&
@@ -215,12 +256,12 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   }
   c.header(
     "access-control-allow-headers",
-    "authorization, dpop, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion, x-mcp-subscription-id",
+    "authorization, dpop, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion, x-mcp-subscription-id, x-d1-bookmark",
   );
   c.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   c.header(
     "access-control-expose-headers",
-    "content-disposition, x-checksum-sha256, x-request-id, retry-after, x-ratelimit-limit, x-ratelimit-remaining, mcp-session-id, www-authenticate",
+    "content-disposition, x-checksum-sha256, x-request-id, retry-after, x-ratelimit-limit, x-ratelimit-remaining, mcp-session-id, www-authenticate, x-d1-bookmark",
   );
   c.header("access-control-max-age", "600");
   if (c.req.method === "OPTIONS") {
@@ -256,14 +297,10 @@ export function buildSurfaceCsp(surface: SecuritySurface, env?: Env): string {
     if (webOrigin) {
       connectSources.push(webOrigin);
     }
-    const vars = env as Env & {
-      API_ORIGIN?: unknown;
-      LANDING_ORIGIN?: unknown;
-      ADMIN_ORIGIN?: unknown;
-    };
-    if (typeof vars.API_ORIGIN === "string" && /^https:\/\/[a-z0-9.-]+$/.test(vars.API_ORIGIN)) {
-      connectSources.push(vars.API_ORIGIN);
-      connectSources.push(vars.API_ORIGIN.replace(/^https:/, "wss:"));
+    const apiOrigin = configuredApiOrigin(env);
+    if (apiOrigin) {
+      connectSources.push(apiOrigin);
+      connectSources.push(apiOrigin.replace(/^http(s?):/, "ws$1:"));
     }
   }
 

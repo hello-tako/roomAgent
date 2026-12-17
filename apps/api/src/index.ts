@@ -125,6 +125,7 @@ app.use("*", async (c, next) => {
   }
   const origin = originDecision(c);
   if (origin === "reject") {
+    c.header("vary", "Origin", { append: true });
     return c.json(
       {
         error: {
@@ -148,11 +149,15 @@ app.use("*", async (c, next) => {
     const cfg = accessConfig(c.env),
       assertion = c.req.header("cf-access-jwt-assertion");
     const oauthOnly = !cfg && (c.env as Env & { OAUTH_ENABLED?: string }).OAUTH_ENABLED === "1";
-    if (!oauthOnly && (!cfg || !assertion || !(await verifyApplicationAccess(assertion, cfg))))
+    if (!oauthOnly && (!cfg || !assertion || !(await verifyApplicationAccess(assertion, cfg)))) {
+      if (origin === "match") {
+        applyCors(c, origin);
+      }
       return c.json(
         { error: { code: "ACCESS_REQUIRED", message: "Valid application access is required." } },
         401,
       );
+    }
   }
   const identityPath = /^\/orgs\/(org_[a-f0-9]{32})(?:\/|$)/.exec(c.req.path);
   if (identityPath?.[1]) {
@@ -165,6 +170,9 @@ app.use("*", async (c, next) => {
       (!flags.memory && /\/memory(?:\/|$)/.test(path)) ||
       (!flags.dag && /\/(graph|unblock|cancel-subtree)$/.test(path))
     ) {
+      if (origin === "match") {
+        applyCors(c, origin);
+      }
       return c.json(
         {
           error: {
@@ -203,14 +211,16 @@ app.use("*", async (c, next) => {
       durationMs,
       orgId: tenantId,
     });
-    await recordObservabilityBucket(c.env, {
-      routeGroup: routeGroup(reqPath),
-      status: resStatus,
-      durationMs,
-      doBusy: resStatus === 503 || resStatus === 423,
-      method: reqMethod,
-      tenantHash,
-    });
+    if (!((reqPath === "/health" || reqPath === "/healthz") && resStatus === 429)) {
+      await recordObservabilityBucket(c.env, {
+        routeGroup: routeGroup(reqPath),
+        status: resStatus,
+        durationMs,
+        doBusy: resStatus === 503 || resStatus === 423,
+        method: reqMethod,
+        tenantHash,
+      });
+    }
   };
   let execCtx: { waitUntil?: (promise: Promise<unknown>) => void } | undefined;
   if (isUltraFlagEnabled(c.env, "V9_EDGE_PERF_ENABLED")) {
@@ -245,15 +255,73 @@ app.use("*", async (c, next) => {
 
 app.use("*", rateLimitMiddleware());
 
-app.get("/health", async (c) => {
-  await c.env.DB.prepare("SELECT 1 AS ok").first();
-  return c.json({ status: "ok", service: "ai-company-os-api" });
-});
+const HEALTH_WINDOW_MS = 10_000;
+const HEALTH_FALLBACK_MAX_PER_WINDOW = 40;
+const HEALTH_FALLBACK_MAX_KEYS = 1024;
+const healthFallbackBuckets = new Map<string, { window: number; count: number }>();
 
-app.get("/healthz", async (c) => {
+async function isHealthRateLimited(
+  c: Context<{ Bindings: Env; Variables: Variables }>,
+): Promise<boolean> {
+  const rawIp = c.req.header("cf-connecting-ip");
+  const ip = rawIp ? rawIp.split(",", 1)[0]?.trim() || "unknown" : "unknown";
+  const rl = (
+    c.env as Env & {
+      RL_IP_BURST_10S?: { limit(options: { key: string }): Promise<{ success: boolean }> };
+    }
+  ).RL_IP_BURST_10S;
+  if (rl && typeof rl.limit === "function") {
+    try {
+      const outcome = await rl.limit({ key: `health:${ip}` });
+      return !outcome.success;
+    } catch {
+      // Fall through to in-isolate counter if native limiter fails transiently.
+    }
+  }
+  const window = Math.floor(Date.now() / HEALTH_WINDOW_MS);
+  const existing = healthFallbackBuckets.get(ip);
+  if (!existing || existing.window !== window) {
+    if (healthFallbackBuckets.size >= HEALTH_FALLBACK_MAX_KEYS) {
+      for (const [k, v] of healthFallbackBuckets) {
+        if (v.window !== window) healthFallbackBuckets.delete(k);
+        if (healthFallbackBuckets.size < HEALTH_FALLBACK_MAX_KEYS) break;
+      }
+      if (healthFallbackBuckets.size >= HEALTH_FALLBACK_MAX_KEYS) {
+        const oldest = healthFallbackBuckets.keys().next().value;
+        if (oldest !== undefined) healthFallbackBuckets.delete(oldest);
+      }
+    }
+    healthFallbackBuckets.set(ip, { window, count: 1 });
+    return false;
+  }
+  existing.count += 1;
+  return existing.count > HEALTH_FALLBACK_MAX_PER_WINDOW;
+}
+
+async function handleHealth(
+  c: Context<{ Bindings: Env; Variables: Variables }>,
+  service: "ai-company-os-api" | "kumiro-api",
+): Promise<Response> {
+  if (await isHealthRateLimited(c)) {
+    c.header("retry-after", "10");
+    return c.json(
+      {
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many health requests.",
+          request_id: c.get("requestId"),
+        },
+      },
+      429,
+    );
+  }
   await c.env.DB.prepare("SELECT 1 AS ok").first();
-  return c.json({ status: "ok", service: "kumiro-api" });
-});
+  return c.json({ status: "ok", service });
+}
+
+app.get("/health", (c) => handleHealth(c, "ai-company-os-api"));
+
+app.get("/healthz", (c) => handleHealth(c, "kumiro-api"));
 
 app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
   const requestId = c.get("requestId");
@@ -876,11 +944,14 @@ const requirePlatformAdminMiddleware = async (
   return next();
 };
 
+// H2: Register /admin/bootstrap/first-owner before /admin/* middleware. The route independently
+// verifies the ADMIN_ACCESS_AUD JWT and requires an empty platform_admins table.
+registerKumiroBootstrapRoutes(app);
+
 app.use("/admin", requirePlatformAdminMiddleware);
 app.use("/admin/*", requirePlatformAdminMiddleware);
 
 registerWaitlist(app);
-registerKumiroBootstrapRoutes(app);
 registerW1ObservabilityRoutes(app);
 registerW1RateLimitRoutes(app);
 registerW7TeamEnterpriseGrowthRoutes(app);
@@ -1059,7 +1130,15 @@ app.notFound((c) =>
 );
 
 app.onError((error, c) => {
-  c.executionCtx.waitUntil(recordHealth(c.env.DB, "api_errors").catch(() => {}));
+  let execCtx: { waitUntil?: (promise: Promise<unknown>) => void } | undefined;
+  try {
+    execCtx = c.executionCtx;
+  } catch {
+    execCtx = undefined;
+  }
+  if (execCtx && typeof execCtx.waitUntil === "function" && c.env?.DB) {
+    execCtx.waitUntil(recordHealth(c.env.DB, "api_errors").catch(() => {}));
+  }
   const requestId = c.get("requestId") ?? requestIdFrom(undefined);
   console.log(
     JSON.stringify({

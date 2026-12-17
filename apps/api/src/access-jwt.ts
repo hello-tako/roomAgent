@@ -7,6 +7,7 @@ const MAX_TOKEN_LENGTH = 8192;
 const CLOCK_SKEW_SECONDS = 60;
 const KEY_CACHE_MS = 5 * 60_000;
 const UNKNOWN_KID_REFRESH_MS = 30_000;
+const JWKS_FETCH_TIMEOUT_MS = 5_000;
 
 export interface AccessConfig {
   teamDomain: string;
@@ -39,8 +40,9 @@ export async function verifyAccessJwt(
   token: string,
   config: AccessConfig,
   nowSeconds = Math.floor(Date.now() / 1000),
+  signal?: AbortSignal,
 ): Promise<AccessIdentity | null> {
-  const p = await verifiedClaims(token, config, nowSeconds);
+  const p = await verifiedClaims(token, config, nowSeconds, signal);
   if (!p || typeof p.email !== "string" || typeof p.sub !== "string") return null;
   const email = p.email.trim().toLowerCase();
   if (
@@ -57,8 +59,9 @@ export async function verifyAccessJwt(
 export async function verifyApplicationAccess(
   token: string,
   config: AccessConfig,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  const p = await verifiedClaims(token, config, Math.floor(Date.now() / 1000));
+  const p = await verifiedClaims(token, config, Math.floor(Date.now() / 1000), signal);
   return Boolean(
     p &&
     ((typeof p.sub === "string" && p.sub.length > 0 && p.sub.length <= 256) ||
@@ -71,6 +74,7 @@ async function verifiedClaims(
   token: string,
   config: AccessConfig,
   now: number,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown> | null> {
   if (token.length === 0 || token.length > MAX_TOKEN_LENGTH) return null;
   const parts = token.split(".");
@@ -84,7 +88,7 @@ async function verifiedClaims(
     return null;
   }
 
-  const key = await signingKey(config.teamDomain, header.kid);
+  const key = await signingKey(config.teamDomain, header.kid, signal);
   if (!key) return null;
   const signed = new TextEncoder().encode(`${headerPart}.${payloadPart}`);
   const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signed);
@@ -110,25 +114,32 @@ async function verifiedClaims(
   return payload;
 }
 
-async function signingKey(teamDomain: string, kid: string): Promise<CryptoKey | null> {
+async function signingKey(
+  teamDomain: string,
+  kid: string,
+  signal?: AbortSignal,
+): Promise<CryptoKey | null> {
   const now = Date.now();
   let cached = keyCache.get(teamDomain);
   if (!cached || now - cached.fetchedAt > KEY_CACHE_MS) {
-    cached = (await fetchKeys(teamDomain)) ?? undefined;
+    cached = (await fetchKeys(teamDomain, signal)) ?? undefined;
   }
   if (!cached) return null;
   const known = cached.keys.get(kid);
   if (known) return known;
   // Access rotates keys; refresh once for an unknown kid, but never on every request.
   if (now - cached.fetchedAt < UNKNOWN_KID_REFRESH_MS) return null;
-  return (await fetchKeys(teamDomain))?.keys.get(kid) ?? null;
+  return (await fetchKeys(teamDomain, signal))?.keys.get(kid) ?? null;
 }
 
-async function fetchKeys(teamDomain: string): Promise<KeySet | null> {
+async function fetchKeys(teamDomain: string, callerSignal?: AbortSignal): Promise<KeySet | null> {
   let body: unknown;
   try {
+    const timeoutSignal = AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS);
+    const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
     const response = await fetch(`${teamDomain}/cdn-cgi/access/certs`, {
       headers: { accept: "application/json" },
+      signal,
     });
     if (!response.ok) return null;
     body = await response.json();

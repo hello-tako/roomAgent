@@ -346,8 +346,7 @@ function sanitizeSafeActionUrl(value: unknown, fallback = "https://kumiro.dev"):
       (host === "kumiro.dev" ||
         host.endsWith(".kumiro.dev") ||
         host === "kumiro.example" ||
-        host.endsWith(".kumiro.example") ||
-        host.endsWith(".tungjp.store"))
+        host.endsWith(".kumiro.example"))
     ) {
       return parsed.toString();
     }

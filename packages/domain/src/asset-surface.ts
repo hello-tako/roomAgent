@@ -4,7 +4,8 @@ type Surface = "landing" | "console" | "admin";
 /** Same-origin console path that returns the Access application token for this request. */
 export const ACCESS_ASSERTION_PATH = "/__access/assertion";
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
-const STATIC_FILE_EXT_RE = /\/[^/]+\.[a-z0-9]{1,8}$/i;
+const STATIC_FILE_EXT_RE = /\/[^/]+\.[a-z0-9]{1,16}$/i;
+const STATIC_ASSET_PREFIX_RE = /^\/(?:assets|brand|og)(?:\/|$)/i;
 
 export function renderLightNotFoundHtml(homeHref = "/"): string {
   const safeHref = homeHref
@@ -141,6 +142,7 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       let asset = await env.ASSETS.fetch(request);
       const normalizedPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : "/";
       const isStaticFile = STATIC_FILE_EXT_RE.test(url.pathname);
+      const isStaticAsset = isStaticFile || STATIC_ASSET_PREFIX_RE.test(url.pathname);
       if (
         surface === "landing" &&
         asset.status === 404 &&
@@ -150,6 +152,10 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
           LANDING_REPLAY_SUBPATH.test(normalizedPath) ||
           LANDING_APP_SUBPATH.test(normalizedPath))
       ) {
+        await asset.body?.cancel().catch(() => {});
+        asset = await env.ASSETS.fetch(new Request(new URL("/", url.origin), request));
+      } else if (surface !== "landing" && asset.status === 404 && !isStaticAsset) {
+        await asset.body?.cancel().catch(() => {});
         asset = await env.ASSETS.fetch(new Request(new URL("/", url.origin), request));
       }
       const headers = new Headers(asset.headers);
@@ -160,13 +166,28 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       if (surface !== "landing") headers.set("cache-control", "private, no-store");
       let status = asset.status;
       if (surface === "landing" && /^\/(?:vi\/|ja\/)?404\/?$/.test(url.pathname)) status = 404;
+      const isHtmlContent =
+        headers.get("content-type")?.toLowerCase().includes("text/html") ?? false;
+      const allowConsoleOfflineHtml =
+        surface === "console" && status === 200 && url.pathname === "/offline.html";
       if (
-        surface !== "landing" &&
-        isStaticFile &&
-        headers.get("content-type")?.includes("text/html")
-      )
-        return new Response(null, { status: 404, headers });
-      if (status === 404 && !isStaticFile && !headers.get("content-type")?.includes("text/html")) {
+        (status === 404 && isStaticAsset) ||
+        (surface !== "landing" && isStaticAsset && isHtmlContent && !allowConsoleOfflineHtml)
+      ) {
+        await asset.body?.cancel().catch(() => {});
+        headers.set("content-type", "text/plain; charset=utf-8");
+        headers.delete("content-length");
+        headers.delete("etag");
+        return new Response(request.method === "HEAD" ? null : "Not found", {
+          status: 404,
+          headers,
+        });
+      }
+      if (status === 200 && !headers.has("content-type") && /\.m?js$/i.test(url.pathname)) {
+        headers.set("content-type", "application/javascript; charset=utf-8");
+      }
+      if (status === 404 && !isStaticAsset && !isHtmlContent) {
+        await asset.body?.cancel().catch(() => {});
         headers.set("content-type", "text/html; charset=utf-8");
         headers.set("content-security-policy", csp);
         const homeHref = surface === "console" ? "/app" : "/";
@@ -175,7 +196,11 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
           headers,
         });
       }
-      return new Response(request.method === "HEAD" ? null : asset.body, { status, headers });
+      if (request.method === "HEAD") {
+        await asset.body?.cancel().catch(() => {});
+        return new Response(null, { status, headers });
+      }
+      return new Response(asset.body, { status, headers });
     },
   };
 }

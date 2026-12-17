@@ -38,7 +38,9 @@ const readAudit = (db: D1Database, email: string, what: string, target = "platfo
     )
     .bind(id, email, "view." + what, target, new Date().toISOString(), "read:" + id);
 };
-async function identity(c: Ctx): Promise<Actor | null> {
+const PLATFORM_ADMIN_REQUEST_CACHE = new WeakMap<Request, Promise<Actor | null>>();
+
+async function resolvePlatformAdmin(c: Ctx): Promise<Actor | null> {
   const env = c.env as Env & {
     ACCESS_TEAM_DOMAIN?: string;
     ACCESS_AUD?: string;
@@ -60,6 +62,32 @@ async function identity(c: Ctx): Promise<Actor | null> {
     .bind(actor.email)
     .first();
   return row ? { email: actor.email } : null;
+}
+
+/**
+ * Verifies the platform admin Access JWT and allowlist membership, memoized strictly per `Request`
+ * so middleware and downstream route handlers share one verification without cross-request sharing.
+ */
+async function identity(c: Ctx): Promise<Actor | null> {
+  const raw = c.req.raw;
+  if (!raw || typeof raw !== "object") {
+    return resolvePlatformAdmin(c);
+  }
+  const cached = PLATFORM_ADMIN_REQUEST_CACHE.get(raw);
+  if (cached) {
+    return cached;
+  }
+  const pending = resolvePlatformAdmin(c);
+  PLATFORM_ADMIN_REQUEST_CACHE.set(raw, pending);
+  pending.then(
+    () => {},
+    () => {
+      if (PLATFORM_ADMIN_REQUEST_CACHE.get(raw) === pending) {
+        PLATFORM_ADMIN_REQUEST_CACHE.delete(raw);
+      }
+    },
+  );
+  return pending;
 }
 
 export const verifyPlatformAdmin = identity;

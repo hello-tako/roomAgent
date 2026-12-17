@@ -71,7 +71,7 @@ async function plan() {
   return {
     environment: "prod-kumiro",
     worker: "kumiro-api",
-    databaseName: "kumiro-db",
+    databaseName: "kumiro-prod-db",
     accountId: "12".repeat(16),
     zoneId: "21".repeat(16),
     databaseId: crypto.randomUUID(),

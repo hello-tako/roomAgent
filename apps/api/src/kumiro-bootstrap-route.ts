@@ -37,6 +37,7 @@ type Vars = Partial<
     | "ACCESS_TEAM_DOMAIN"
     | "ACCESS_AUD"
     | "ADMIN_ACCESS_AUD"
+    | "OAUTH_ENABLED"
     | "STAGING_OPERATOR_BOOTSTRAP"
     | "LOCAL_PRODUCT_FIXTURE",
     string
@@ -72,7 +73,7 @@ function planOf(input: unknown, env: Vars, now: number): Plan | null {
   if (
     p.environment !== "prod-kumiro" ||
     p.worker !== "kumiro-api" ||
-    p.databaseName !== "kumiro-db" ||
+    p.databaseName !== "kumiro-prod-db" ||
     !hex(p.accountId, 32) ||
     !hex(p.zoneId, 32) ||
     p.accountId === p.zoneId ||
@@ -188,10 +189,14 @@ export function registerKumiroBootstrapRoutes(app: App): void {
       ACCESS_TEAM_DOMAIN: v.ACCESS_TEAM_DOMAIN,
       ACCESS_AUD: v.ADMIN_ACCESS_AUD,
     });
+    // A13/H2: ACCESS_AUD (console Access app) is optional when running OAuth-only
+    // (OAUTH_ENABLED === "1"). When configured, it must differ from ADMIN_ACCESS_AUD.
+    const consoleAud = typeof v.ACCESS_AUD === "string" ? v.ACCESS_AUD.trim() : "";
+    const oauthOnly = !consoleAud && v.OAUTH_ENABLED === "1";
     if (
       !conf ||
-      !v.ACCESS_AUD ||
-      conf.audience === v.ACCESS_AUD ||
+      (!consoleAud && !oauthOnly) ||
+      (consoleAud.length > 0 && conf.audience === consoleAud) ||
       !v.KUMIRO_BOOTSTRAP_DIGEST ||
       !hex(v.KUMIRO_BOOTSTRAP_DIGEST, 64) ||
       !v.KUMIRO_RELEASE_SHA ||
