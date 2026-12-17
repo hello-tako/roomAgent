@@ -277,7 +277,7 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   }
   c.header(
     "access-control-allow-headers",
-    "authorization, dpop, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion, x-mcp-subscription-id, x-d1-bookmark",
+    "authorization, dpop, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-kumiro-raw-media, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion, x-mcp-subscription-id, x-d1-bookmark",
   );
   c.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   c.header(

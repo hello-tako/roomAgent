@@ -1359,5 +1359,67 @@ describe("M2 Room Chat UX, T033b PR N+1, and T027-BE Agent Metadata", () => {
       description: null,
       moderation_mode: "read_only",
     });
+
+    // Rejects reserved "[deleted]" display_name on PATCH
+    expect(
+      (
+        await api(`/orgs/${org.id}/employees/${emp.id}`, {
+          method: "PATCH",
+          headers: cookieAuth.headers,
+          body: JSON.stringify({ display_name: "[deleted]" }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // Non-admin cannot DELETE employee; owner can DELETE via cookie+CSRF, scrubbing PII & removing from list/GET
+    expect(
+      (
+        await api(`/orgs/${org.id}/employees/${emp.id}`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${memberToken}` },
+        })
+      ).status,
+    ).toBe(403);
+    const deleted = await api(`/orgs/${org.id}/employees/${emp.id}`, {
+      method: "DELETE",
+      headers: cookieAuth.headers,
+    });
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toEqual({ ok: true, id: emp.id, status: "deleted" });
+    expect(
+      (
+        await api(`/orgs/${org.id}/employees/${emp.id}`, {
+          headers: { authorization: `Bearer ${ownerToken}` },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await api(`/orgs/${org.id}/employees/${emp.id}`, {
+          method: "DELETE",
+          headers: cookieAuth.headers,
+        })
+      ).status,
+    ).toBe(404);
+    const listAfter = (await (
+      await api(`/orgs/${org.id}/employees`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      })
+    ).json()) as { items: Array<{ id: string }> };
+    expect(listAfter.items.some((item) => item.id === emp.id)).toBe(false);
+    const scrubbed = await env.DB.prepare(
+      `SELECT display_name, status, verified_email, description, system_prompt, avatar_key
+       FROM employees WHERE id = ?`,
+    )
+      .bind(emp.id)
+      .first();
+    expect(scrubbed).toEqual({
+      display_name: "[deleted]",
+      status: "suspended",
+      verified_email: null,
+      description: null,
+      system_prompt: null,
+      avatar_key: null,
+    });
   });
 });

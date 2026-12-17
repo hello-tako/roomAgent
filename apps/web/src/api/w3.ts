@@ -930,6 +930,7 @@ export async function uploadArtifactMedia(
       : "application/octet-stream");
   const headers: Record<string, string> = {
     "content-type": resolvedMime,
+    "x-kumiro-raw-media": "1",
     "idempotency-key": makeIdempotencyKey("w3med"),
   };
   if (human?.token) {

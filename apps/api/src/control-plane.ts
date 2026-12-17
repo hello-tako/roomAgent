@@ -217,6 +217,7 @@ export function registerControlPlaneRoutes(
   app.post("/orgs/:orgId/employees/:employeeId/reset-breaker", (c) => resetBreaker(c));
   app.get("/orgs/:orgId/employees/:employeeId", (c) => employee(c));
   app.patch("/orgs/:orgId/employees/:employeeId", (c) => updateEmployee(c));
+  app.delete("/orgs/:orgId/employees/:employeeId", (c) => deleteEmployee(c));
   app.post("/orgs/:orgId/employees/:employeeId/suspension", (c) => suspend(c));
   app.post("/orgs/:orgId/employees/:employeeId/roles", (c) => assignRole(c));
   app.delete("/orgs/:orgId/employees/:employeeId/roles/:roleId", (c) => revokeRole(c));
@@ -551,7 +552,7 @@ async function employees(c: Ctx): Promise<Response> {
          SELECT DISTINCT employee_id FROM runtime_sessions
          WHERE org_id = ? AND revoked_at IS NULL AND expires_at > ?
        ) s ON s.employee_id = e.id
-       WHERE e.org_id = ? AND (? IS NULL OR e.id > ?)
+       WHERE e.org_id = ? AND e.display_name != '[deleted]' AND (? IS NULL OR e.id > ?)
        ORDER BY e.id ASC
        LIMIT ?`,
     )
@@ -618,7 +619,7 @@ async function employee(c: Ctx): Promise<Response> {
   }
   const store = new FoundationStore(c.env.DB);
   const record = await store.getEmployee(actor.orgId, employeeId);
-  if (!record) {
+  if (!record || record.displayName === "[deleted]") {
     return jsonError(c, 404, "NOT_FOUND", "Employee was not found.");
   }
   const roles = await c.env.DB.prepare(
@@ -781,8 +782,12 @@ async function updateEmployee(c: Ctx): Promise<Response> {
       return jsonError(c, 400, "INVALID_INPUT", "display_name must be a string.");
     }
     try {
+      const cleaned = assertName(record.display_name);
+      if (cleaned === "[deleted]") {
+        return jsonError(c, 400, "INVALID_INPUT", "display_name is reserved.");
+      }
       sets.push("display_name = ?");
-      binds.push(assertName(record.display_name));
+      binds.push(cleaned);
     } catch {
       return jsonError(c, 400, "INVALID_INPUT", "display_name is not valid.");
     }
@@ -838,7 +843,7 @@ async function updateEmployee(c: Ctx): Promise<Response> {
   sets.push("updated_at = ?");
   binds.push(now, orgId, employeeId);
   const updated = await c.env.DB.prepare(
-    `UPDATE employees SET ${sets.join(", ")} WHERE org_id = ? AND id = ?`,
+    `UPDATE employees SET ${sets.join(", ")} WHERE org_id = ? AND id = ? AND display_name != '[deleted]'`,
   )
     .bind(...binds)
     .run();
@@ -923,6 +928,12 @@ async function createEmployee(c: Ctx): Promise<Response> {
       }
     }
     try {
+      if (
+        typeof body.value.display_name === "string" &&
+        assertName(body.value.display_name) === "[deleted]"
+      ) {
+        return failure(400, "INVALID_INPUT", "display_name is reserved.");
+      }
       const store = new FoundationStore(c.env.DB);
       const created = await store.createEmployee(actor.orgId, {
         displayName: body.value.display_name,
@@ -944,6 +955,141 @@ async function createEmployee(c: Ctx): Promise<Response> {
       return failure(domainStatus(error), domainCode(error), "Employee was not created.");
     }
   });
+}
+
+async function deleteEmployee(c: Ctx): Promise<Response> {
+  const orgId = c.req.param("orgId");
+  const employeeId = c.req.param("employeeId");
+  if (!isId(orgId, "org")) {
+    return jsonError(c, 404, "NOT_FOUND", "Organization was not found.");
+  }
+  if (!isId(employeeId, "emp")) {
+    return jsonError(c, 404, "NOT_FOUND", "Employee was not found.");
+  }
+  const principal = await resolveHttpPrincipal(
+    c.env,
+    orgId,
+    c.req.header("authorization"),
+    c.req.header("x-employee-id"),
+    "agent.remove",
+    {
+      cookieHeader: c.req.header("cookie"),
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf"),
+      origin: c.req.header("origin"),
+      referer: c.req.header("referer"),
+      request: c.req.raw,
+    },
+  );
+  if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {
+    if (principal.reason === "TENANT_BOUNDARY") {
+      return jsonError(c, 404, "NOT_FOUND", "Organization was not found.");
+    }
+    const forbidden =
+      principal.reason === "CSRF_INVALID" ||
+      principal.reason === "TOTP_REQUIRED" ||
+      principal.reason === "NO_SCOPE" ||
+      principal.reason === "NO_PERMISSION" ||
+      principal.reason === "SUSPENDED_AGENT_DENY";
+    return jsonError(
+      c,
+      forbidden ? 403 : 401,
+      principal.reason || "SESSION_INVALID",
+      forbidden ? "Request was rejected." : "Session is not valid.",
+    );
+  }
+  if (principal.actorType !== "human") {
+    return jsonError(c, 403, "NO_PERMISSION", "Only workspace admins can remove agents.");
+  }
+  if (!(await isHumanOrgAdmin(c.env, orgId, principal.actorId))) {
+    return jsonError(c, 403, "NO_PERMISSION", "Owner or admin role is required.");
+  }
+  const existing = await c.env.DB.prepare(
+    `SELECT id, display_name FROM employees WHERE org_id = ? AND id = ?`,
+  )
+    .bind(orgId, employeeId)
+    .first<{ id: string; display_name: string }>();
+  if (!existing || existing.display_name === "[deleted]") {
+    return jsonError(c, 404, "NOT_FOUND", "Employee was not found.");
+  }
+  const suspended = await c.env.ORGANIZATION.getByName(`org:${orgId}`).suspendEmployee({
+    orgId,
+    actorType: "human",
+    actorId: principal.actorId,
+    employeeId,
+  });
+  if (suspended.decision !== "ALLOW") {
+    return jsonError(
+      c,
+      suspended.reason === "TENANT_BOUNDARY" ? 404 : 403,
+      suspended.reason,
+      "Employee was not removed.",
+    );
+  }
+  await closeEmployeeSockets(c.env, orgId, employeeId, "SUSPENDED_AGENT_DENY");
+  const now = new Date().toISOString();
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE room_memberships SET status = 'left', left_at = COALESCE(left_at, ?)
+       WHERE org_id = ? AND employee_id = ? AND status = 'active'`,
+    ).bind(now, orgId, employeeId),
+    c.env.DB.prepare(
+      `UPDATE gateway_tokens SET revoked_at = COALESCE(revoked_at, ?)
+       WHERE org_id = ? AND actor_type = 'employee' AND actor_id = ? AND revoked_at IS NULL`,
+    ).bind(now, orgId, employeeId),
+    c.env.DB.prepare(
+      `UPDATE runtime_sessions SET revoked_at = COALESCE(revoked_at, ?)
+       WHERE org_id = ? AND employee_id = ? AND revoked_at IS NULL`,
+    ).bind(now, orgId, employeeId),
+    c.env.DB.prepare(
+      `UPDATE runtime_bindings SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?)
+       WHERE org_id = ? AND employee_id = ? AND status = 'active'`,
+    ).bind(now, orgId, employeeId),
+    c.env.DB.prepare(
+      `UPDATE join_codes SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?)
+       WHERE org_id = ? AND employee_id = ? AND status = 'active'`,
+    ).bind(now, orgId, employeeId),
+    c.env.DB.prepare(`DELETE FROM hosted_agent_runners WHERE org_id = ? AND employee_id = ?`).bind(
+      orgId,
+      employeeId,
+    ),
+    c.env.DB.prepare(`DELETE FROM agent_push_targets WHERE org_id = ? AND employee_id = ?`).bind(
+      orgId,
+      employeeId,
+    ),
+    c.env.DB.prepare(
+      `DELETE FROM mcp_resource_subscriptions WHERE org_id = ? AND employee_id = ?`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(
+      `DELETE FROM v11_pending_agent_messages WHERE org_id = ? AND employee_id = ?`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(
+      `DELETE FROM v11_pair_claims WHERE org_id = ? AND approved_employee_id = ?`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(
+      `UPDATE employees
+       SET status = 'suspended',
+           display_name = '[deleted]',
+           verified_email = NULL,
+           description = NULL,
+           system_prompt = NULL,
+           avatar_key = NULL,
+           updated_at = ?
+       WHERE org_id = ? AND id = ?`,
+    ).bind(now, orgId, employeeId),
+  ]);
+  const { recordSensitiveAuditIfEnabled } = await import("./w1-audit-log");
+  await recordSensitiveAuditIfEnabled(c.env, {
+    orgId,
+    category: "privacy.delete",
+    action: "employee.deleted",
+    actorType: "human",
+    actorId: principal.actorId,
+    targetType: "employee",
+    targetId: employeeId,
+    metadata: { removed_rooms_and_credentials: true },
+  });
+  return c.json({ ok: true, id: employeeId, status: "deleted" }, 200);
 }
 
 async function suspend(c: Ctx): Promise<Response> {

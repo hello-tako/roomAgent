@@ -30,6 +30,11 @@ const ALLOWED_MEDIA_MIMES = new Set([
   "audio/wav",
   "video/mp4",
   "video/webm",
+  "text/plain",
+  "text/markdown",
+  "application/pdf",
+  "application/json",
+  "text/csv",
 ]);
 
 const DOC_ID_RE = /^doc_[0-9a-f]{32}$/;
@@ -41,7 +46,7 @@ const LITERAL_NUMBER_PREFIX_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/;
 
 const MAX_TITLE_CHARS = 200;
 const MAX_CONTENT_JSON_BYTES = 262_144;
-const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const MAX_SHEET_RANGE_CELLS = 10_000;
 const MAX_FORMULA_DEPTH = 32;
 
@@ -1119,7 +1124,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       let mimeType: string;
       let bytes: Uint8Array;
 
-      if (rawContentType === "application/json") {
+      if (rawContentType === "application/json" && c.req.header("x-kumiro-raw-media") !== "1") {
         const body = await readJsonObj(c);
         if (!body) {
           return jsonErr(c, 400, "INVALID_INPUT", "Request body must be a JSON object.");
@@ -1136,14 +1141,14 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
           return jsonErr(c, 400, "INVALID_INPUT", "data_b64 must be a non-empty base64 string.");
         }
         if (body.data_b64.length > maxB64Chars) {
-          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 5 MB limit.");
+          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 10 MB limit.");
         }
         const decoded = decodeBase64Strict(body.data_b64);
         if (!decoded || decoded.byteLength === 0) {
           return jsonErr(c, 400, "INVALID_INPUT", "data_b64 is not valid non-empty base64.");
         }
         if (decoded.byteLength > MAX_MEDIA_BYTES) {
-          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 5 MB limit.");
+          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 10 MB limit.");
         }
         mimeType = candidateMime;
         bytes = decoded;
@@ -1154,7 +1159,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         const declaredLen = c.req.header("content-length");
         if (declaredLen !== undefined && /^\d+$/.test(declaredLen)) {
           if (Number(declaredLen) > MAX_MEDIA_BYTES) {
-            return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 5 MB limit.");
+            return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 10 MB limit.");
           }
         }
         bytes = new Uint8Array(await c.req.arrayBuffer());
@@ -1162,7 +1167,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
           return jsonErr(c, 400, "INVALID_INPUT", "Media body must not be empty.");
         }
         if (bytes.byteLength > MAX_MEDIA_BYTES) {
-          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 5 MB limit.");
+          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 10 MB limit.");
         }
         mimeType = rawContentType;
       }
@@ -1272,6 +1277,14 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       c.header("content-type", existing.mime_type);
       c.header("x-content-type-options", "nosniff");
       c.header("cache-control", "private, no-store");
+      if (
+        !existing.mime_type.startsWith("image/") &&
+        !existing.mime_type.startsWith("audio/") &&
+        !existing.mime_type.startsWith("video/")
+      ) {
+        c.header("content-disposition", "attachment");
+        c.header("content-security-policy", "default-src 'none'; sandbox");
+      }
       return c.body(obj.body);
     },
   );
