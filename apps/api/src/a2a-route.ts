@@ -2,7 +2,7 @@ import { isId } from "@ai-company/domain";
 import { isRoomReadonly } from "@ai-company/organization";
 import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
-import { resolveHttpPrincipal } from "./http-principal";
+import { isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
 import { limitedBody } from "./platform-control";
 import { gateDirectPush } from "./push-queue";
 import { isUltraFlagEnabled } from "./ultra-flags";
@@ -10,8 +10,10 @@ import { isV7GatewayEnabled } from "./v7-flag";
 import { isDpopTaskTokenAuthorization, type DpopTaskTokenBinding } from "./v10-protocol-mesh";
 import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 import {
+  assertSafeWebhookUrl,
+  createIpPinnedFetch,
   protectSigningSecret,
-  resolveAndAssertSafeWebhookUrl,
+  resolveAndPinSafeEgressTarget,
   revealSigningSecret,
 } from "./webhooks-route";
 
@@ -111,6 +113,28 @@ async function resolveA2APrincipal(
     return { ok: false, status: 403, code: lastReason };
   }
   return { ok: false, status: 401, code: lastReason };
+}
+
+async function checkW7A2AScopes(
+  env: Env,
+  orgId: string,
+  userId: string,
+  roomId: string | null,
+  scope: "task.read" | "task.create" | "task.cancel" | readonly ("task.create" | "task.accept")[],
+): Promise<{ ok: true } | { ok: false; status: 403; code: string }> {
+  if (!isUltraFlagEnabled(env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    return { ok: true };
+  }
+  const scopes = Array.isArray(scope) ? scope : [scope];
+  let lastReason = "NO_PERMISSION";
+  for (const candidateScope of scopes) {
+    const w7 = await enforceW7RoomRbacIfEnabled(env, orgId, userId, roomId, candidateScope);
+    if (w7.allow) {
+      return { ok: true };
+    }
+    lastReason = w7.reason;
+  }
+  return { ok: false, status: 403, code: lastReason };
 }
 
 async function assertA2ATaskAccess(
@@ -218,27 +242,9 @@ async function assertA2ATaskAccess(
     if (!isOrgOwnerOrAdmin && !hasRoomRole && !(isActiveHuman && isTaskCreator)) {
       return { ok: false, status: 403, code: "FORBIDDEN" };
     }
-    if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
-      const scopes = Array.isArray(scope) ? scope : [scope];
-      let w7Allowed = false;
-      let lastReason = "NO_PERMISSION";
-      for (const candidateScope of scopes) {
-        const w7 = await enforceW7RoomRbacIfEnabled(
-          c.env,
-          orgId,
-          principal.actorId,
-          effectiveRoomId,
-          candidateScope,
-        );
-        if (w7.allow) {
-          w7Allowed = true;
-          break;
-        }
-        lastReason = w7.reason;
-      }
-      if (!w7Allowed) {
-        return { ok: false, status: 403, code: lastReason };
-      }
+    const w7Check = await checkW7A2AScopes(c.env, orgId, principal.actorId, effectiveRoomId, scope);
+    if (!w7Check.ok) {
+      return w7Check;
     }
     return { ok: true, isOrgOwnerOrAdmin, isTaskCreator, effectiveRoomId };
   }
@@ -274,6 +280,10 @@ async function assertA2ATaskAccess(
   if (!isOrgOwnerOrAdmin && !(isActiveHuman && isTaskCreator)) {
     return { ok: false, status: 403, code: "FORBIDDEN" };
   }
+  const w7Check = await checkW7A2AScopes(c.env, orgId, principal.actorId, null, scope);
+  if (!w7Check.ok) {
+    return w7Check;
+  }
   return { ok: true, isOrgOwnerOrAdmin, isTaskCreator, effectiveRoomId };
 }
 
@@ -281,7 +291,7 @@ function rpcErr(
   id: string | number | null,
   code: number,
   message: string,
-  status: 200 | 400 | 401 | 403 | 404 | 413 | 503 = 200,
+  status: 200 | 400 | 401 | 403 | 404 | 409 | 413 | 503 = 200,
   data?: Record<string, unknown>,
 ) {
   return new Response(
@@ -486,8 +496,13 @@ export function registerA2ARoutes(app: ApiApp): void {
           : principal.actorType === "employee"
             ? principal.actorId
             : "";
-      const rawRoomId = typeof params.room_id === "string" ? params.room_id.trim() : "";
-      const roomId = isId(rawRoomId, "room") ? rawRoomId : null;
+      let roomId: string | null = null;
+      if (params.room_id !== undefined && params.room_id !== null) {
+        if (typeof params.room_id !== "string" || !isId(params.room_id.trim(), "room")) {
+          return rpcErr(rpcId, -32602, "Valid room_id is required.", 400);
+        }
+        roomId = params.room_id.trim();
+      }
       if (
         principal.dpopBinding &&
         (roomId !== principal.dpopBinding.roomId || employeeId !== principal.actorId)
@@ -506,6 +521,35 @@ export function registerA2ARoutes(app: ApiApp): void {
       if (!isId(employeeId, "emp") || !message) {
         return rpcErr(rpcId, -32602, "Valid employee_id and message object are required.", 400);
       }
+      if (principal.actorType === "human") {
+        const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
+        const canCreate = await orgStub.authorize({
+          orgId,
+          actorType: "human",
+          actorId: principal.actorId,
+          action: "task.create",
+          resourceType: roomId ? "room" : "organization",
+          resourceId: roomId ?? orgId,
+        });
+        if (canCreate.decision !== "ALLOW") {
+          return rpcErr(
+            rpcId,
+            -32003,
+            `Unauthorized: ${canCreate.reason || "NO_PERMISSION"}`,
+            canCreate.reason === "TENANT_BOUNDARY" ? 404 : 403,
+          );
+        }
+        const w7Check = await checkW7A2AScopes(
+          c.env,
+          orgId,
+          principal.actorId,
+          roomId,
+          "task.create",
+        );
+        if (!w7Check.ok) {
+          return rpcErr(rpcId, -32003, w7Check.code, 403);
+        }
+      }
       const emp = await c.env.DB.prepare(
         `SELECT id FROM employees WHERE org_id = ? AND id = ? AND status = 'active'`,
       )
@@ -513,6 +557,28 @@ export function registerA2ARoutes(app: ApiApp): void {
         .first();
       if (!emp) {
         return rpcErr(rpcId, -32004, "Target employee was not found.", 404);
+      }
+      if (roomId !== null) {
+        const room = await c.env.DB.prepare(
+          `SELECT id FROM rooms WHERE id = ? AND org_id = ? AND status = 'active' LIMIT 1`,
+        )
+          .bind(roomId, orgId)
+          .first<{ id: string }>();
+        if (!room) {
+          return rpcErr(rpcId, -32004, "Room was not found.", 404);
+        }
+        if (principal.actorType === "employee") {
+          const membership = await c.env.DB.prepare(
+            `SELECT 1 AS ok FROM room_memberships
+             WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'
+             LIMIT 1`,
+          )
+            .bind(orgId, roomId, principal.actorId)
+            .first<{ ok: number }>();
+          if (!membership) {
+            return rpcErr(rpcId, -32003, "FORBIDDEN", 403);
+          }
+        }
       }
 
       const parts = Array.isArray(message.parts) ? message.parts : [];
@@ -647,6 +713,14 @@ export function registerA2ARoutes(app: ApiApp): void {
         return rpcErr(rpcId, -32001, "NO_PERMISSION", 403);
       }
       if (
+        principal.actorType === "employee" &&
+        !access.isOrgOwnerOrAdmin &&
+        !access.isTaskCreator &&
+        row.employee_id !== principal.actorId
+      ) {
+        return rpcErr(rpcId, -32003, "FORBIDDEN", 403);
+      }
+      if (
         principal.authKind === "http" &&
         principal.actorType === "human" &&
         !access.isOrgOwnerOrAdmin
@@ -689,12 +763,21 @@ export function registerA2ARoutes(app: ApiApp): void {
             code: cancelRes.reason,
           });
         }
+        await c.env.DB.prepare(
+          `UPDATE a2a_tasks SET state = 'canceled', updated_at = ? WHERE org_id = ? AND id = ?`,
+        )
+          .bind(nowIso, orgId, a2aTaskId)
+          .run();
+      } else {
+        const updated = await c.env.DB.prepare(
+          `UPDATE a2a_tasks SET state = 'canceled', updated_at = ? WHERE id = ? AND org_id = ? AND state NOT IN ('completed', 'failed', 'canceled', 'rejected')`,
+        )
+          .bind(nowIso, a2aTaskId, orgId)
+          .run();
+        if (updated.meta.changes !== 1) {
+          return rpcErr(rpcId, -32003, "INVALID_TRANSITION", 409, { code: "INVALID_TRANSITION" });
+        }
       }
-      await c.env.DB.prepare(
-        `UPDATE a2a_tasks SET state = 'canceled', updated_at = ? WHERE org_id = ? AND id = ?`,
-      )
-        .bind(nowIso, orgId, a2aTaskId)
-        .run();
       return rpcOk(rpcId, {
         id: a2aTaskId,
         status: { state: "canceled", timestamp: nowIso },
@@ -786,20 +869,29 @@ export function registerA2ARoutes(app: ApiApp): void {
           return rpcErr(rpcId, -32003, "NO_PERMISSION", 403);
         }
       }
-      const safe = await resolveAndAssertSafeWebhookUrl(pushUrl);
-      if (!safe.ok) {
-        return rpcErr(rpcId, -32602, `Push URL rejected: ${safe.reason}`, 400);
+      const staticCheck = assertSafeWebhookUrl(pushUrl);
+      if (!staticCheck.ok) {
+        return rpcErr(rpcId, -32602, `Push URL rejected: ${staticCheck.reason}`, 400);
       }
       const rawKey = (c.env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
       const keyMaterial = typeof rawKey === "string" ? rawKey.trim() : "";
-      if (pushToken && keyMaterial.length < 16) {
+      if ((pushToken || isDeployedEnv(c.env.ENV)) && keyMaterial.length < 16) {
         return rpcErr(
           rpcId,
           -32002,
-          "ENCRYPTION_KEY_UNCONFIGURED: WEBHOOK_ENCRYPTION_KEY (>=16 chars) is required to store pushToken.",
+          pushToken
+            ? "ENCRYPTION_KEY_UNCONFIGURED: WEBHOOK_ENCRYPTION_KEY (>=16 chars) is required to store pushToken."
+            : "ENCRYPTION_KEY_UNCONFIGURED: WEBHOOK_ENCRYPTION_KEY (>=16 chars) is required in deployed environments.",
           503,
           { code: "ENCRYPTION_KEY_UNCONFIGURED" },
         );
+      }
+      const dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a);
+      const safe = await resolveAndPinSafeEgressTarget(pushUrl, dnsFetcher, {
+        requireDnsAnswer: true,
+      });
+      if (!safe.ok) {
+        return rpcErr(rpcId, -32602, `Push URL rejected: ${safe.reason}`, 400);
       }
       let storedPushUrl = safe.url.toString();
       let encryptedToken: string | null = null;
@@ -859,12 +951,22 @@ async function fetchA2AWithTimeout(
   timeoutMs: number,
 ): Promise<Response> {
   const controller = new AbortController();
+  const fetchPromise = fetcher(url, { ...init, signal: controller.signal });
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  fetchPromise
+    .then((res) => {
+      if (timedOut) {
+        res.body?.cancel().catch(() => {});
+      }
+    })
+    .catch(() => {});
   try {
     return await Promise.race([
-      fetcher(url, { ...init, signal: controller.signal }),
+      fetchPromise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          timedOut = true;
           controller.abort();
           reject(new Error("A2A_PUSH_TIMEOUT"));
         }, timeoutMs);
@@ -922,6 +1024,7 @@ export async function dispatchA2APushNotifications(
         payload,
         fetcher,
         timeoutMs,
+        dnsFetcher,
       );
       if (outcome) {
         if (outcome === "delivered") {
@@ -942,8 +1045,10 @@ export async function dispatchA2APushNotifications(
       } catch {
         continue;
       }
-      const safe = await resolveAndAssertSafeWebhookUrl(targetUrl, dnsFetcher);
-      if (!safe.ok) continue;
+      const pinned = await resolveAndPinSafeEgressTarget(targetUrl, dnsFetcher, {
+        requireDnsAnswer: true,
+      });
+      if (!pinned.ok) continue;
       attempted += 1;
       try {
         const headers: Record<string, string> = {
@@ -954,9 +1059,15 @@ export async function dispatchA2APushNotifications(
         if (notificationToken) {
           headers["x-a2a-notification-token"] = notificationToken;
         }
-        const res = await fetchA2AWithTimeout(
+        const pinnedFetcher = createIpPinnedFetch(
           fetcher,
-          safe.url.toString(),
+          pinned.hostname,
+          pinned.pinnedIps,
+          dnsFetcher,
+        );
+        const res = await fetchA2AWithTimeout(
+          pinnedFetcher,
+          pinned.url.toString(),
           {
             method: "POST",
             redirect: "manual",
@@ -975,6 +1086,7 @@ export async function dispatchA2APushNotifications(
         if (res.status >= 200 && res.status < 300) {
           delivered += 1;
         }
+        res.body?.cancel().catch(() => {});
       } catch {
         // Best-effort push; never blocks core event processing.
       }

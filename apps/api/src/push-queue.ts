@@ -7,10 +7,11 @@ import { externalApproval, requiresOutboundApproval } from "./room-approvals";
 import {
   assertSafeWebhookUrl,
   CIRCUIT_BREAKER_THRESHOLD,
+  createIpPinnedFetch,
   fetchWithTimeout,
   protectSigningSecret,
   requireHumanManager,
-  resolveAndAssertSafeWebhookUrl,
+  resolveAndPinSafeEgressTarget,
   revealSigningSecret,
   signWebhookPayload,
   WebhookKeyMissingError,
@@ -281,6 +282,7 @@ export async function gateDirectPush(
   payload: Record<string, unknown>,
   fetcher: typeof fetch,
   timeoutMs: number,
+  dnsFetcher?: typeof fetch,
 ) {
   if (
     !roomId ||
@@ -303,7 +305,7 @@ export async function gateDirectPush(
     payload,
     attempt: 1,
   };
-  return (await executePushDeliveryJob(env, job, fetcher, timeoutMs)).outcome;
+  return (await executePushDeliveryJob(env, job, fetcher, timeoutMs, dnsFetcher)).outcome;
 }
 
 export async function executePushDeliveryJob(
@@ -419,11 +421,11 @@ export async function executePushDeliveryJob(
     }
   }
   const nowIso = new Date().toISOString();
-  const check = await resolveAndAssertSafeWebhookUrl(url, dnsFetcher);
-  if (!check.ok) {
+  const pinned = await resolveAndPinSafeEgressTarget(url, dnsFetcher, { requireDnsAnswer: true });
+  if (!pinned.ok) {
     await approval?.finish?.();
-    await upsertOrgDelivery(env, job, "blocked_ssrf", null, check.reason, nowIso);
-    await dl(null, check.reason);
+    await upsertOrgDelivery(env, job, "blocked_ssrf", null, pinned.reason, nowIso);
+    await dl(null, pinned.reason);
     return { outcome: "dead_letter" as const, httpStatus: null };
   }
 
@@ -473,15 +475,22 @@ export async function executePushDeliveryJob(
         headers["x-a2a-notification-token"] = a2aNotificationToken;
       }
     }
-    const res = await fetchWithTimeout(
+    const pinnedFetcher = createIpPinnedFetch(
       fetcher,
-      check.url.toString(),
+      pinned.hostname,
+      pinned.pinnedIps,
+      dnsFetcher,
+    );
+    const res = await fetchWithTimeout(
+      pinnedFetcher,
+      pinned.url.toString(),
       { method: "POST", redirect: "manual", headers, body: rawBody },
       timeoutMs,
     );
     httpStatus = res.status;
     if (res.status >= 200 && res.status < 300) ok = true;
     else errMsg = `HTTP_${res.status}`;
+    res.body?.cancel().catch(() => {});
   } catch (err) {
     errMsg = err instanceof Error ? err.message.slice(0, 200) : "NETWORK_ERROR";
   }

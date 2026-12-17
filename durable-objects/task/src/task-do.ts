@@ -3017,6 +3017,16 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (!status) {
       return denied("TENANT_BOUNDARY", current);
     }
+    if (command.isHandoff === true && current.room_id !== null) {
+      const targetCheck = await this.checkRoomAuthority(
+        command.orgId,
+        current.room_id,
+        command.assigneeId,
+      );
+      if (!targetCheck.isMember) {
+        return denied("NOT_MEMBER", current);
+      }
+    }
     const breaker = await this.env.AGENT.getByName(
       `agent:${command.orgId}:${command.assigneeId}`,
     ).recoveryState({ orgId: command.orgId, employeeId: command.assigneeId });

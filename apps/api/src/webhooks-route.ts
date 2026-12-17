@@ -32,12 +32,37 @@ export async function fetchWithTimeout(
   timeoutMs: number,
 ): Promise<Response> {
   const controller = new AbortController();
+  const externalSignal = init.signal;
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  let fetchPromise: Promise<Response>;
+  try {
+    fetchPromise = fetcher(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+    throw err;
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  fetchPromise
+    .then((res) => {
+      if (timedOut) {
+        res.body?.cancel().catch(() => {});
+      }
+    })
+    .catch(() => {});
   try {
     return await Promise.race([
-      fetcher(input, { ...init, signal: controller.signal }),
+      fetchPromise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          timedOut = true;
           controller.abort();
           reject(new Error("WEBHOOK_TIMEOUT"));
         }, timeoutMs);
@@ -45,6 +70,7 @@ export async function fetchWithTimeout(
     ]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -209,6 +235,37 @@ export function assertSafeWebhookUrl(
   return { ok: true, url: parsed };
 }
 
+async function queryDohAnswers(
+  host: string,
+  rrType: "A" | "AAAA",
+  dnsFetcher: typeof fetch,
+  signal?: AbortSignal,
+): Promise<Array<{ type?: number; data?: string }>> {
+  if (signal?.aborted) {
+    return [];
+  }
+  try {
+    const res = await fetchWithTimeout(
+      dnsFetcher,
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${rrType}`,
+      {
+        headers: { accept: "application/dns-json" },
+        redirect: "manual",
+        ...(signal ? { signal } : {}),
+      },
+      DOH_TIMEOUT_MS,
+    );
+    if (!res.ok) {
+      res.body?.cancel().catch(() => {});
+      return [];
+    }
+    const json = (await res.json()) as { Answer?: Array<{ type?: number; data?: string }> };
+    return json.Answer ?? [];
+  } catch {
+    return [];
+  }
+}
+
 /** L1: Resolve DNS (A + AAAA) via DoH and reject private/loopback/link-local IPs after resolution. */
 export async function resolveAndAssertSafeWebhookUrl(
   rawUrl: string,
@@ -220,32 +277,23 @@ export async function resolveAndAssertSafeWebhookUrl(
   if (parseStrictIpv4(host) || host.startsWith("[") || host.includes(":")) {
     return basic;
   }
-  for (const rrType of ["A", "AAAA"] as const) {
-    try {
-      const res = await fetchWithTimeout(
-        dnsFetcher,
-        `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${rrType}`,
-        { headers: { accept: "application/dns-json" }, redirect: "manual" },
-        DOH_TIMEOUT_MS,
-      );
-      if (!res.ok) continue;
-      const json = (await res.json()) as { Answer?: Array<{ type?: number; data?: string }> };
-      for (const ans of json.Answer ?? []) {
-        const ip = ans.data?.trim() ?? "";
-        if (ans.type === 1) {
-          const v4 = parseStrictIpv4(ip);
-          if (v4 && isPrivateIpv4(v4)) {
-            return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IP" };
-          }
-        } else if (ans.type === 28) {
-          const v6 = parseIpv6Groups(ip);
-          if (v6 && isPrivateIpv6(v6)) {
-            return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IPV6" };
-          }
+  const results = await Promise.all(
+    (["A", "AAAA"] as const).map((rrType) => queryDohAnswers(host, rrType, dnsFetcher)),
+  );
+  for (const answers of results) {
+    for (const ans of answers) {
+      const ip = ans.data?.trim() ?? "";
+      if (ans.type === 1) {
+        const v4 = parseStrictIpv4(ip);
+        if (v4 && isPrivateIpv4(v4)) {
+          return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IP" };
+        }
+      } else if (ans.type === 28) {
+        const v6 = parseIpv6Groups(ip);
+        if (v6 && isPrivateIpv6(v6)) {
+          return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IPV6" };
         }
       }
-    } catch {
-      // Static checks already enforced.
     }
   }
   return basic;
@@ -287,7 +335,7 @@ export class EgressDnsRebindError extends Error {
 export async function resolveAndPinSafeEgressTarget(
   rawUrl: string,
   dnsFetcher: typeof fetch = fetch,
-  options?: { requireDnsAnswer?: boolean },
+  options?: { requireDnsAnswer?: boolean; signal?: AbortSignal },
 ): Promise<
   { ok: true; url: URL; hostname: string; pinnedIps: string[] } | { ok: false; reason: string }
 > {
@@ -314,48 +362,42 @@ export async function resolveAndPinSafeEgressTarget(
 
   const pinnedIps: string[] = [];
   const seenCanonicalIps = new Set<string>();
-  for (const rrType of ["A", "AAAA"] as const) {
-    try {
-      const res = await fetchWithTimeout(
-        dnsFetcher,
-        `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${rrType}`,
-        { headers: { accept: "application/dns-json" }, redirect: "manual" },
-        DOH_TIMEOUT_MS,
-      );
-      if (!res.ok) continue;
-      const json = (await res.json()) as { Answer?: Array<{ type?: number; data?: string }> };
-      for (const ans of json.Answer ?? []) {
-        const ip = ans.data?.trim() ?? "";
-        if (!ip) continue;
-        if (ans.type === 1 || (ans.type === undefined && rrType === "A")) {
-          const v4 = parseStrictIpv4(ip);
-          if (v4) {
-            if (isPrivateIpv4(v4)) {
-              return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IP" };
-            }
-            const normalized = v4.join(".");
-            const key = `v4:${normalized}`;
-            if (!seenCanonicalIps.has(key)) {
-              seenCanonicalIps.add(key);
-              pinnedIps.push(normalized);
-            }
+  const results = await Promise.all(
+    (["A", "AAAA"] as const).map(async (rrType) => ({
+      rrType,
+      answers: await queryDohAnswers(host, rrType, dnsFetcher, options?.signal),
+    })),
+  );
+  for (const { rrType, answers } of results) {
+    for (const ans of answers) {
+      const ip = ans.data?.trim() ?? "";
+      if (!ip) continue;
+      if (ans.type === 1 || (ans.type === undefined && rrType === "A")) {
+        const v4 = parseStrictIpv4(ip);
+        if (v4) {
+          if (isPrivateIpv4(v4)) {
+            return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IP" };
           }
-        } else if (ans.type === 28 || (ans.type === undefined && rrType === "AAAA")) {
-          const v6 = parseIpv6Groups(ip);
-          if (v6) {
-            if (isPrivateIpv6(v6)) {
-              return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IPV6" };
-            }
-            const key = `v6:${v6.map((g) => g.toString(16)).join(":")}`;
-            if (!seenCanonicalIps.has(key)) {
-              seenCanonicalIps.add(key);
-              pinnedIps.push(ip.replace(/^\[|\]$/g, "").toLowerCase());
-            }
+          const normalized = v4.join(".");
+          const key = `v4:${normalized}`;
+          if (!seenCanonicalIps.has(key)) {
+            seenCanonicalIps.add(key);
+            pinnedIps.push(normalized);
+          }
+        }
+      } else if (ans.type === 28 || (ans.type === undefined && rrType === "AAAA")) {
+        const v6 = parseIpv6Groups(ip);
+        if (v6) {
+          if (isPrivateIpv6(v6)) {
+            return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IPV6" };
+          }
+          const key = `v6:${v6.map((g) => g.toString(16)).join(":")}`;
+          if (!seenCanonicalIps.has(key)) {
+            seenCanonicalIps.add(key);
+            pinnedIps.push(ip.replace(/^\[|\]$/g, "").toLowerCase());
           }
         }
       }
-    } catch {
-      // Static checks enforced; requireDnsAnswer fails closed below when set.
     }
   }
 
@@ -413,8 +455,13 @@ export async function verifyNoDnsRebindBeforeSend(
 }
 
 /**
- * Wraps an outbound fetcher with pre-send DNS-rebinding verification and strict hostname + IP pinning
- * without leaking internal metadata headers to external endpoints.
+ * Wraps an outbound fetcher with pre-send DNS-rebinding verification and strict hostname + IP-set
+ * validation without leaking internal metadata headers to external endpoints.
+ *
+ * Note: Cloudflare Workers `fetch` lacks socket-level IP pinning, so this wrapper re-validates DNS
+ * immediately before send and relies on Cloudflare's edge egress block against private IPs to close
+ * the remaining TOCTOU window. Self-hosted or non-Workers runtimes should route untrusted egress
+ * through a pinning proxy.
  */
 export function createIpPinnedFetch(
   fetcher: typeof fetch,

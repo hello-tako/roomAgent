@@ -76,13 +76,32 @@ async function requireHumanOwnerOrManager(
         ),
       };
     }
+    if (principal.reason === "TOTP_CHECK_FAILED" || principal.reason === "STORAGE_ERROR") {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            error: {
+              code: principal.reason,
+              message: "Session verification is temporarily unavailable.",
+              request_id: requestId,
+            },
+          },
+          503,
+        ),
+      };
+    }
+    const code = principal.reason || "SESSION_INVALID";
     return {
       ok: false,
       response: c.json(
         {
           error: {
-            code: "SESSION_INVALID",
-            message: "Human session is not valid.",
+            code,
+            message:
+              code === "TOTP_REQUIRED"
+                ? "Two-factor authentication is required."
+                : "Human session is not valid.",
             request_id: requestId,
           },
         },
@@ -203,11 +222,21 @@ interface ActiveRoomEmployee {
   display_name: string;
 }
 
-function tokenizeMatchWords(value: string): string[] {
-  return value
-    .normalize("NFC")
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
+function normalizeMatchText(value: string): string {
+  return value.normalize("NFKC").toLowerCase().normalize("NFC");
+}
+
+export function tokenizeMatchWords(value: string): string[] {
+  return normalizeMatchText(value)
+    .replace(
+      /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])([A-Za-z0-9])/gu,
+      "$1 $2",
+    )
+    .replace(
+      /([A-Za-z0-9])([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu,
+      "$1 $2",
+    )
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
     .filter((part) => part.length > 0);
 }
 
@@ -226,7 +255,7 @@ function containsTokenPhrase(haystack: readonly string[], needle: readonly strin
   return false;
 }
 
-function matchPlaybookStepEmployee(
+export function matchPlaybookStepEmployee(
   recommendedTemplates: readonly string[] | undefined,
   roomEmployees: readonly ActiveRoomEmployee[],
 ): ActiveRoomEmployee | null {
@@ -238,14 +267,14 @@ function matchPlaybookStepEmployee(
     const needles = [
       ...new Set(
         [
-          trimmed.toLowerCase(),
-          trimmed.replace(/-/g, " ").toLowerCase(),
-          tpl?.name.trim().toLowerCase() ?? "",
+          normalizeMatchText(trimmed),
+          normalizeMatchText(trimmed.replace(/-/g, " ")),
+          tpl ? normalizeMatchText(tpl.name.trim()) : "",
         ].filter((v) => v.length > 0),
       ),
     ];
     const exact = roomEmployees.find((emp) =>
-      needles.includes(emp.display_name.trim().toLowerCase()),
+      needles.includes(normalizeMatchText(emp.display_name.trim())),
     );
     if (exact) return exact;
     const needleTokenPhrases = needles

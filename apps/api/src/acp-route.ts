@@ -2,6 +2,7 @@ import { isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
+import { limitedBody } from "./platform-control";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { isDpopTaskTokenAuthorization, type DpopTaskTokenBinding } from "./v10-protocol-mesh";
 import { recordServerUsageMeters } from "./w7-metering-billing";
@@ -12,6 +13,7 @@ type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
 
 export const ACP_PROTOCOL_VERSION = "2026-01";
+const MAX_ACP_BODY_BYTES = 65_536;
 const ACP_MODES = new Set(["code", "architect", "ask", "daily"]);
 
 type ResolvedAcpPrincipal = {
@@ -97,7 +99,7 @@ function rpcErr(
   id: string | number | null,
   code: number,
   message: string,
-  status: 200 | 400 | 401 | 403 | 404 = 200,
+  status: 200 | 400 | 401 | 403 | 404 | 413 = 200,
 ): Response {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }), {
     status,
@@ -159,9 +161,13 @@ export function registerAcpRoutes(app: ApiApp): void {
       return rpcErr(null, -32004, "Organization was not found.", 404);
     }
 
+    const rawBody = await limitedBody(c.req.raw, MAX_ACP_BODY_BYTES);
+    if (rawBody === null) {
+      return rpcErr(null, -32600, "Request body too large.", 413);
+    }
     let body: unknown;
     try {
-      body = await c.req.json();
+      body = JSON.parse(rawBody);
     } catch {
       return rpcErr(null, -32700, "Parse error.", 400);
     }
@@ -460,11 +466,20 @@ export function registerAcpRoutes(app: ApiApp): void {
           employeeId: principal.actorId,
           roomId,
           repo: null,
+          ...(principal.dpopBinding ? { onlyMine: true } : {}),
         });
         if (res.decision !== "ALLOW") {
           return rpcErr(rpcId, -32003, "Lease listing denied.", 403);
         }
-        return rpcOk(rpcId, { leases: res.leases.slice(0, 50) });
+        const filteredLeases = principal.dpopBinding
+          ? res.leases.filter(
+              (lease) =>
+                lease.taskId === principal.dpopBinding!.taskId &&
+                lease.employeeId === principal.actorId &&
+                (lease.roomId === null || lease.roomId === principal.dpopBinding!.roomId),
+            )
+          : res.leases;
+        return rpcOk(rpcId, { leases: filteredLeases.slice(0, 50) });
       }
       const nowIso = new Date().toISOString();
       const rows = await c.env.DB.prepare(

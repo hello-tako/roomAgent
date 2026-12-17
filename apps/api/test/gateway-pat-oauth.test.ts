@@ -1,5 +1,6 @@
 import { env, exports } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import worker from "../src/index";
 import {
   assertSafeWebhookUrl,
   dispatchOrgWebhooks,
@@ -920,22 +921,44 @@ describe("Gateway Bot PAT, REST v1, and MCP OAuth 2.1", () => {
     });
     expect(badPush.status).toBe(400);
 
-    const goodPush = await exports.default.fetch(`https://api.kumiro.test/orgs/${ws.org.id}/a2a`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${ws.humanToken}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: "req-4",
-        method: "tasks/pushNotificationConfig/set",
-        params: {
-          id: sendJson.result.id,
-          pushNotificationConfig: { url: "https://hooks.kumiro.test/a2a-push" },
-        },
-      }),
+    const testEnv = Object.create(env, { ENV: { value: "test", enumerable: true } }) as Env;
+    const origFetch = globalThis.fetch.bind(globalThis);
+    const dohSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://cloudflare-dns.com/dns-query")) {
+        const isA = url.includes("type=A&") || url.endsWith("type=A");
+        return Response.json(
+          { Answer: isA ? [{ type: 1, data: "93.184.216.34" }] : [] },
+          { status: 200, headers: { "content-type": "application/dns-json" } },
+        );
+      }
+      return origFetch(input, init);
     });
+    let goodPush: Response;
+    try {
+      goodPush = await worker.fetch(
+        new Request(`https://api.kumiro.test/orgs/${ws.org.id}/a2a`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${ws.humanToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: "req-4",
+            method: "tasks/pushNotificationConfig/set",
+            params: {
+              id: sendJson.result.id,
+              pushNotificationConfig: { url: "https://hooks.kumiro.test/a2a-push" },
+            },
+          }),
+        }),
+        testEnv,
+      );
+    } finally {
+      dohSpy.mockRestore();
+    }
     expect(goodPush.status).toBe(200);
 
     const cancelRes = await exports.default.fetch(`https://api.kumiro.test/orgs/${ws.org.id}/a2a`, {

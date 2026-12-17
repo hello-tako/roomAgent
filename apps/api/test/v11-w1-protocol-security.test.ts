@@ -1,7 +1,7 @@
 import { createId, sha256Hex } from "@ai-company/domain";
-import { evictDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { dispatchA2APushNotifications } from "../src/a2a-route";
 import { generateGatewayToken, randomHex } from "../src/gateway-auth";
 import worker from "../src/index";
@@ -11,7 +11,7 @@ import {
   computeEcP256JwkThumbprintB64Url,
   type EcP256PublicJwk,
 } from "../src/v9-dpop-merkle-admin2";
-import { signWebhookPayload } from "../src/webhooks-route";
+import { resolveAndPinSafeEgressTarget, signWebhookPayload } from "../src/webhooks-route";
 import {
   agentStub,
   artifactStub,
@@ -20,6 +20,7 @@ import {
   openBrowserSession,
   organizationStub,
   roomStub,
+  taskStub,
 } from "./helpers";
 
 const BASE_URL = "https://api.kumiro.test";
@@ -223,11 +224,37 @@ async function setupWorkspace(label: string) {
   };
 }
 
+function stubPublicDoh(ip = "93.184.216.34") {
+  const origFetch = globalThis.fetch.bind(globalThis);
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith("https://cloudflare-dns.com/dns-query")) {
+      const isA = url.includes("type=A&") || url.endsWith("type=A");
+      return Response.json(
+        { Answer: isA ? [{ type: 1, data: ip }] : [] },
+        { status: 200, headers: { "content-type": "application/dns-json" } },
+      );
+    }
+    return origFetch(input, init);
+  });
+}
+
 describe("Wave V11-1 protocol security hardening", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("A2A enforces push-config scopes, room membership, encrypted pushToken, and DPoP request forwarding", async () => {
+    stubPublicDoh();
     const ws = await setupWorkspace("V11 A2A");
     const encEnv = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: TEST_ENC_KEY });
     const noKeyEnv = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: "" });
+    const localNoKeyEnv = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      ENV: "test",
+      WEBHOOK_ENCRYPTION_KEY: "",
+    });
     const shortKeyEnv = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: "too-short" });
 
     const a2a = (
@@ -381,12 +408,19 @@ describe("Wave V11-1 protocol security hardening", () => {
     expect(beforeRow?.push_token_hash).toBeNull();
     expect(beforeRow?.push_url).toBeNull();
 
-    // 6. Without pushToken, missing encryption key remains allowed for backwards compatibility
-    const noTokenOk = await a2a(
+    // 6. Without pushToken, missing encryption key is rejected in deployed/unset ENV (503) and allowed only in local/test ENV
+    const deployedNoTokenFail = await a2a(
       "tasks/pushNotificationConfig/set",
       { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/a2a-plain" } },
       { authorization: `Bearer ${ws.ownerToken}` },
       noKeyEnv,
+    );
+    expect(deployedNoTokenFail.status).toBe(503);
+    const noTokenOk = await a2a(
+      "tasks/pushNotificationConfig/set",
+      { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/a2a-plain" } },
+      { authorization: `Bearer ${ws.ownerToken}` },
+      localNoKeyEnv,
     );
     expect(noTokenOk.status).toBe(200);
 
@@ -508,7 +542,11 @@ describe("Wave V11-1 protocol security hardening", () => {
         return new Response("ok", { status: 200 });
       },
       5000,
-      async () => Response.json({ Answer: [] }),
+      async () =>
+        Response.json(
+          { Answer: [{ type: 1, data: "93.184.216.34" }] },
+          { headers: { "content-type": "application/dns-json" } },
+        ),
     );
     expect(queuedRes.outcome).toBe("delivered");
     expect(capturedQueued[0]?.get("x-a2a-notification-token")).toBe(pushTokenValue);
@@ -1241,5 +1279,577 @@ describe("Wave V11-1 protocol security hardening", () => {
       }),
     );
     expect(replayUse.status).toBe(401);
+  });
+
+  it("Gate E H4/M8: A2A push config & dispatch fail closed on DoH failures/private IPs and deployed ENV without encryption key", async () => {
+    const ws = await setupWorkspace("V11 GateE H4");
+    const encEnv = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: TEST_ENC_KEY });
+    const a2a = (
+      method: string,
+      params: Record<string, unknown>,
+      headers: Record<string, string>,
+      runtimeEnv: Env = encEnv,
+    ) =>
+      worker.fetch(
+        new Request(`${BASE_URL}/orgs/${ws.org.id}/a2a`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        }),
+        runtimeEnv,
+        dummyCtx,
+      );
+
+    // Parallel A and AAAA DoH lookup check (M5 support)
+    const startedTypes: string[] = [];
+    const resolvers: Array<() => void> = [];
+    const parallelPromise = resolveAndPinSafeEgressTarget(
+      "https://parallel.kumiro.test/hook",
+      (async (input) => {
+        const url = String(input);
+        const rr = url.endsWith("type=AAAA") ? "AAAA" : "A";
+        startedTypes.push(rr);
+        await new Promise<void>((resolve) => resolvers.push(resolve));
+        return Response.json({ Answer: rr === "A" ? [{ type: 1, data: "93.184.216.34" }] : [] });
+      }) as typeof fetch,
+      { requireDnsAnswer: true },
+    );
+    expect(startedTypes.sort()).toEqual(["A", "AAAA"]);
+    for (const resolve of resolvers) resolve();
+    const parallelRes = await parallelPromise;
+    expect(parallelRes.ok).toBe(true);
+
+    const createRes = await a2a(
+      "message/send",
+      {
+        employee_id: ws.memberEmp.id,
+        room_id: ws.roomA.id,
+        message: { role: "user", parts: [{ text: "Check push egress" }] },
+      },
+      { authorization: `Bearer ${ws.ownerToken}` },
+    );
+    expect(createRes.status).toBe(200);
+    const { id: a2aTaskId, task_id: linkedTaskId } = (
+      (await createRes.json()) as { result: { id: string; task_id: string } }
+    ).result;
+
+    // M8: deployed ENV without WEBHOOK_ENCRYPTION_KEY rejects pushNotificationConfig/set with 503 even without pushToken
+    const publicSpy = stubPublicDoh();
+    const prodNoKeyEnv = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      ENV: "prod-kumiro",
+      ACCESS_AUD: "",
+      OAUTH_ENABLED: "1",
+      WEBHOOK_ENCRYPTION_KEY: "",
+    });
+    const prodRes = await a2a(
+      "tasks/pushNotificationConfig/set",
+      { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/no-tok" } },
+      { authorization: `Bearer ${ws.ownerToken}` },
+      prodNoKeyEnv,
+    );
+    expect(prodRes.status).toBe(503);
+    const prodBody = (await prodRes.json()) as { error: { data?: { code?: string } } };
+    expect(prodBody.error.data?.code).toBe("ENCRYPTION_KEY_UNCONFIGURED");
+    const prodRow = await env.DB.prepare(
+      `SELECT push_url FROM a2a_tasks WHERE org_id = ? AND id = ?`,
+    )
+      .bind(ws.org.id, a2aTaskId)
+      .first<{ push_url: string | null }>();
+    expect(prodRow?.push_url).toBeNull();
+    publicSpy.mockRestore();
+
+    // H4: empty Answer, HTTP 500, and private IP DoH responses all fail closed on config set
+    const badDohResponses: Array<() => Response> = [
+      () => Response.json({ Answer: [] }, { headers: { "content-type": "application/dns-json" } }),
+      () => new Response("upstream error", { status: 500 }),
+      () =>
+        Response.json(
+          { Answer: [{ type: 1, data: "10.0.0.8" }] },
+          { headers: { "content-type": "application/dns-json" } },
+        ),
+    ];
+    for (const makeResp of badDohResponses) {
+      const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => makeResp());
+      const res = await a2a(
+        "tasks/pushNotificationConfig/set",
+        { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/blocked" } },
+        { authorization: `Bearer ${ws.ownerToken}` },
+      );
+      expect(res.status).toBe(400);
+      spy.mockRestore();
+    }
+
+    // Store a valid push config while DoH resolves publicly, then confirm dispatchA2APushNotifications & executePushDeliveryJob fail closed
+    const okSpy = stubPublicDoh();
+    expect(
+      (
+        await a2a(
+          "tasks/pushNotificationConfig/set",
+          { id: a2aTaskId, pushNotificationConfig: { url: "https://hooks.kumiro.test/ok" } },
+          { authorization: `Bearer ${ws.ownerToken}` },
+        )
+      ).status,
+    ).toBe(200);
+    okSpy.mockRestore();
+
+    let outboundHits = 0;
+    const outboundFetch: typeof fetch = async () => {
+      outboundHits += 1;
+      return new Response("ok", { status: 200 });
+    };
+    for (const makeResp of badDohResponses) {
+      const badDns: typeof fetch = async () => makeResp();
+      const dispatched = await dispatchA2APushNotifications(
+        encEnv,
+        ws.org.id,
+        linkedTaskId,
+        "task.updated",
+        { room_id: ws.roomA.id, event_id: `evt_${randomHex(4)}` },
+        outboundFetch,
+        2000,
+        badDns,
+      );
+      expect(dispatched).toEqual({ attempted: 0, delivered: 0 });
+      const queued = await executePushDeliveryJob(
+        encEnv,
+        {
+          kind: "v7_push_delivery",
+          job_kind: "a2a_push",
+          org_id: ws.org.id,
+          target_id: a2aTaskId,
+          delivery_id: `whd_${randomHex(8)}`,
+          event_id: `evt_${randomHex(4)}`,
+          event_type: "task.updated",
+          room_id: ws.roomA.id,
+          payload: { subject_id: linkedTaskId },
+          attempt: 1,
+        },
+        outboundFetch,
+        2000,
+        badDns,
+      );
+      expect(queued.outcome).toBe("dead_letter");
+    }
+    expect(outboundHits).toBe(0);
+  });
+
+  it("Gate E H5/M7: A2A message/send validates room_id & membership on empty parts, enforces W7 RBAC on org-level tasks, and guards tasks/cancel", async () => {
+    const ws = await setupWorkspace("V11 GateE H5");
+    const otherWs = await setupWorkspace("V11 GateE H5 Other");
+    const baseEnv = withEnv({ V7_GATEWAY_ENABLED: "1" });
+    const w7Env = withEnv({ V7_GATEWAY_ENABLED: "1", W7_TEAM_RBAC_V2_ENABLED: "1" });
+    const a2a = (
+      method: string,
+      params: Record<string, unknown>,
+      headers: Record<string, string>,
+      runtimeEnv: Env = baseEnv,
+    ) =>
+      worker.fetch(
+        new Request(`${BASE_URL}/orgs/${ws.org.id}/a2a`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        }),
+        runtimeEnv,
+        dummyCtx,
+      );
+
+    // Invalid room_id values with empty parts -> 400
+    for (const badRoom of ["not-a-room", "", 123, { id: ws.roomA.id }]) {
+      const res = await a2a(
+        "message/send",
+        {
+          employee_id: ws.memberEmp.id,
+          room_id: badRoom,
+          message: { role: "user", parts: [] },
+        },
+        { authorization: `Bearer ${ws.ownerToken}` },
+      );
+      expect(res.status).toBe(400);
+    }
+
+    // Unknown and cross-org room_id with empty parts -> 404
+    for (const missingRoom of [createId("room"), otherWs.roomA.id]) {
+      const res = await a2a(
+        "message/send",
+        {
+          employee_id: ws.memberEmp.id,
+          room_id: missingRoom,
+          message: { role: "user", parts: [] },
+        },
+        { authorization: `Bearer ${ws.ownerToken}` },
+      );
+      expect(res.status).toBe(404);
+    }
+
+    // Non-member employee with empty parts -> 403
+    const outsiderPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.outsiderEmp.id,
+      kind: "bot_pat",
+      scopes: ["task.create", "task.cancel", "task.read"],
+    });
+    const outsiderSend = await a2a(
+      "message/send",
+      {
+        employee_id: ws.memberEmp.id,
+        room_id: ws.roomA.id,
+        message: { role: "user", parts: [] },
+      },
+      { authorization: `Bearer ${outsiderPat.raw}` },
+    );
+    expect(outsiderSend.status).toBe(403);
+
+    // Member employee with empty parts creates an unlinked A2A task in roomA
+    const memberPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["task.create", "task.cancel", "task.read"],
+    });
+    const memberSend = await a2a(
+      "message/send",
+      {
+        employee_id: ws.memberEmp.id,
+        room_id: ws.roomA.id,
+        message: { role: "user", parts: [] },
+      },
+      { authorization: `Bearer ${memberPat.raw}` },
+    );
+    expect(memberSend.status).toBe(200);
+    const unlinked = ((await memberSend.json()) as { result: { id: string; task_id: null } })
+      .result;
+    expect(unlinked.task_id).toBeNull();
+
+    // M7: unrelated room-member employee cannot cancel memberEmp's unlinked A2A task (403)
+    const ownerActor = {
+      orgId: ws.org.id,
+      actorType: "human" as const,
+      actorId: ws.org.createdByUserId,
+    };
+    const peerEmp = await hire(ws.store, ws.org.id, "GateE Peer");
+    await ws.orgDo.adoptEmployee({ ...ownerActor, employeeId: peerEmp.id });
+    const empRole = await ws.store.getRoleByCode(ws.org.id, "manager");
+    await ws.orgDo.assignRole({ ...ownerActor, employeeId: peerEmp.id, roleId: empRole!.id });
+    await roomStub(ws.org.id, ws.roomA.id).join({
+      ...ownerActor,
+      roomId: ws.roomA.id,
+      employeeId: peerEmp.id,
+    });
+    const peerPat = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: peerEmp.id,
+      kind: "bot_pat",
+      scopes: ["task.cancel", "task.read"],
+    });
+    expect(
+      (await a2a("tasks/cancel", { id: unlinked.id }, { authorization: `Bearer ${peerPat.raw}` }))
+        .status,
+    ).toBe(403);
+
+    // M7: canceling a completed unlinked task returns 409 INVALID_TRANSITION
+    await env.DB.prepare(`UPDATE a2a_tasks SET state = 'completed' WHERE org_id = ? AND id = ?`)
+      .bind(ws.org.id, unlinked.id)
+      .run();
+    const cancelCompleted = await a2a(
+      "tasks/cancel",
+      { id: unlinked.id },
+      { authorization: `Bearer ${memberPat.raw}` },
+    );
+    expect(cancelCompleted.status).toBe(409);
+    expect(
+      ((await cancelCompleted.json()) as { error: { data?: { code?: string } } }).error.data?.code,
+    ).toBe("INVALID_TRANSITION");
+
+    // H5: org-level (room_id: null) A2A task enforces W7 RBAC for billing-bound admin human
+    const orgLevelRes = await a2a(
+      "message/send",
+      { employee_id: ws.memberEmp.id, message: { role: "user", parts: [] } },
+      { authorization: `Bearer ${ws.ownerToken}` },
+    );
+    expect(orgLevelRes.status).toBe(200);
+    const orgLevelId = ((await orgLevelRes.json()) as { result: { id: string } }).result.id;
+
+    await ws.orgDo.upsertHumanMember({
+      ...ownerActor,
+      targetUserId: ws.outsiderUser.id,
+      role: "admin",
+    });
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO w7_org_role_bindings
+         (id, org_id, user_id, role, room_scope_json, status, granted_by, created_at, updated_at)
+       VALUES (?, ?, ?, 'billing', '[]', 'active', ?, ?, ?)`,
+    )
+      .bind(
+        `w7rb_${randomHex(12)}`,
+        ws.org.id,
+        ws.outsiderUser.id,
+        ws.org.createdByUserId,
+        nowIso,
+        nowIso,
+      )
+      .run();
+    const billingGet = await a2a(
+      "tasks/get",
+      { id: orgLevelId },
+      { authorization: `Bearer ${ws.outsiderHumanToken}` },
+      w7Env,
+    );
+    expect(billingGet.status).toBe(403);
+    const billingSend = await a2a(
+      "message/send",
+      { employee_id: ws.memberEmp.id, message: { role: "user", parts: [] } },
+      { authorization: `Bearer ${ws.outsiderHumanToken}` },
+      w7Env,
+    );
+    expect(billingSend.status).toBe(403);
+  });
+
+  it("Gate E M9/M10/M11/M12: ACP DPoP lease isolation & 64 KiB body limit, AgentDO transient D1 isolation, and TaskDO handoff room membership", async () => {
+    const ws = await setupWorkspace("V11 GateE M9");
+    const ownerActor = {
+      orgId: ws.org.id,
+      actorType: "human" as const,
+      actorId: ws.org.createdByUserId,
+    };
+    const peerEmp = await hire(ws.store, ws.org.id, "GateE Lease Peer");
+    await ws.orgDo.adoptEmployee({ ...ownerActor, employeeId: peerEmp.id });
+    const empRole = await ws.store.getRoleByCode(ws.org.id, "employee");
+    await ws.orgDo.assignRole({ ...ownerActor, employeeId: peerEmp.id, roleId: empRole!.id });
+    await roomStub(ws.org.id, ws.roomA.id).join({
+      ...ownerActor,
+      roomId: ws.roomA.id,
+      employeeId: peerEmp.id,
+    });
+
+    const tStub = taskStub(ws.org.id);
+    const t1 = await tStub.execute({
+      ...ownerActor,
+      idempotencyKey: `ge_t1_${randomHex(6)}`,
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: "Task 1",
+      objective: "Obj 1",
+      roomId: ws.roomA.id,
+      dependsOn: [],
+    });
+    const t2 = await tStub.execute({
+      ...ownerActor,
+      idempotencyKey: `ge_t2_${randomHex(6)}`,
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: "Task 2",
+      objective: "Obj 2",
+      roomId: ws.roomA.id,
+      dependsOn: [],
+    });
+    expect(t1.decision).toBe("ALLOW");
+    expect(t2.decision).toBe("ALLOW");
+
+    const l1 = await tStub.acquireLease({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      taskId: t1.taskId!,
+      repo: "kumiro/demo",
+      paths: ["src/one.ts"],
+      idempotencyKey: `ge_l1_${randomHex(6)}`,
+    });
+    const l2 = await tStub.acquireLease({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      taskId: t2.taskId!,
+      repo: "kumiro/demo",
+      paths: ["src/two.ts"],
+      idempotencyKey: `ge_l2_${randomHex(6)}`,
+    });
+    const l3 = await tStub.acquireLease({
+      orgId: ws.org.id,
+      employeeId: peerEmp.id,
+      taskId: t1.taskId!,
+      repo: "kumiro/demo",
+      paths: ["src/peer.ts"],
+      idempotencyKey: `ge_l3_${randomHex(6)}`,
+    });
+    expect([l1.decision, l2.decision, l3.decision]).toEqual(["ALLOW", "ALLOW", "ALLOW"]);
+
+    // M9: DPoP token bound to (roomA, t1, memberEmp) sees only l1
+    const dpopEnv = withEnv({ V7_GATEWAY_ENABLED: "1", V10_PROTOCOL_MESH_ENABLED: "1" });
+    const dpopKey = await generateDpopKeyPair();
+    const dpopTok = await insertDpopToken({
+      orgId: ws.org.id,
+      roomId: ws.roomA.id,
+      taskId: t1.taskId!,
+      employeeId: ws.memberEmp.id,
+      issuedByUserId: ws.org.createdByUserId,
+      dpopJkt: dpopKey.jkt,
+      scopes: ["room.read"],
+    });
+    const acpUrl = `${BASE_URL}/orgs/${ws.org.id}/acp`;
+    const proof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      publicJwk: dpopKey.publicJwk,
+      htm: "POST",
+      htu: acpUrl,
+      accessToken: dpopTok.raw,
+    });
+    const leaseRes = await worker.fetch(
+      new Request(acpUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `DPoP ${dpopTok.raw}`,
+          dpop: proof,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "fs/list_leases",
+          params: { room_id: ws.roomA.id },
+        }),
+      }),
+      dpopEnv,
+      dummyCtx,
+    );
+    expect(leaseRes.status).toBe(200);
+    const leaseBody = (await leaseRes.json()) as {
+      result: { leases: Array<{ leaseId: string; taskId: string; employeeId: string }> };
+    };
+    expect(leaseBody.result.leases.map((l) => l.leaseId)).toEqual([l1.lease!.leaseId]);
+
+    // M10: ACP body > 64 KiB returns 413
+    const oversizedAcp = await worker.fetch(
+      new Request(acpUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ws.ownerToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "initialize",
+          pad: "x".repeat(70_000),
+        }),
+      }),
+      dpopEnv,
+      dummyCtx,
+    );
+    expect(oversizedAcp.status).toBe(413);
+
+    // M12: TaskDO isHandoff to a non-member of current.room_id returns DENY NOT_MEMBER
+    const assigned = await tStub.execute({
+      ...ownerActor,
+      idempotencyKey: `ge_asg_${randomHex(6)}`,
+      command: "assign",
+      taskId: t1.taskId!,
+      assigneeId: ws.memberEmp.id,
+      title: null,
+      objective: null,
+      roomId: null,
+      dependsOn: [],
+    });
+    expect(assigned.decision).toBe("ALLOW");
+    const badHandoff = await tStub.execute({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      idempotencyKey: `ge_ho_bad_${randomHex(6)}`,
+      command: "assign",
+      taskId: t1.taskId!,
+      assigneeId: ws.outsiderEmp.id,
+      isHandoff: true,
+      title: null,
+      objective: null,
+      roomId: null,
+      dependsOn: [],
+    });
+    expect(badHandoff.decision).toBe("DENY");
+    expect(badHandoff.reason).toBe("NOT_MEMBER");
+
+    // M11: transient D1 error on one gateway stream socket does not close it or abort delivery to remaining sockets
+    const pat1 = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["room.read"],
+    });
+    const pat2 = await insertGatewayToken({
+      orgId: ws.org.id,
+      actorType: "employee",
+      actorId: ws.memberEmp.id,
+      kind: "bot_pat",
+      scopes: ["room.read"],
+    });
+    const streamUrl = `${BASE_URL}/orgs/${ws.org.id}/agents/${ws.memberEmp.id}/stream`;
+    const open = (raw: string) =>
+      worker.fetch(
+        new Request(streamUrl, {
+          headers: { Upgrade: "websocket", authorization: `Bearer ${raw}` },
+        }),
+        withEnv({ V7_GATEWAY_ENABLED: "1" }),
+        dummyCtx,
+      );
+    const res1 = await open(pat1.raw);
+    const res2 = await open(pat2.raw);
+    expect([res1.status, res2.status]).toEqual([101, 101]);
+    const sock1 = res1.webSocket!;
+    const sock2 = res2.webSocket!;
+    sock1.accept();
+    sock2.accept();
+    const frames1: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const frames2: Array<{ type: string; data: Record<string, unknown> }> = [];
+    let sock1Closed = false;
+    sock1.addEventListener("message", (ev) =>
+      frames1.push(JSON.parse(String(ev.data)) as { type: string; data: Record<string, unknown> }),
+    );
+    sock2.addEventListener("message", (ev) =>
+      frames2.push(JSON.parse(String(ev.data)) as { type: string; data: Record<string, unknown> }),
+    );
+    sock1.addEventListener("close", () => {
+      sock1Closed = true;
+    });
+    await vi.waitFor(() => {
+      expect(frames1.some((f) => f.type === "stream.ready")).toBe(true);
+      expect(frames2.some((f) => f.type === "stream.ready")).toBe(true);
+    });
+
+    const aStub = agentStub(ws.org.id, ws.memberEmp.id);
+    await runInDurableObject(aStub, (instance) => {
+      const rec = instance as unknown as {
+        checkGatewayStreamAuth: (...args: unknown[]) => Promise<unknown>;
+      };
+      const orig = rec.checkGatewayStreamAuth.bind(instance);
+      rec.checkGatewayStreamAuth = async (...args: unknown[]) => {
+        if (args[1] === pat1.id) {
+          throw new Error("D1_TRANSIENT");
+        }
+        return orig(...args);
+      };
+    });
+    await aStub.pushStreamEvent({
+      orgId: ws.org.id,
+      employeeId: ws.memberEmp.id,
+      type: "room.message",
+      data: { room_id: ws.roomA.id, body: "after-transient-d1" },
+    });
+    await vi.waitFor(() =>
+      expect(
+        frames2.some((f) => f.type === "room.message" && f.data.body === "after-transient-d1"),
+      ).toBe(true),
+    );
+    expect(
+      frames1.some((f) => f.type === "room.message" && f.data.body === "after-transient-d1"),
+    ).toBe(false);
+    expect(sock1Closed).toBe(false);
+    sock1.close();
+    sock2.close();
   });
 });

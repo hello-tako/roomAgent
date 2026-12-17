@@ -988,7 +988,12 @@ export async function executeHostedRunnerJob(
     if (!addressedByBroadcast && allowHere) {
       // RoomDO records a delivery row only for members that were online|idle and unmuted
       // when @here was published, so delayed or stale jobs cannot wake excluded runners.
-      const deliveries = await stub.listDeliveries({ ...actor, seq: job.trigger_seq, limit: 200 });
+      const deliveries = await stub.listDeliveries({
+        ...actor,
+        seq: job.trigger_seq,
+        employeeId: job.employee_id,
+        limit: 1,
+      });
       addressedByBroadcast =
         deliveries.decision === "ALLOW" &&
         deliveries.deliveries.some((d) => d.employeeId === job.employee_id);

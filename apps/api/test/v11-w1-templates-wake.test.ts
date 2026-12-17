@@ -11,6 +11,7 @@ import {
 } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it, onTestFinished } from "vitest";
+import { matchPlaybookStepEmployee, tokenizeMatchWords } from "../src/bots-playbooks-route";
 import { executeHostedRunnerJob } from "../src/hosted-runner";
 import worker from "../src/index";
 import type { HostedRunnerQueueJob } from "../src/push-queue";
@@ -18,6 +19,7 @@ import { createStudio, hire, organizationStub, roomStub } from "./helpers";
 
 function withEnv(overrides: Record<string, unknown> = {}): Env {
   const baseOverrides: Record<string, unknown> = {
+    ENV: "test",
     V7_GATEWAY_ENABLED: "1",
     ...overrides,
   };
@@ -1007,5 +1009,56 @@ describe("V11 W1-C: Bot templates, quick-connect URLs/cookies, playbook assignme
         )
       ).outcome,
     ).toBe("completed");
+  });
+
+  it("Gate E M15: normalizes NFKC/NFC and splits CJK-Latin boundaries without splitting combining marks", async () => {
+    expect(matchPlaybookStepEmployee(["cue"], [{ id: "emp_1", display_name: "担当Cue" }])?.id).toBe(
+      "emp_1",
+    );
+    expect(matchPlaybookStepEmployee(["cue"], [{ id: "emp_2", display_name: "Cueさん" }])?.id).toBe(
+      "emp_2",
+    );
+    expect(matchPlaybookStepEmployee(["cue"], [{ id: "emp_3", display_name: "Ｃｕｅ" }])?.id).toBe(
+      "emp_3",
+    );
+
+    const geminiTokens = tokenizeMatchWords("Gem\u0130ni");
+    expect(geminiTokens).toHaveLength(1);
+    expect(geminiTokens).not.toContain("gemi");
+    expect(
+      matchPlaybookStepEmployee(["gemi"], [{ id: "emp_4", display_name: "Gem\u0130ni" }]),
+    ).toBeNull();
+
+    expect(
+      matchPlaybookStepEmployee(["muse"], [{ id: "emp_5", display_name: "Muse\u0332" }]),
+    ).toBeNull();
+
+    // End-to-end playbook run verification
+    const { store, org } = await createStudio("V11 GateE M15");
+    const { cookieHeader, csrfToken } = await seedCookieSession(org.id, org.createdByUserId, "m15");
+    const e = withEnv({ W1_SECURITY_HARDENING_ENABLED: "1" });
+    for (const label of ["担当Cue", "Cueさん", "Ｃｕｅ"]) {
+      const room = await store.createRoom(org.id, { name: `m15-${label}`, departmentId: null });
+      const emp = await joinEmployee(store, org.id, org.createdByUserId, room.id, label);
+      const res = await apiFetch(
+        e,
+        `/v1/orgs/${org.id}/rooms/${room.id}/playbooks/meeting-to-action-items/run`,
+        { method: "POST", headers: { cookie: cookieHeader, "x-csrf-token": csrfToken }, json: {} },
+      );
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as { tasks: Array<{ assignee_id: string | null }> };
+      expect(body.tasks[0]?.assignee_id).toBe(emp.id);
+    }
+
+    const markRoom = await store.createRoom(org.id, { name: "m15-mark", departmentId: null });
+    await joinEmployee(store, org.id, org.createdByUserId, markRoom.id, "Muse\u0332");
+    const markRes = await apiFetch(
+      e,
+      `/v1/orgs/${org.id}/rooms/${markRoom.id}/playbooks/research-brief-pipeline/run`,
+      { method: "POST", headers: { cookie: cookieHeader, "x-csrf-token": csrfToken }, json: {} },
+    );
+    expect(markRes.status).toBe(201);
+    const markBody = (await markRes.json()) as { tasks: Array<{ assignee_id: string | null }> };
+    expect(markBody.tasks.every((t) => t.assignee_id === null)).toBe(true);
   });
 });

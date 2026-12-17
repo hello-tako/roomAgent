@@ -51,7 +51,10 @@ async function setup() {
   });
   await store.addRoomMember(orgId, roomId, actorId);
   const invoke = vi.fn<(job: unknown) => Promise<void>>().mockResolvedValue(undefined);
-  const e = Object.create(env, { AGENT_DELIVERY: { value: { send: invoke } } }) as Env;
+  const e = Object.create(env, {
+    AGENT_DELIVERY: { value: { send: invoke } },
+    ENV: { value: "test", enumerable: true },
+  }) as Env;
   const api = (
     route: string,
     body?: unknown,
@@ -571,7 +574,7 @@ it("gates room webhooks before DNS, preserves one backoff retry and binds the de
     payload: { actor_type: "employee", actor_id: a.actorId, body: "placeholder-text" },
     attempt: 1,
   };
-  const dns = vi.fn(async () => Response.json({ Answer: [] }));
+  const dns = vi.fn(async () => Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] }));
   const send = vi
     .fn(async () => new Response("ok"))
     .mockResolvedValueOnce(new Response(null, { status: 503 }));
@@ -686,10 +689,27 @@ it("gates actual linked A2A pushes before DNS, recovers a crash after consume an
     message: { parts: [{ text: "placeholder-task" }] },
   });
   expect(task_id).toBeTruthy();
-  await rpc("tasks/pushNotificationConfig/set", {
-    id,
-    pushNotificationConfig: { url: "https://placeholder-a2a.test/push" },
+  const origFetch = globalThis.fetch.bind(globalThis);
+  const dohSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith("https://cloudflare-dns.com/dns-query")) {
+      const isA = url.includes("type=A&") || url.endsWith("type=A");
+      return Response.json(
+        { Answer: isA ? [{ type: 1, data: "93.184.216.34" }] : [] },
+        { status: 200, headers: { "content-type": "application/dns-json" } },
+      );
+    }
+    return origFetch(input, init);
   });
+  try {
+    await rpc("tasks/pushNotificationConfig/set", {
+      id,
+      pushNotificationConfig: { url: "https://placeholder-a2a.test/push" },
+    });
+  } finally {
+    dohSpy.mockRestore();
+  }
   const event = buildTaskEvent({
     ...a.owner,
     command: "create",
@@ -708,7 +728,7 @@ it("gates actual linked A2A pushes before DNS, recovers a crash after consume an
   await enqueueDomainPushJobs(a.e, event);
   const job = a.invoke.mock.calls[0]![0] as PushDeliveryQueueJob;
   expect(job.job_kind).toBe("a2a_push");
-  const dns = vi.fn(async () => Response.json({ Answer: [] }));
+  const dns = vi.fn(async () => Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] }));
   const send = vi.fn(async () => new Response("ok"));
   const deliver = (j = job) => executePushDeliveryJob(a.e, j, send, 5000, dns);
   expect((await deliver()).outcome).toBe("delivered");
@@ -885,7 +905,7 @@ it("keeps employee-triggered agent wakes independent of outbound policy", async 
       job,
       async () => new Response("ok"),
       5000,
-      async () => Response.json({ Answer: [] }),
+      async () => Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] }),
     );
   expect((await wake()).outcome).toBe("delivered");
   await a.api(policy, outbound);

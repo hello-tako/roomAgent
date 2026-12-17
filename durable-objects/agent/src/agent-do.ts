@@ -727,13 +727,19 @@ export class AgentDO extends DurableObject<AgentEnv> {
           continue;
         }
         if (att.authKind === "gateway") {
-          const check = await this.checkGatewayStreamAuth(
-            bound,
-            att.gatewayTokenId ?? "",
-            att.gatewayTokenKind,
-            att.gatewayExpiresAt ?? null,
-            checkNowIso,
-          );
+          let check: { ok: true } | { ok: false; reason: string };
+          try {
+            check = await this.checkGatewayStreamAuth(
+              bound,
+              att.gatewayTokenId ?? "",
+              att.gatewayTokenKind,
+              att.gatewayExpiresAt ?? null,
+              checkNowIso,
+            );
+          } catch {
+            // Transient D1 error: fail closed for this socket without closing or aborting peers.
+            continue;
+          }
           if (!check.ok) {
             this.closeSocket(socket, check.reason);
             continue;
@@ -925,7 +931,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
     const bound = this.bound();
     const closedSockets = new Set<WebSocket>();
     for (const socket of this.ctx.getWebSockets()) {
-      const streamAtt = readStreamAttachment(socket);
+      let streamAtt = readStreamAttachment(socket);
       if (streamAtt) {
         if (streamAtt.authKind === "gateway" && socket.readyState === WebSocket.OPEN) {
           const expiresAtMs = streamAtt.gatewayExpiresAt
@@ -941,14 +947,19 @@ export class AgentDO extends DurableObject<AgentEnv> {
             closedSockets.add(socket);
             continue;
           }
-          const check = await this.checkGatewayStreamAuth(
-            bound,
-            streamAtt.gatewayTokenId ?? "",
-            streamAtt.gatewayTokenKind,
-            streamAtt.gatewayExpiresAt ?? null,
-            nowIso,
-          );
-          if (!check.ok) {
+          let check: { ok: true } | { ok: false; reason: string } | null = null;
+          try {
+            check = await this.checkGatewayStreamAuth(
+              bound,
+              streamAtt.gatewayTokenId ?? "",
+              streamAtt.gatewayTokenKind,
+              streamAtt.gatewayExpiresAt ?? null,
+              nowIso,
+            );
+          } catch {
+            // Transient D1 error: skip auth-close for this socket and continue to remaining sockets.
+          }
+          if (check && !check.ok) {
             this.closeSocket(socket, check.reason);
             closedSockets.add(socket);
             continue;
@@ -956,8 +967,12 @@ export class AgentDO extends DurableObject<AgentEnv> {
           if (socket.readyState !== WebSocket.OPEN) {
             continue;
           }
+          streamAtt = readStreamAttachment(socket);
+          if (!streamAtt) {
+            continue;
+          }
         }
-        if (!edgePerf && streamAtt.nextPingAt <= now) {
+        if (!edgePerf && socket.readyState === WebSocket.OPEN && streamAtt.nextPingAt <= now) {
           const missedPongs = streamAtt.awaitingPong
             ? streamAtt.missedPongs + 1
             : streamAtt.missedPongs;
