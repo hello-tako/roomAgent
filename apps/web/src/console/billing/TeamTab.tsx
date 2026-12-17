@@ -1,7 +1,7 @@
 import { Check, Copy, MailPlus, RefreshCw, Shield, Trash2, Users } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { ConfirmDialog } from "../../../../../packages/ui/src/ConfirmDialog";
+import { ConfirmDialog } from "@ai-company/ui/ConfirmDialog";
 import {
   errorText,
   inviteWorkspaceMember,

@@ -2,9 +2,7 @@ import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
 import { apiHref } from "./origin";
 import { getHuman, notifyUnauthorized } from "./session";
 
-export function isV10FeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && err.code === "FEATURE_DISABLED";
-}
+export { isFeatureDisabledError as isV10FeatureDisabledError } from "./errors";
 
 function orgPath(orgId: string, suffix: string): string {
   return `/orgs/${encodeURIComponent(orgId)}${suffix}`;

@@ -162,10 +162,7 @@ export interface ExternalShareRecord {
   created_at: string;
 }
 
-/** Returns true only when a W3 backend route responded with 404 FEATURE_DISABLED. */
-export function isFeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 404 && err.code === "FEATURE_DISABLED";
-}
+export { isFeatureDisabledError } from "./errors";
 
 const EXPLICIT_CURSOR_DOCS = new WeakSet<CollabDocRecord>();
 

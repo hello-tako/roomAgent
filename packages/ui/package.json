@@ -3,10 +3,21 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./AlertBanner": "./src/AlertBanner.tsx",
+    "./Badge": "./src/Badge.tsx",
     "./BrandMark": "./src/BrandMark.tsx",
+    "./Button": "./src/Button.tsx",
+    "./Card": "./src/Card.tsx",
     "./ConfirmDialog": "./src/ConfirmDialog.tsx",
+    "./EmptyState": "./src/EmptyState.tsx",
+    "./Input": "./src/Input.tsx",
+    "./PageHeader": "./src/PageHeader.tsx",
+    "./Select": "./src/Select.tsx",
+    "./Tabs": "./src/Tabs.tsx",
+    "./Textarea": "./src/Textarea.tsx",
     "./theme": "./src/theme.ts"
   },
   "dependencies": {

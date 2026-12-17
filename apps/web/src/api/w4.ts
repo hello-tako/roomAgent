@@ -264,11 +264,10 @@ export interface EducationSubmissionRecord {
   created_at: string;
 }
 
-export function isW4FeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && err.code === "FEATURE_DISABLED";
-}
-
-export const isFeatureDisabledError = isW4FeatureDisabledError;
+export {
+  isFeatureDisabledError,
+  isFeatureDisabledError as isW4FeatureDisabledError,
+} from "./errors";
 
 async function fetchPackExportText(path: string, jsonKey: string): Promise<string> {
   const human = getHuman();

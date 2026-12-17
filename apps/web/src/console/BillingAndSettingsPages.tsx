@@ -2,7 +2,7 @@ import { Check, Copy, Download, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { ConfirmDialog } from "../../../../packages/ui/src/ConfirmDialog";
+import { ConfirmDialog } from "@ai-company/ui/ConfirmDialog";
 import {
   ApiError,
   cancelOrgDeletion,

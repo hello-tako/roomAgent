@@ -1,24 +1,32 @@
-import { createElement as h, useId } from "react";
+import { createElement as h, useId, type SVGProps } from "react";
 import { tokens } from "../../brand/src/tokens";
 
+export interface BrandMarkProps {
+  size?: number;
+  decorative?: boolean;
+  className?: string;
+}
+
 /** Accessible Kumiro Convergence Prism mark, shared by pre-rendered and client surfaces. */
-export function BrandMark({ size = 26 }: { size?: number }) {
+export function BrandMark({ size = 26, decorative = false, className }: BrandMarkProps) {
   const uid = useId().replace(/:/g, "");
   const bgId = `km-bm-bg-${uid}`;
   const glowId = `km-bm-glow-${uid}`;
   const wingId = `km-bm-wing-${uid}`;
   const coreId = `km-bm-core-${uid}`;
 
+  const svgProps: SVGProps<SVGSVGElement> = {
+    width: size,
+    height: size,
+    viewBox: "0 0 64 64",
+    fill: "none",
+    ...(decorative ? { "aria-hidden": true } : { role: "img", "aria-label": "Kumiro" }),
+    ...(className ? { className } : {}),
+  };
+
   return h(
     "svg",
-    {
-      width: size,
-      height: size,
-      viewBox: "0 0 64 64",
-      fill: "none",
-      role: "img",
-      "aria-label": "Kumiro",
-    },
+    svgProps,
     h(
       "defs",
       null,

@@ -1,4 +1,4 @@
-import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
+import { makeIdempotencyKey, requestJson } from "./kumiro";
 import { apiHref } from "./origin";
 
 export type ChatChannel = "slack" | "discord" | "telegram" | "line" | "teams" | "email";
@@ -186,13 +186,10 @@ export interface PublicWebhookTestResult {
   signature_header?: string;
 }
 
-export function isW5FeatureDisabledError(err: unknown): boolean {
-  if (!(err instanceof ApiError)) return false;
-  if (err.status === 404) return err.code === "FEATURE_DISABLED";
-  return err.code === "FEATURE_DISABLED";
-}
-
-export const isFeatureDisabledError = isW5FeatureDisabledError;
+export {
+  isFeatureDisabledError,
+  isFeatureDisabledError as isW5FeatureDisabledError,
+} from "./errors";
 
 function roomIntegrationsBase(orgId: string, roomId: string): string {
   return `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}`;

@@ -11,9 +11,8 @@ export const tokens = {
   ink: "#090D1A",
   white: "#FFFFFF",
 
-  /* Backward-compatible core keys remapped to V9 Optical Cobalt & Prism Cyan */
+  /* Backward-compatible core keys remapped to Optical Cobalt */
   indigo: "#2E44E6",
-  coral: "#06B6D4",
   cream: "#F6F8FC",
 
   /* Electric Cobalt-Indigo Scale */
@@ -29,7 +28,7 @@ export const tokens = {
   "indigo-900": "#161D63",
   "indigo-950": "#0C103B",
 
-  /* Optical Prism Cyan Scale (also exposed via legacy coral-* keys) */
+  /* Optical Prism Cyan Scale */
   "cyan-50": "#ECFEFF",
   "cyan-100": "#E0F7FF",
   "cyan-200": "#BAE6FD",
@@ -41,18 +40,6 @@ export const tokens = {
   "cyan-800": "#075985",
   "cyan-900": "#0C4A6E",
   "cyan-950": "#082F49",
-
-  "coral-50": "#ECFEFF",
-  "coral-100": "#E0F7FF",
-  "coral-200": "#BAE6FD",
-  "coral-300": "#67E8F9",
-  "coral-400": "#22D3EE",
-  "coral-500": "#06B6D4",
-  "coral-600": "#0284C7",
-  "coral-700": "#0369A1",
-  "coral-800": "#075985",
-  "coral-900": "#0C4A6E",
-  "coral-950": "#082F49",
 
   radiusXs: "6px",
   radiusSm: "8px",
@@ -104,7 +91,8 @@ export const themes = {
     backdrop: "rgba(9, 13, 26, 0.48)",
     border: "#DCE3EE",
     borderSubtle: "#E7ECF4",
-    borderStrong: "#64748B",
+    borderSoft: "#CBD5E1",
+    borderStrong: "#7E8DA1",
     focusRing: "#2E44E6",
     text: "#090D1A",
     textSecondary: "#334155",
@@ -120,9 +108,6 @@ export const themes = {
     cyanText: "#0369A1",
     cyanSoft: "#E6F6FE",
     cyanBorder: "#38BDF8",
-    coralText: "#0369A1",
-    coralSoft: "#E6F6FE",
-    coralBorder: "#38BDF8",
     success: "#047857",
     successSoft: "#E6F7F0",
     successBorder: "#34D399",
@@ -151,6 +136,7 @@ export const themes = {
     backdrop: "rgba(3, 6, 14, 0.72)",
     border: "#1E293B",
     borderSubtle: "#162032",
+    borderSoft: "#334155",
     borderStrong: "#64748B",
     focusRing: "#818CF8",
     text: "#F8FAFC",
@@ -167,9 +153,6 @@ export const themes = {
     cyanText: "#38BDF8",
     cyanSoft: "#08283D",
     cyanBorder: "#0284C7",
-    coralText: "#38BDF8",
-    coralSoft: "#08283D",
-    coralBorder: "#0284C7",
     success: "#34D399",
     successSoft: "#06281E",
     successBorder: "#10B981",

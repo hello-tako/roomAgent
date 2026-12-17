@@ -87,9 +87,8 @@
   --k-alabaster: #f6f8fc;
   --k-ink: #090d1a;
 
-  /* Backward-compatible brand scale aliases (remapped to V9 Optical Cobalt & Prism Cyan) */
+  /* Backward-compatible brand scale aliases (remapped to V9 Optical Cobalt & Alabaster) */
   --k-indigo: #2e44e6;
-  --k-coral: #06b6d4;
   --k-cream: #f6f8fc;
 
   /* Electric Cobalt-Indigo Scale */
@@ -105,7 +104,7 @@
   --k-indigo-900: #161d63;
   --k-indigo-950: #0c103b;
 
-  /* Optical Prism Cyan Scale (legacy --k-coral-* aliases cleanly remapped) */
+  /* Optical Prism Cyan Scale */
   --k-cyan-50: #ecfeff;
   --k-cyan-100: #e0f7ff;
   --k-cyan-200: #bae6fd;
@@ -117,18 +116,6 @@
   --k-cyan-800: #075985;
   --k-cyan-900: #0c4a6e;
   --k-cyan-950: #082f49;
-
-  --k-coral-50: var(--k-cyan-50);
-  --k-coral-100: var(--k-cyan-100);
-  --k-coral-200: var(--k-cyan-200);
-  --k-coral-300: var(--k-cyan-300);
-  --k-coral-400: var(--k-cyan-400);
-  --k-coral-500: var(--k-cyan-500);
-  --k-coral-600: var(--k-cyan-600);
-  --k-coral-700: var(--k-cyan-700);
-  --k-coral-800: var(--k-cyan-800);
-  --k-coral-900: var(--k-cyan-900);
-  --k-coral-950: var(--k-cyan-950);
 
   /* Optical Light Surfaces & Elevation (L > 0.88 on all base surfaces) */
   --k-bg: #f6f8fc;
@@ -148,7 +135,8 @@
   /* Borders & Focus Ring (WCAG 1.4.11 >= 3:1 for control borders & focus) */
   --k-border: #dce3ee;
   --k-border-subtle: #e7ecf4;
-  --k-border-strong: #64748b;
+  --k-border-soft: #cbd5e1;
+  --k-border-strong: #7e8da1;
   --k-focus-ring: #2e44e6;
 
   /* 3-Tier Obsidian Slate Ink (WCAG AA/AAA >= 6.8:1 across all light surfaces) */
@@ -170,10 +158,6 @@
   --k-cyan-text: #0369a1;
   --k-cyan-soft: #e6f6fe;
   --k-cyan-border: #38bdf8;
-
-  --k-coral-text: #0369a1;
-  --k-coral-soft: #e6f6fe;
-  --k-coral-border: #38bdf8;
 
   /* Semantic Statuses (all mathematically >= 4.94:1 on soft & white surfaces) */
   --k-success: #047857;
@@ -287,6 +271,7 @@
   /* Borders & Focus Ring (WCAG 1.4.11 >= 3.45:1 across all dark surfaces) */
   --k-border: #1e293b;
   --k-border-subtle: #162032;
+  --k-border-soft: #334155;
   --k-border-strong: #64748b;
   --k-focus-ring: #818cf8;
 
@@ -310,10 +295,6 @@
   --k-cyan-text: #38bdf8;
   --k-cyan-soft: #08283d;
   --k-cyan-border: #0284c7;
-
-  --k-coral-text: #38bdf8;
-  --k-coral-soft: #08283d;
-  --k-coral-border: #0284c7;
 
   /* Semantic Statuses (all mathematically >= 6.11:1 on dark & soft surfaces) */
   --k-success: #34d399;

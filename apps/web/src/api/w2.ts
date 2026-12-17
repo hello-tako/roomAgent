@@ -197,10 +197,7 @@ export interface CloudWorktreeLogsResult {
   created_at: string;
 }
 
-/** Returns true only when a W2 backend route responded with 404 FEATURE_DISABLED. */
-export function isFeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 404 && err.code === "FEATURE_DISABLED";
-}
+export { isFeatureDisabledError } from "./errors";
 
 /** Returns true when a Cloud Worktree route responded with 402 PLAN_UPGRADE_REQUIRED. */
 export function isPlanUpgradeRequiredError(err: unknown): boolean {

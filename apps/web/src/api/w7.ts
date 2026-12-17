@@ -1,5 +1,5 @@
 import { assertSafeDodoRedirectUrl } from "./billing";
-import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
+import { makeIdempotencyKey, requestJson } from "./kumiro";
 
 export type UsageMetricKey =
   | "agent_messages"
@@ -198,9 +198,7 @@ export interface ReferralAttributionRecord {
   updated_at: string;
 }
 
-export function isW7FeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 404 && err.code === "FEATURE_DISABLED";
-}
+export { isFeatureDisabledError as isW7FeatureDisabledError } from "./errors";
 
 function orgPath(orgId: string, suffix: string): string {
   return `/orgs/${encodeURIComponent(orgId)}${suffix}`;

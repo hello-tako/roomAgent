@@ -1,8 +1,6 @@
-import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
+import { makeIdempotencyKey, requestJson } from "./kumiro";
 
-export function isV9FeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && err.code === "FEATURE_DISABLED";
-}
+export { isFeatureDisabledError as isV9FeatureDisabledError } from "./errors";
 
 function orgPath(orgId: string, suffix: string): string {
   return `/orgs/${encodeURIComponent(orgId)}${suffix}`;

@@ -12,10 +12,7 @@ import {
   type BillingInterval,
   type PlanTier,
 } from "../../../../../packages/domain/src/plans";
-import {
-  ConfirmDialog,
-  type ConfirmDialogTone,
-} from "../../../../../packages/ui/src/ConfirmDialog";
+import { ConfirmDialog, type ConfirmDialogTone } from "@ai-company/ui/ConfirmDialog";
 import {
   cancelUnifiedSubscription,
   changeUnifiedPlan,

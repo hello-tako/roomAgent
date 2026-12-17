@@ -17,7 +17,7 @@ import {
   THEME_STORAGE_KEY,
   writeStoredTheme,
   type ThemeMode,
-} from "../../../../packages/ui/src/theme";
+} from "@ai-company/ui/theme";
 import { useOptionalLocale, type Locale } from "./i18n";
 
 export {

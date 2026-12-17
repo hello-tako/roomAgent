@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState, type ComponentType, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
-import { ConfirmDialog, type ConfirmDialogTone } from "../../../../packages/ui/src/ConfirmDialog";
+import { ConfirmDialog, type ConfirmDialogTone } from "@ai-company/ui/ConfirmDialog";
 import { TeamTab } from "./billing/TeamTab";
 import type { UnifiedBillingSummary } from "../api/billing";
 import { errorText } from "../api/kumiro";
@@ -1766,7 +1766,7 @@ export function W7CommercialPage() {
                     required
                     value={salesEmail}
                     onChange={(e) => setSalesEmail(e.target.value)}
-                    placeholder="placeholder-lead@kumiro.example"
+                    placeholder="buyer@team.example"
                     className={inputCls}
                   />
                 </div>
