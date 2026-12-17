@@ -961,9 +961,9 @@ describe("M1 Gate E: Backend Ops / Email / SCIM / ContactSales / History / Princ
     const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
     const oldIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
     const newIso = new Date().toISOString();
-    const oldDoneId = createId("tsk");
-    const oldWorkingId = createId("tsk");
-    const newDoneId = createId("tsk");
+    const oldDoneId = createId("task");
+    const oldWorkingId = createId("task");
+    const newDoneId = createId("task");
 
     await env.DB.batch([
       env.DB.prepare(
