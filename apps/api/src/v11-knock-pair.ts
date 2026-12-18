@@ -1286,9 +1286,9 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
     }
 
     const claim = await c.env.DB.prepare(
-      `SELECT id, org_id, room_id, code_challenge, status,
-              approved_moderation_mode, approved_employee_id,
-              issued_token_enc, issued_at, claimed_at, expires_at
+      `SELECT pc.id, pc.org_id, pc.room_id, pc.code_challenge, pc.status,
+              pc.approved_moderation_mode, pc.approved_employee_id,
+              pc.issued_token_enc, pc.issued_at, pc.claimed_at, pc.expires_at
        FROM v11_pair_claims pc
        JOIN organizations o ON o.id = pc.org_id AND o.status = 'active'
        JOIN rooms r ON r.org_id = pc.org_id AND r.id = pc.room_id AND r.status = 'active'
