@@ -93,6 +93,7 @@ export function PendingApprovalCard({
               <button
                 type="button"
                 disabled={busy}
+                aria-label={`${t("publish")}: ${item.actor_name}`}
                 onClick={() => void run("approve")}
                 className="inline-flex items-center gap-1 rounded-lg bg-[var(--k-accent)] px-2.5 py-1 text-[12px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-45"
               >
@@ -102,7 +103,11 @@ export function PendingApprovalCard({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setEditing(true)}
+                aria-label={`${t("edit")}: ${item.actor_name}`}
+                onClick={() => {
+                  setDraft(item.body);
+                  setEditing(true);
+                }}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)] disabled:opacity-45"
               >
                 <Edit3 className="h-3 w-3" aria-hidden="true" />
@@ -111,6 +116,7 @@ export function PendingApprovalCard({
               <button
                 type="button"
                 disabled={busy}
+                aria-label={`${t("reject")}: ${item.actor_name}`}
                 onClick={() => void run("reject")}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-danger)] disabled:opacity-45"
               >
