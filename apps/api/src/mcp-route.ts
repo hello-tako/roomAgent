@@ -4909,7 +4909,7 @@ export function registerMcpRoutes(
         }
         const clientIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "unknown";
         const employeeRateKey = `mcp-events-sub:employee:${employee.orgId}:${employee.employeeId}`;
-        const ipRateKey = `mcp-events-sub:ip:${employee.orgId}:${clientIp}`;
+        const ipRateKey = `mcp-events-sub:ip:${employee.orgId}:${await digest(clientIp)}`;
         if (
           (await bumped(c.env.DB, employeeRateKey, 60, 10)) ||
           (await bumped(c.env.DB, ipRateKey, 60, 30))
