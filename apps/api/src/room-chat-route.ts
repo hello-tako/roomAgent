@@ -65,7 +65,9 @@ function mapPrincipalFailure(c: Ctx, reason: string, notFoundMessage: string): R
     reason === "CSRF_INVALID" ||
     reason === "NO_SCOPE" ||
     reason === "NO_PERMISSION" ||
-    reason === "SUSPENDED_AGENT_DENY";
+    reason === "SUSPENDED_AGENT_DENY" ||
+    reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+    reason === "SCOPE_ATTENUATED_DENIED";
   return jsonErr(
     c,
     forbidden ? 403 : 401,
@@ -116,7 +118,11 @@ async function authorizeRoomMember(
               SELECT 1 FROM room_memberships m
               WHERE m.org_id = r.org_id AND m.room_id = r.id
                 AND m.employee_id = ? AND m.status = 'active'
-            ) AS joined
+            ) AS joined,
+            (
+              SELECT e.moderation_mode FROM employees e
+              WHERE e.org_id = r.org_id AND e.id = ? LIMIT 1
+            ) AS moderation_mode
      FROM rooms r
      JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
      LEFT JOIN room_roles rr
@@ -124,8 +130,15 @@ async function authorizeRoomMember(
       AND rr.actor_type = ? AND rr.actor_id = ?
      WHERE r.org_id = ? AND r.id = ? AND r.status = 'active'`,
   )
-    .bind(principal.actorId, principal.actorType, principal.actorId, principal.orgId, roomId)
-    .first<{ room_role: string | null; joined: number }>();
+    .bind(
+      principal.actorId,
+      principal.actorId,
+      principal.actorType,
+      principal.actorId,
+      principal.orgId,
+      roomId,
+    )
+    .first<{ room_role: string | null; joined: number; moderation_mode: string | null }>();
   if (!row) {
     return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
   }
@@ -135,6 +148,9 @@ async function authorizeRoomMember(
     }
     if (row.room_role === "agent_readonly" && !READONLY_SCOPES.has(scope)) {
       return jsonErr(c, 403, "FORBIDDEN", "Read-only agents cannot perform mutations.");
+    }
+    if (row.moderation_mode === "read_only" && !READONLY_SCOPES.has(scope)) {
+      return jsonErr(c, 403, "AGENT_READ_ONLY", "Read-only agents cannot perform mutations.");
     }
   } else {
     const w7Rbac = await enforceW7RoomRbacIfEnabled(

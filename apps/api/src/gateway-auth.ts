@@ -166,7 +166,7 @@ export async function resolveGatewayPrincipal(
         displayName: dpop.displayName,
         tokenId: dpop.tokenId,
         tokenKind: "dpop_ephemeral_task",
-        roomId: null,
+        roomId: dpop.binding.roomId ?? null,
         roles: dpop.roles,
         permissions: dpop.permissions,
         scopes: dpop.scopes,
@@ -185,9 +185,10 @@ export async function resolveGatewayPrincipal(
   const hash = await sha256Hex(raw);
   const row = await env.DB.prepare(
     `SELECT t.id, t.org_id, t.actor_type, t.actor_id, t.token_kind, t.scopes_json,
-            t.room_id, t.expires_at, t.revoked_at, o.status AS org_status
+            t.room_id, t.expires_at, t.revoked_at, o.status AS org_status, r.status AS room_status
      FROM gateway_tokens t
      JOIN organizations o ON o.id = t.org_id
+     LEFT JOIN rooms r ON r.org_id = t.org_id AND r.id = t.room_id
      WHERE t.token_hash = ? AND t.token_kind IN ('bot_pat', 'oauth_access')`,
   )
     .bind(hash)
@@ -202,9 +203,15 @@ export async function resolveGatewayPrincipal(
       expires_at: string | null;
       revoked_at: string | null;
       org_status: string;
+      room_status: string | null;
     }>();
 
-  if (!row || row.revoked_at || row.org_status !== "active") {
+  if (
+    !row ||
+    row.revoked_at ||
+    row.org_status !== "active" ||
+    (row.room_id && row.room_status !== "active")
+  ) {
     return { decision: "DENY", reason: "SESSION_INVALID" };
   }
 

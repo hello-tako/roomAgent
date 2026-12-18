@@ -216,6 +216,14 @@ export interface RoomMessageCommand extends ActorCommand {
   replyToSeq?: number | null;
   taskId?: string | null;
   attachmentsJson?: string | null;
+  moderationApproved?: boolean;
+}
+
+export interface PairedGuestMembershipCommand {
+  orgId: string;
+  roomId: string;
+  actorId: string;
+  employeeId: string;
 }
 
 export interface RoomTaskCommand extends ActorCommand {
@@ -824,6 +832,248 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
   }
 
+  private async openPairedGuest(
+    command: PairedGuestMembershipCommand,
+    adminAction: "agent.invite" | "agent.remove",
+    write: boolean,
+  ): Promise<RoomDecision> {
+    const bound = this.bound();
+    if (
+      !bound ||
+      command.orgId !== bound.orgId ||
+      command.roomId !== bound.roomId ||
+      !isId(command.actorId, "usr") ||
+      !isId(command.employeeId, "emp")
+    ) {
+      return deny("TENANT_BOUNDARY", this.seq());
+    }
+    if (!(await this.roomExists(bound))) {
+      return deny("TENANT_BOUNDARY", 0);
+    }
+    this.ctx.storage.transactionSync(() => {
+      this.ensureMeta(bound.orgId, bound.roomId);
+    });
+    const orgStub = this.env.ORGANIZATION.getByName(`org:${command.orgId}`);
+    const adminDecision = await orgStub.authorize({
+      orgId: command.orgId,
+      actorType: "human",
+      actorId: command.actorId,
+      action: adminAction,
+      writeRoomId: write ? command.roomId : null,
+      resourceType: "room",
+      resourceId: command.roomId,
+    });
+    if (adminDecision.decision === "ALLOW") {
+      return allow(this.seq());
+    }
+    const readDecision = await orgStub.authorize({
+      orgId: command.orgId,
+      actorType: "human",
+      actorId: command.actorId,
+      action: "room.read",
+      writeRoomId: null,
+      resourceType: "room",
+      resourceId: command.roomId,
+    });
+    if (readDecision.decision === "DENY") {
+      return deny(readDecision.reason, this.seq());
+    }
+    const row = await this.env.DB.prepare(
+      `SELECT o.created_by_user_id AS owner_id,
+              o.status AS org_status,
+              m.role AS member_role,
+              m.status AS member_status,
+              r.role AS room_role,
+              e.is_guest AS is_guest,
+              e.owner_user_id AS guest_owner_id
+       FROM organizations o
+       LEFT JOIN organization_human_memberships m
+         ON m.org_id = o.id AND m.user_id = ?
+       LEFT JOIN room_roles r
+         ON r.org_id = o.id AND r.room_id = ? AND r.actor_type = 'human' AND r.actor_id = ?
+       LEFT JOIN employees e
+         ON e.org_id = o.id AND e.id = ?
+       WHERE o.id = ?
+       LIMIT 1`,
+    )
+      .bind(command.actorId, command.roomId, command.actorId, command.employeeId, command.orgId)
+      .first<{
+        owner_id: string;
+        org_status: string;
+        member_role: string | null;
+        member_status: string | null;
+        room_role: string | null;
+        is_guest: number | null;
+        guest_owner_id: string | null;
+      }>();
+    if (!row || row.org_status !== "active") {
+      return deny("TENANT_BOUNDARY", this.seq());
+    }
+    const isOwner = row.owner_id === command.actorId;
+    const isActiveNonViewer =
+      isOwner || (row.member_status === "active" && row.member_role !== "viewer");
+    if (
+      !isActiveNonViewer ||
+      (row.room_role !== "owner" && row.room_role !== "approver") ||
+      row.is_guest !== 1 ||
+      row.guest_owner_id !== command.actorId
+    ) {
+      return deny("NO_PERMISSION", this.seq());
+    }
+    if (!isOwner && this.env.W7_TEAM_RBAC_V2_ENABLED === "1") {
+      try {
+        const w7Row = await this.env.DB.prepare(
+          `SELECT role FROM w7_org_role_bindings
+           WHERE org_id = ? AND user_id = ? AND status = 'active'
+           ORDER BY updated_at DESC, id ASC
+           LIMIT 1`,
+        )
+          .bind(command.orgId, command.actorId)
+          .first<{ role: string }>();
+        if (w7Row?.role === "billing" || w7Row?.role === "guest") {
+          return deny("NO_PERMISSION", this.seq());
+        }
+      } catch (err) {
+        if (!/no such table:\s*w7_org_role_bindings/i.test(String(err))) {
+          return deny("NO_PERMISSION", this.seq());
+        }
+      }
+    }
+    return allow(this.seq());
+  }
+
+  async joinPairedGuest(command: PairedGuestMembershipCommand): Promise<RoomMutation> {
+    const opened = await this.openPairedGuest(command, "agent.invite", false);
+    if (opened.decision === "DENY") {
+      return { ...opened, event: null, duplicate: false };
+    }
+    const status = await this.employeeStatus(command.orgId, command.employeeId);
+    if (!status) {
+      return { ...deny("TENANT_BOUNDARY", opened.seq), event: null, duplicate: false };
+    }
+    if (status === "suspended") {
+      return { ...deny("SUSPENDED_AGENT_DENY", opened.seq), event: null, duplicate: false };
+    }
+    const existing = await this.activeMembership(command.orgId, command.roomId, command.employeeId);
+    if (existing) {
+      return { ...allow(opened.seq), event: null, duplicate: true };
+    }
+    const membershipId = createId("rmem");
+    const at = new Date().toISOString();
+    try {
+      await this.env.DB.prepare(
+        `INSERT INTO room_memberships (
+           id, org_id, room_id, employee_id, status, joined_at, left_at
+         ) VALUES (?, ?, ?, ?, 'active', ?, NULL)`,
+      )
+        .bind(membershipId, command.orgId, command.roomId, command.employeeId, at)
+        .run();
+    } catch (error) {
+      if (alreadyMember(error)) {
+        this.upsertLocalMember(command.employeeId, membershipId, "active", at, null);
+        return { ...allow(this.seq()), event: null, duplicate: true };
+      }
+      if (tenantMismatch(error)) {
+        return { ...deny("TENANT_BOUNDARY", this.seq()), event: null, duplicate: false };
+      }
+      throw error;
+    }
+    this.upsertLocalMember(command.employeeId, membershipId, "active", at, null);
+    const applied = this.append({
+      type: "member.joined",
+      actorType: "human",
+      actorId: command.actorId,
+      idempotencyKey: null,
+      data: {
+        employee_id: command.employeeId,
+        membership_id: membershipId,
+        actor_id: command.actorId,
+        actor_type: "human",
+        at,
+      },
+    });
+    if (!applied) {
+      return { ...deny("TENANT_BOUNDARY", this.seq()), event: null, duplicate: false };
+    }
+    await this.project(command.orgId, command.roomId, applied);
+    this.broadcast(applied.envelope);
+    return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
+  }
+
+  async leavePairedGuest(command: PairedGuestMembershipCommand): Promise<RoomMutation> {
+    const opened = await this.openPairedGuest(command, "agent.remove", true);
+    if (opened.decision === "DENY") {
+      return { ...opened, event: null, duplicate: false };
+    }
+    const membership = await this.membership(command.orgId, command.roomId, command.employeeId);
+    if (!membership) {
+      return { ...deny("NOT_MEMBER", opened.seq), event: null, duplicate: false };
+    }
+    if (membership.status === "left") {
+      return { ...allow(opened.seq), event: null, duplicate: true };
+    }
+    const at = new Date().toISOString();
+    this.ctx.storage.sql.exec(
+      `UPDATE members SET status = 'left', left_at = ? WHERE employee_id = ?`,
+      at,
+      command.employeeId,
+    );
+    await this.env.DB.prepare(
+      `UPDATE room_memberships
+       SET status = 'left', left_at = ?
+       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
+    )
+      .bind(at, command.orgId, command.roomId, command.employeeId)
+      .run();
+    const applied = this.append({
+      type: "member.left",
+      actorType: "human",
+      actorId: command.actorId,
+      idempotencyKey: null,
+      data: {
+        employee_id: command.employeeId,
+        actor_id: command.actorId,
+        actor_type: "human",
+        at,
+      },
+    });
+    if (!applied) {
+      return { ...deny("TENANT_BOUNDARY", this.seq()), event: null, duplicate: false };
+    }
+    await this.project(command.orgId, command.roomId, applied);
+    this.broadcast(applied.envelope);
+    this.revokeSockets(command.employeeId, "MEMBERSHIP_LEFT");
+    return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
+  }
+
+  async moderationPreflight(command: {
+    orgId: string;
+    roomId: string;
+    employeeId: string;
+  }): Promise<
+    { ok: true } | { ok: false; reason: "TENANT_BOUNDARY" | "ROOM_PAUSED" | "AGENT_MUTED" }
+  > {
+    const bound = this.bound();
+    if (
+      !bound ||
+      command.orgId !== bound.orgId ||
+      command.roomId !== bound.roomId ||
+      !isId(command.employeeId, "emp")
+    ) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    if (!(await this.roomExists(bound))) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    if (this.currentRoomState() === "paused") {
+      return { ok: false, reason: "ROOM_PAUSED" };
+    }
+    if (this.isAgentMuted(command.employeeId)) {
+      return { ok: false, reason: "AGENT_MUTED" };
+    }
+    return { ok: true };
+  }
+
   async isMember(input: { orgId: string; roomId: string; employeeId: string }): Promise<{
     decision: "ALLOW" | "DENY";
     isMember: boolean;
@@ -1386,6 +1636,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const opened = await this.open(command, "room.message.send");
     const access = opened.decision === "DENY" ? opened : await this.requireMember(command);
     if (access) return { ...access, id: null };
+    if (command.actorType === "employee" && this.env.DB) {
+      const modRow = await this.env.DB.prepare(
+        `SELECT moderation_mode FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
+      )
+        .bind(command.orgId, command.actorId)
+        .first<{ moderation_mode: string | null }>();
+      if (modRow?.moderation_mode === "read_only") {
+        return { ...deny("AGENT_READ_ONLY", this.seq()), id: null };
+      }
+    }
     const reject = (reason: string) => ({ ...deny(reason, this.seq()), id: null });
     const key = idempotencyKey(command.idempotencyKey);
     if (
@@ -1619,6 +1879,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
         if (modRow?.moderation_mode === "read_only") {
           return { ...deny("AGENT_READ_ONLY", this.seq()), event: null, duplicate: false };
         }
+        if (
+          modRow?.moderation_mode === "approve_before_post" &&
+          command.moderationApproved !== true
+        ) {
+          return { ...deny("MODERATION_REQUIRED", this.seq()), event: null, duplicate: false };
+        }
       }
       const rateLimit = this.checkAgentRateLimit(command.actorId, nowMs);
       if (rateLimit.limited) {
@@ -1719,13 +1985,15 @@ export class RoomDO extends DurableObject<RoomEnv> {
           command.actorType,
           command.actorId,
           typeof published.event.data.body === "string" ? published.event.data.body : "",
-          { allowAgentWakes, mentionTargets: mentionsJson !== null ? targets : [] },
+          {
+            allowAgentWakes,
+            includeMcpEvents: true,
+            mentionTargets: mentionsJson !== null ? targets : [],
+          },
         );
       } else if (
         this.env.V11_MCP_2_CIMD_ENABLED === "1" ||
-        this.env.V11_MCP_2_CIMD_ENABLED === "true" ||
-        this.env.V11_KNOCK_PAIR_ENABLED === "1" ||
-        this.env.V11_KNOCK_PAIR_ENABLED === "true"
+        this.env.V11_KNOCK_PAIR_ENABLED === "1"
       ) {
         await this.enqueueAgentWakes(
           command.orgId,
@@ -1739,6 +2007,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           {
             allowAgentWakes,
             includeBridges: false,
+            includeMcpEvents: true,
             mentionTargets: mentionsJson !== null ? targets : [],
           },
         );
@@ -1848,7 +2117,34 @@ export class RoomDO extends DurableObject<RoomEnv> {
           "external_chat",
           externalActorId,
           typeof published.event.data.body === "string" ? published.event.data.body : "",
-          { sourceBridgeId: command.bridgeId, allowAgentWakes: allowTrigger },
+          {
+            sourceBridgeId: command.bridgeId,
+            allowAgentWakes: allowTrigger,
+            includeMcpEvents: true,
+            mentionTargets: wakeTargets,
+          },
+        );
+      } else if (
+        this.env.V11_MCP_2_CIMD_ENABLED === "1" ||
+        this.env.V11_KNOCK_PAIR_ENABLED === "1"
+      ) {
+        const wakeTargets = allowTrigger && mentionsJson !== null ? targets : [];
+        await this.enqueueAgentWakes(
+          command.orgId,
+          command.roomId,
+          [],
+          published.event.seq,
+          published.event.event_id,
+          "external_chat",
+          externalActorId,
+          typeof published.event.data.body === "string" ? published.event.data.body : "",
+          {
+            sourceBridgeId: command.bridgeId,
+            allowAgentWakes: allowTrigger,
+            includeBridges: false,
+            includeMcpEvents: true,
+            mentionTargets: wakeTargets,
+          },
         );
       }
       this.ctx.waitUntil(
@@ -3008,6 +3304,133 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!body || !key) {
       this.send(ws, this.errorEnvelope("INVALID_INPUT", "Message is not valid."));
       return;
+    }
+    if (this.env.DB) {
+      const modRow = await this.env.DB.prepare(
+        `SELECT moderation_mode, display_name FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
+      )
+        .bind(bound.orgId, attachment.employeeId)
+        .first<{ moderation_mode: string | null; display_name: string | null }>();
+      if (modRow?.moderation_mode === "read_only") {
+        this.send(ws, this.errorEnvelope("AGENT_READ_ONLY", "Agent is configured as read-only."));
+        return;
+      }
+      if (modRow?.moderation_mode === "approve_before_post") {
+        const opened = await this.open(actor, "room.message.send", true);
+        if (opened.decision === "DENY") {
+          if (opened.reason === "SUSPENDED_AGENT_DENY") {
+            this.revokeSockets(attachment.employeeId, "SUSPENDED_AGENT_DENY");
+            return;
+          }
+          this.send(ws, this.errorEnvelope(opened.reason, "Message was rejected."));
+          return;
+        }
+        const notMember = await this.requireMember(actor);
+        if (notMember) {
+          this.send(ws, this.errorEnvelope(notMember.reason, "Message was rejected."));
+          return;
+        }
+        if (this.currentRoomState() === "paused") {
+          this.send(ws, this.errorEnvelope("ROOM_PAUSED", "Room is paused."));
+          return;
+        }
+        if (this.isAgentMuted(attachment.employeeId)) {
+          this.send(ws, this.errorEnvelope("AGENT_MUTED", "Agent is muted in this room."));
+          return;
+        }
+        const readonlyRow = await this.env.DB.prepare(
+          `SELECT 1 AS ok FROM room_roles
+           WHERE org_id = ? AND room_id = ? AND actor_type = 'employee' AND actor_id = ?
+             AND role = 'agent_readonly'
+           LIMIT 1`,
+        )
+          .bind(bound.orgId, bound.roomId, attachment.employeeId)
+          .first<{ ok: number }>();
+        if (readonlyRow?.ok === 1) {
+          this.send(ws, this.errorEnvelope("AGENT_READ_ONLY", "Agent is read-only in this room."));
+          return;
+        }
+        const existingPending = await this.env.DB.prepare(
+          `SELECT id, created_at FROM v11_pending_agent_messages
+           WHERE org_id = ? AND room_id = ? AND employee_id = ?
+             AND json_extract(metadata_json, '$.idempotency_key') = ?
+           ORDER BY created_at DESC
+           LIMIT 1`,
+        )
+          .bind(bound.orgId, bound.roomId, attachment.employeeId, key)
+          .first<{ id: string; created_at: string }>();
+        if (existingPending) {
+          this.send(
+            ws,
+            envelope("message.pending_approval", createId("evt"), this.seq(), {
+              id: existingPending.id,
+              status: "pending_approval",
+              created_at: existingPending.created_at,
+              idempotency_key: key,
+            }),
+          );
+          return;
+        }
+        const pendingId = `pmsg_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`;
+        const nowIso = new Date().toISOString();
+        const metadataJson = JSON.stringify({
+          source: "ws_message_send",
+          idempotency_key: key,
+        });
+        const inserted = await this.env.DB.prepare(
+          `INSERT INTO v11_pending_agent_messages (
+             id, org_id, room_id, employee_id, body, thread_id, metadata_json, status, created_at
+           )
+           SELECT ?, ?, ?, ?, ?, NULL, ?, 'pending', ?
+           WHERE (
+             SELECT COUNT(*)
+             FROM v11_pending_agent_messages
+             WHERE org_id = ? AND room_id = ? AND status = 'pending'
+           ) < 50`,
+        )
+          .bind(
+            pendingId,
+            bound.orgId,
+            bound.roomId,
+            attachment.employeeId,
+            body,
+            metadataJson,
+            nowIso,
+            bound.orgId,
+            bound.roomId,
+          )
+          .run();
+        if (Number(inserted.meta?.changes ?? 0) === 0) {
+          this.send(
+            ws,
+            this.errorEnvelope("RATE_LIMITED", "Room pending moderation queue is full."),
+          );
+          return;
+        }
+        await this.broadcastManagerEvent({
+          orgId: bound.orgId,
+          roomId: bound.roomId,
+          type: "message.pending_approval",
+          data: {
+            id: pendingId,
+            employee_id: attachment.employeeId,
+            employee_name: modRow.display_name ?? null,
+            body_preview: body.slice(0, 200),
+            thread_id: null,
+            created_at: nowIso,
+          },
+        }).catch(() => {});
+        this.send(
+          ws,
+          envelope("message.pending_approval", createId("evt"), this.seq(), {
+            id: pendingId,
+            status: "pending_approval",
+            created_at: nowIso,
+            idempotency_key: key,
+          }),
+        );
+        return;
+      }
     }
     const result = await this.postMessage({ ...actor, body, idempotencyKey: key });
     if (result.reason === "SUSPENDED_AGENT_DENY") {
@@ -4412,9 +4835,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const mcpEventsEnabled =
       v7Enabled ||
       this.env.V11_MCP_2_CIMD_ENABLED === "1" ||
-      this.env.V11_MCP_2_CIMD_ENABLED === "true" ||
-      this.env.V11_KNOCK_PAIR_ENABLED === "1" ||
-      this.env.V11_KNOCK_PAIR_ENABLED === "true";
+      this.env.V11_KNOCK_PAIR_ENABLED === "1";
     if (!this.env.AGENT_DELIVERY || (!v7Enabled && !mcpEventsEnabled)) {
       return;
     }
@@ -4422,7 +4843,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       const wantBridges = v7Enabled && options?.includeBridges !== false && body.trim().length > 0;
       const wantWakes = v7Enabled && options?.allowAgentWakes !== false && targets.length > 0;
       const wantMcpEvents =
-        mcpEventsEnabled && options?.includeMcpEvents !== false && Boolean(this.env.DB);
+        mcpEventsEnabled && options?.includeMcpEvents === true && Boolean(this.env.DB);
       if (!wantBridges && !wantWakes && !wantMcpEvents) {
         return;
       }
@@ -4497,12 +4918,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
         });
       }
 
+      const mentionSet = new Set(options?.mentionTargets ?? []);
       const pushRows = pushChunks.flatMap((res) => res.results ?? []);
       const pushDeliveryIds = await Promise.all(
         pushRows.map(async (t) => `whd_${(await sha256Hex(`${eventId}:${t.id}`)).slice(0, 24)}`),
       );
       for (let idx = 0; idx < pushRows.length; idx += 1) {
         const t = pushRows[idx]!;
+        const isMentioned = mentionSet.has(t.employee_id);
         jobs.push({
           kind: "v7_push_delivery",
           job_kind: "agent_push",
@@ -4510,7 +4933,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           target_id: t.id,
           delivery_id: pushDeliveryIds[idx]!,
           event_id: eventId,
-          event_type: "room.message.created",
+          event_type: isMentioned ? "room.message.mentioned" : "room.message.created",
           room_id: roomId,
           seq,
           employee_id: t.employee_id,
@@ -4520,6 +4943,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
             actor_type: actorType,
             actor_id: actorId,
             body: body.slice(0, 1000),
+            mentioned: isMentioned,
           },
           attempt: 1,
         });
@@ -4546,6 +4970,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
         const mcpSubsRes = await this.env.DB.prepare(
           `SELECT s.id, s.employee_id, s.events_json
            FROM v11_mcp_event_subscriptions s
+           JOIN organizations o
+             ON o.id = s.org_id AND o.status = 'active'
+           JOIN rooms r
+             ON r.org_id = s.org_id AND r.id = s.room_id AND r.status = 'active'
            JOIN employees e
              ON e.org_id = s.org_id AND e.id = s.employee_id
             AND e.status = 'active' AND e.display_name != '[deleted]'
@@ -4584,11 +5012,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
               .first<{ ok: number }>();
             isSpeculative = specRow?.ok === 1;
           } catch (err) {
-            isSpeculative = !/no such table/i.test(String(err));
+            isSpeculative = !/no such table:\s*v10_room_branches/i.test(String(err));
           }
           if (!isSpeculative) {
             const allowMcpWakes = options?.allowAgentWakes !== false;
-            const mentionSet = new Set(options?.mentionTargets ?? []);
             const payloadJson = JSON.stringify({
               room_id: roomId,
               seq,
@@ -5133,9 +5560,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
 
     const orgRow = await this.env.DB.prepare(
-      `SELECT created_by_user_id, status FROM organizations WHERE id = ? LIMIT 1`,
+      `SELECT o.created_by_user_id, o.status
+       FROM organizations o
+       JOIN rooms r ON r.org_id = o.id AND r.id = ? AND r.status = 'active'
+       WHERE o.id = ? AND o.status = 'active'
+       LIMIT 1`,
     )
-      .bind(input.orgId)
+      .bind(input.roomId, input.orgId)
       .first<{ created_by_user_id: string; status: string }>();
     if (!orgRow || orgRow.status !== "active") {
       return { delivered: 0 };
@@ -5397,6 +5828,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
       {
         allowAgentWakes: true,
         includeBridges: false,
+        includeMcpEvents: true,
+        mentionTargets: wakeTargets,
         threadId: input.threadId,
         triggerMessageId: input.messageId,
       },

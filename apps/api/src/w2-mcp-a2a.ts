@@ -755,12 +755,20 @@ async function resolveRoomA2APrincipal(
   let actorId: string;
 
   if (isGatewayBearerToken(bearer)) {
-    const gw = await resolveGatewayPrincipal(c.env, auth, roomRow.org_id, requiredScope);
+    const gw = await resolveGatewayPrincipal(c.env, auth, roomRow.org_id, requiredScope, {
+      request: c.req.raw,
+      roomId,
+    });
     if (gw.decision !== "ALLOW") {
       if (gw.reason === "TENANT_BOUNDARY") {
         return { ok: false, status: 404, code: "NOT_FOUND", message: "Room was not found." };
       }
-      if (gw.reason === "NO_SCOPE" || gw.reason === "SUSPENDED_AGENT_DENY") {
+      if (
+        gw.reason === "NO_SCOPE" ||
+        gw.reason === "SUSPENDED_AGENT_DENY" ||
+        gw.reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+        gw.reason === "SCOPE_ATTENUATED_DENIED"
+      ) {
         return { ok: false, status: 403, code: gw.reason, message: "Permission denied." };
       }
       return { ok: false, status: 401, code: gw.reason, message: "Authentication required." };
@@ -779,13 +787,19 @@ async function resolveRoomA2APrincipal(
         method: c.req.method,
         csrfHeader: c.req.header("x-csrf-token"),
         request: c.req.raw,
+        roomId,
       },
     );
     if (http.decision !== "ALLOW" || !http.actorType || !http.actorId) {
       if (http.reason === "TENANT_BOUNDARY") {
         return { ok: false, status: 404, code: "NOT_FOUND", message: "Room was not found." };
       }
-      if (http.reason === "NO_SCOPE" || http.reason === "SUSPENDED_AGENT_DENY") {
+      if (
+        http.reason === "NO_SCOPE" ||
+        http.reason === "SUSPENDED_AGENT_DENY" ||
+        http.reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+        http.reason === "SCOPE_ATTENUATED_DENIED"
+      ) {
         return { ok: false, status: 403, code: http.reason, message: "Permission denied." };
       }
       return {
@@ -808,6 +822,21 @@ async function resolveRoomA2APrincipal(
         code: "NOT_MEMBER",
         message: "Agent is not an active member of this room.",
       };
+    }
+    if (!["room.read", "task.read", "artifact.read"].includes(requiredScope)) {
+      const empMode = await c.env.DB.prepare(
+        `SELECT moderation_mode FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
+      )
+        .bind(roomRow.org_id, actorId)
+        .first<{ moderation_mode: string | null }>();
+      if (empMode?.moderation_mode === "read_only") {
+        return {
+          ok: false,
+          status: 403,
+          code: "AGENT_READ_ONLY",
+          message: "Read-only agents cannot perform mutations.",
+        };
+      }
     }
   } else if (roomRow.created_by_user_id !== actorId) {
     const memberRow = await c.env.DB.prepare(

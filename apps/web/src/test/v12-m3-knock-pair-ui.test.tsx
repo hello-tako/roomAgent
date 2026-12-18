@@ -307,7 +307,7 @@ describe("M3-E KnockPairRadar", () => {
     await fire(byId(host.container, "pair-reject"), "click");
     expect(rejectCalls).toBe(1);
     expect(byId(host.container, "knock-pair-radar").text()).toContain(
-      "Waiting for agent to knock...",
+      "Request rejected — issue a new invite code to pair another agent.",
     );
   });
 });

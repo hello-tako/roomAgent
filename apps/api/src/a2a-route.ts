@@ -37,6 +37,7 @@ type ResolvedA2APrincipal = {
   actorType: "human" | "employee";
   actorId: string;
   authKind: "gateway" | "http";
+  roomId?: string | null;
   dpopBinding?: DpopTaskTokenBinding;
 };
 
@@ -44,6 +45,7 @@ async function resolveA2APrincipal(
   c: Ctx,
   orgId: string,
   requiredScopes: string | readonly string[],
+  binding?: { roomId?: string },
 ): Promise<ResolvedA2APrincipal | { ok: false; status: 401 | 403 | 404; code: string }> {
   const scopes = Array.isArray(requiredScopes) ? requiredScopes : [requiredScopes];
   const auth = c.req.header("authorization");
@@ -52,7 +54,10 @@ async function resolveA2APrincipal(
     auth,
     orgId,
     scopes.length === 1 ? scopes[0] : undefined,
-    { request: c.req.raw },
+    {
+      request: c.req.raw,
+      ...(binding?.roomId ? { roomId: binding.roomId } : {}),
+    },
   );
   if (gw.decision === "ALLOW") {
     if (scopes.length > 1 && !scopes.some((s) => gw.permissions.has(s))) {
@@ -67,6 +72,7 @@ async function resolveA2APrincipal(
       actorType: gw.actorType,
       actorId: gw.actorId,
       authKind: "gateway",
+      roomId: gw.roomId,
       ...(gw.dpopBinding ? { dpopBinding: gw.dpopBinding } : {}),
     };
   }
@@ -76,7 +82,8 @@ async function resolveA2APrincipal(
   if (
     gw.reason === "NO_SCOPE" ||
     gw.reason === "SUSPENDED_AGENT_DENY" ||
-    gw.reason === "SCOPE_ATTENUATED_DENIED"
+    gw.reason === "SCOPE_ATTENUATED_DENIED" ||
+    gw.reason === "TOKEN_ROOM_SCOPE_MISMATCH"
   ) {
     return { ok: false, status: 403, code: gw.reason };
   }
@@ -92,7 +99,10 @@ async function resolveA2APrincipal(
       auth,
       c.req.header("x-employee-id"),
       scope,
-      { request: c.req.raw },
+      {
+        request: c.req.raw,
+        ...(binding?.roomId ? { roomId: binding.roomId } : {}),
+      },
     );
     if (http.decision === "ALLOW" && http.actorType && http.actorId) {
       return { ok: true, actorType: http.actorType, actorId: http.actorId, authKind: "http" };
@@ -108,7 +118,9 @@ async function resolveA2APrincipal(
   if (
     lastReason === "NO_SCOPE" ||
     lastReason === "SUSPENDED_AGENT_DENY" ||
-    lastReason === "CSRF_INVALID"
+    lastReason === "CSRF_INVALID" ||
+    lastReason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+    lastReason === "SCOPE_ATTENUATED_DENIED"
   ) {
     return { ok: false, status: 403, code: lastReason };
   }
@@ -159,6 +171,8 @@ async function assertA2ATaskAccess(
     if (!taskRow.task_id || principal.dpopBinding.taskId !== taskRow.task_id) {
       return { ok: false, status: 403, code: "SCOPE_ATTENUATED_DENIED" };
     }
+  } else if (principal.roomId && taskRow.room_id && principal.roomId !== taskRow.room_id) {
+    return { ok: false, status: 403, code: "TOKEN_ROOM_SCOPE_MISMATCH" };
   }
 
   let isTaskCreator = false;
@@ -186,6 +200,13 @@ async function assertA2ATaskAccess(
       principal.dpopBinding.taskId !== taskRow.task_id)
   ) {
     return { ok: false, status: 403, code: "SCOPE_ATTENUATED_DENIED" };
+  }
+  if (
+    !principal.dpopBinding &&
+    principal.roomId &&
+    (!effectiveRoomId || principal.roomId !== effectiveRoomId)
+  ) {
+    return { ok: false, status: 403, code: "TOKEN_ROOM_SCOPE_MISMATCH" };
   }
 
   if (effectiveRoomId) {
@@ -387,6 +408,18 @@ export function registerA2ARoutes(app: ApiApp): void {
         principal.status,
       );
     }
+    if (principal.roomId) {
+      return c.json(
+        {
+          error: {
+            code: "TOKEN_ROOM_SCOPE_MISMATCH",
+            message: "Room-scoped tokens cannot access org-wide agent cards.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
 
     const emp = await c.env.DB.prepare(
       `SELECT id, display_name, status FROM employees WHERE org_id = ? AND id = ? AND status = 'active'`,
@@ -472,7 +505,16 @@ export function registerA2ARoutes(app: ApiApp): void {
             ? ["task.create", "task.accept"]
             : ["task.read"];
 
-    const principal = await resolveA2APrincipal(c, orgId, requiredScopes);
+    const paramRoomId =
+      typeof params.room_id === "string" && isId(params.room_id.trim(), "room")
+        ? params.room_id.trim()
+        : undefined;
+    const principal = await resolveA2APrincipal(
+      c,
+      orgId,
+      requiredScopes,
+      paramRoomId ? { roomId: paramRoomId } : undefined,
+    );
     if (!principal.ok) {
       return rpcErr(rpcId, -32001, `Unauthorized: ${principal.code}`, principal.status);
     }
@@ -480,6 +522,14 @@ export function registerA2ARoutes(app: ApiApp): void {
     const nowIso = new Date().toISOString();
     // A2A persists its own records even when no canonical task is created.
     if (principal.actorType === "employee" && method === "message/send") {
+      const empModeRow = await c.env.DB.prepare(
+        `SELECT moderation_mode FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
+      )
+        .bind(orgId, principal.actorId)
+        .first<{ moderation_mode: string | null }>();
+      if (empModeRow?.moderation_mode === "read_only") {
+        return rpcErr(rpcId, -32001, "AGENT_READ_ONLY", 403);
+      }
       const rawRoomId = typeof params.room_id === "string" ? params.room_id.trim() : "";
       if (
         isId(rawRoomId, "room") &&
@@ -508,6 +558,9 @@ export function registerA2ARoutes(app: ApiApp): void {
         (roomId !== principal.dpopBinding.roomId || employeeId !== principal.actorId)
       ) {
         return rpcErr(rpcId, -32003, "SCOPE_ATTENUATED_DENIED", 403);
+      }
+      if (!principal.dpopBinding && principal.roomId && roomId !== principal.roomId) {
+        return rpcErr(rpcId, -32003, "TOKEN_ROOM_SCOPE_MISMATCH", 403);
       }
       const contextId =
         typeof params.contextId === "string"

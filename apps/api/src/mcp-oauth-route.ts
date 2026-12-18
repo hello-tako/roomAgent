@@ -3458,18 +3458,19 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         );
       }
       const refreshGrantId = extractGrantIdFromTokenName(row.name);
-      const effectiveRoomId = row.room_id && isId(row.room_id, "room") ? row.room_id : null;
-      if (body.resource !== undefined && new URL(body.resource.trim()).search.length > 0) {
-        let expectedRoomId = effectiveRoomId;
-        if (!expectedRoomId && refreshGrantId) {
-          const grantRow = await c.env.DB.prepare(
-            `SELECT target_room_id FROM mcp_oauth_grants WHERE id = ? LIMIT 1`,
-          )
-            .bind(refreshGrantId)
-            .first<{ target_room_id: string | null }>();
-          expectedRoomId = grantRow?.target_room_id ?? null;
+      let effectiveRoomId = row.room_id && isId(row.room_id, "room") ? row.room_id : null;
+      if (!effectiveRoomId && refreshGrantId) {
+        const grantRow = await c.env.DB.prepare(
+          `SELECT target_room_id FROM mcp_oauth_grants WHERE id = ? LIMIT 1`,
+        )
+          .bind(refreshGrantId)
+          .first<{ target_room_id: string | null }>();
+        if (grantRow?.target_room_id && isId(grantRow.target_room_id, "room")) {
+          effectiveRoomId = grantRow.target_room_id;
         }
-        if (!isValidResourceIndicator(c, body.resource, expectedRoomId)) {
+      }
+      if (body.resource !== undefined && new URL(body.resource.trim()).search.length > 0) {
+        if (!isValidResourceIndicator(c, body.resource, effectiveRoomId)) {
           return invalidTarget(c);
         }
       }

@@ -5,6 +5,7 @@ import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { limitedBody } from "./platform-control";
 import { isUltraFlagEnabled } from "./ultra-flags";
+import { moderateEmployeeMessageIfNeeded } from "./v11-moderation";
 import { isDpopTaskTokenAuthorization, type DpopTaskTokenBinding } from "./v10-protocol-mesh";
 import { recordServerUsageMeters } from "./w7-metering-billing";
 import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
@@ -32,6 +33,7 @@ type ResolvedAcpPrincipal = {
   scopes: string[];
   authKind: "gateway" | "http";
   permissions?: Set<string>;
+  roomId?: string | null;
   dpopBinding?: DpopTaskTokenBinding;
 };
 
@@ -55,6 +57,7 @@ async function resolveAcpPrincipal(
       scopes: gw.scopes,
       authKind: "gateway",
       permissions: gw.permissions,
+      roomId: gw.roomId,
       ...(gw.dpopBinding ? { dpopBinding: gw.dpopBinding } : {}),
     };
   }
@@ -64,7 +67,8 @@ async function resolveAcpPrincipal(
   if (
     gw.reason === "NO_SCOPE" ||
     gw.reason === "SUSPENDED_AGENT_DENY" ||
-    gw.reason === "SCOPE_ATTENUATED_DENIED"
+    gw.reason === "SCOPE_ATTENUATED_DENIED" ||
+    gw.reason === "TOKEN_ROOM_SCOPE_MISMATCH"
   ) {
     return { ok: false, status: 403, code: gw.reason };
   }
@@ -97,7 +101,9 @@ async function resolveAcpPrincipal(
   if (
     http.reason === "NO_SCOPE" ||
     http.reason === "SUSPENDED_AGENT_DENY" ||
-    http.reason === "CSRF_INVALID"
+    http.reason === "CSRF_INVALID" ||
+    http.reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+    http.reason === "SCOPE_ATTENUATED_DENIED"
   ) {
     return { ok: false, status: 403, code: http.reason };
   }
@@ -108,7 +114,7 @@ function rpcErr(
   id: string | number | null,
   code: number,
   message: string,
-  status: 200 | 400 | 401 | 403 | 404 | 413 = 200,
+  status: 200 | 400 | 401 | 403 | 404 | 409 | 413 | 429 = 200,
 ): Response {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }), {
     status,
@@ -254,6 +260,9 @@ export function registerAcpRoutes(app: ApiApp): void {
       if (!isId(roomId, "room")) {
         return rpcErr(rpcId, -32602, "Valid room_id is required.", 400);
       }
+      if (principal.roomId && roomId !== principal.roomId) {
+        return rpcErr(rpcId, -32003, "Unauthorized: TOKEN_ROOM_SCOPE_MISMATCH", 403);
+      }
       if (!ACP_MODES.has(mode)) {
         return rpcErr(rpcId, -32602, "Unsupported ACP session mode.", 400);
       }
@@ -310,6 +319,24 @@ export function registerAcpRoutes(app: ApiApp): void {
           400,
         );
       }
+      if (principal.roomId && roomId !== principal.roomId) {
+        return rpcErr(rpcId, -32003, "Unauthorized: TOKEN_ROOM_SCOPE_MISMATCH", 403);
+      }
+      const promptTaskId =
+        typeof params.task_id === "string" && isId(params.task_id, "task") ? params.task_id : null;
+      if (principal.roomId && promptTaskId) {
+        const linkedTask = await c.env.DB.prepare(
+          `SELECT room_id FROM tasks WHERE org_id = ? AND id = ? LIMIT 1`,
+        )
+          .bind(orgId, promptTaskId)
+          .first<{ room_id: string | null }>();
+        if (!linkedTask) {
+          return rpcErr(rpcId, -32004, "Task was not found.", 404);
+        }
+        if (linkedTask.room_id !== principal.roomId) {
+          return rpcErr(rpcId, -32003, "Unauthorized: TOKEN_ROOM_SCOPE_MISMATCH", 403);
+        }
+      }
 
       if (params.create_task === true) {
         if (principal.authKind === "gateway") {
@@ -355,6 +382,40 @@ export function registerAcpRoutes(app: ApiApp): void {
         /^[A-Za-z0-9_-]{8,80}$/.test(params.idempotency_key)
           ? params.idempotency_key
           : `acpmsg_${randomHex(10)}`;
+      const replyToSeq = typeof params.reply_to_seq === "number" ? params.reply_to_seq : null;
+
+      if (principal.actorType === "employee") {
+        const moderation = await moderateEmployeeMessageIfNeeded(c.env, {
+          orgId,
+          roomId,
+          employeeId: principal.actorId,
+          body: rawText,
+          metadata: {
+            source: "acp",
+            idempotency_key: idempotencyKey,
+            ...(promptTaskId ? { task_id: promptTaskId } : {}),
+            ...(replyToSeq !== null ? { reply_to_seq: replyToSeq } : {}),
+          },
+        });
+        if (moderation.action === "deny") {
+          return rpcErr(
+            rpcId,
+            -32003,
+            `${moderation.code}: ${moderation.message}`,
+            moderation.status,
+          );
+        }
+        if (moderation.action === "queued") {
+          return rpcOk(rpcId, {
+            sessionId,
+            stopReason: "pending_approval",
+            status: moderation.status,
+            room_id: roomId,
+            pending_message_id: moderation.id,
+            created_at: moderation.created_at,
+          });
+        }
+      }
 
       const posted = await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).postMessage({
         orgId,
@@ -363,11 +424,8 @@ export function registerAcpRoutes(app: ApiApp): void {
         actorId: principal.actorId,
         body: rawText,
         idempotencyKey,
-        replyToSeq: typeof params.reply_to_seq === "number" ? params.reply_to_seq : null,
-        taskId:
-          typeof params.task_id === "string" && isId(params.task_id, "task")
-            ? params.task_id
-            : null,
+        replyToSeq,
+        taskId: promptTaskId,
       });
       if (posted.decision !== "ALLOW" || !posted.event) {
         return rpcErr(
@@ -431,6 +489,9 @@ export function registerAcpRoutes(app: ApiApp): void {
       if (!isId(roomId, "room")) {
         return rpcErr(rpcId, -32602, "Valid room_id is required.", 400);
       }
+      if (principal.roomId && roomId !== principal.roomId) {
+        return rpcErr(rpcId, -32003, "Unauthorized: TOKEN_ROOM_SCOPE_MISMATCH", 403);
+      }
       const minCreatedAt = await historyCutoffIso(c.env, orgId);
       const log = await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).eventsSince({
         orgId,
@@ -459,6 +520,19 @@ export function registerAcpRoutes(app: ApiApp): void {
       const taskId = typeof params.task_id === "string" ? params.task_id.trim() : "";
       if (!isId(taskId, "task")) {
         return rpcErr(rpcId, -32602, "Valid task_id is required.", 400);
+      }
+      if (principal.roomId) {
+        const taskRow = await c.env.DB.prepare(
+          `SELECT room_id FROM tasks WHERE org_id = ? AND id = ? LIMIT 1`,
+        )
+          .bind(orgId, taskId)
+          .first<{ room_id: string | null }>();
+        if (!taskRow) {
+          return rpcErr(rpcId, -32004, "Task was not found.", 404);
+        }
+        if (taskRow.room_id !== principal.roomId) {
+          return rpcErr(rpcId, -32003, "Unauthorized: TOKEN_ROOM_SCOPE_MISMATCH", 403);
+        }
       }
       const res = await c.env.TASK.getByName(`tasks:${orgId}`).execute({
         orgId,
@@ -493,6 +567,14 @@ export function registerAcpRoutes(app: ApiApp): void {
           return rpcErr(rpcId, -32003, "Lease listing denied: SCOPE_ATTENUATED_DENIED", 403);
         }
         roomId = principal.dpopBinding.roomId;
+      } else if (principal.roomId) {
+        if (params.room_id !== undefined && params.room_id !== null && !paramRoomId) {
+          return rpcErr(rpcId, -32602, "Valid room_id is required.", 400);
+        }
+        if (paramRoomId && paramRoomId !== principal.roomId) {
+          return rpcErr(rpcId, -32003, "Lease listing denied: TOKEN_ROOM_SCOPE_MISMATCH", 403);
+        }
+        roomId = principal.roomId;
       }
       if (principal.actorType === "employee") {
         const res = await c.env.TASK.getByName(`tasks:${orgId}`).listLeases({
@@ -512,7 +594,9 @@ export function registerAcpRoutes(app: ApiApp): void {
                 lease.employeeId === principal.actorId &&
                 (lease.roomId === null || lease.roomId === principal.dpopBinding!.roomId),
             )
-          : res.leases;
+          : principal.roomId
+            ? res.leases.filter((lease) => lease.roomId === principal.roomId)
+            : res.leases;
         return rpcOk(rpcId, { leases: filteredLeases.slice(0, 50) });
       }
       const nowIso = new Date().toISOString();
@@ -590,6 +674,8 @@ export function registerAcpRoutes(app: ApiApp): void {
         ) {
           return rpcErr(rpcId, -32003, "Artifact access denied: SCOPE_ATTENUATED_DENIED", 403);
         }
+      } else if (principal.roomId && (!effectiveRoomId || effectiveRoomId !== principal.roomId)) {
+        return rpcErr(rpcId, -32003, "Artifact access denied: TOKEN_ROOM_SCOPE_MISMATCH", 403);
       }
       if (effectiveRoomId) {
         const roomRow = await c.env.DB.prepare(

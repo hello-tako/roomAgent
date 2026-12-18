@@ -94,6 +94,7 @@ const COPY_CLS =
   "inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:cursor-not-allowed disabled:opacity-50";
 const PRE_CLS =
   "notranslate m-0 overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 font-mono text-[12px] leading-relaxed text-[var(--k-text)]";
+const PAIR_PRE_CLS = `${PRE_CLS} whitespace-pre-wrap [overflow-wrap:anywhere]`;
 const RADAR_BASE =
   "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-[12.5px]";
 const RADAR_OK = `${RADAR_BASE} border-[var(--k-success-border)] bg-[var(--k-success-soft)] text-[var(--k-success)]`;
@@ -120,17 +121,23 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
   const { pushToast } = useToast();
   const L = (k: keyof typeof CONNECT_COPY) => pick(CONNECT_COPY[k], locale);
 
-  const [displayName, setDisplayName] = useState(connection?.displayName || entry.name);
+  const targetRoomId = roomId ?? null;
+  const activeConn =
+    connection && (connection.roomId ?? null) === targetRoomId ? connection : undefined;
+
+  const [displayName, setDisplayName] = useState(activeConn?.displayName || entry.name);
   const [otherOpen, setOtherOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pinging, setPinging] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    setDisplayName(connection?.displayName || entry.name);
+    setDisplayName(activeConn?.displayName || entry.name);
+  }, [entry.id, entry.name, activeConn?.displayName]);
+  useEffect(() => {
     setOtherOpen(false);
     setCopiedId(null);
-  }, [entry.id, entry.name, connection?.displayName]);
+  }, [entry.id, targetRoomId, harkMode]);
   useEffect(
     () => () => {
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
@@ -142,11 +149,14 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
   const primary = activeMode?.primaryMethod ?? entry.primaryMethod;
   const others = activeMode?.otherMethods ?? entry.otherMethods;
   const scopes = activeMode?.scopes ?? [];
-  const status = connection?.status ?? "idle";
+  const status = activeConn?.status ?? "idle";
   const issuing = status === "issuing";
-  const joinCode = issuing ? undefined : connection?.joinCode;
-  const pairInvite = !issuing && primary.kind === "pairing" ? connection?.pairInvite : undefined;
-  const effRoomId = connection?.roomId ?? roomId ?? null;
+  const joinCode = issuing ? undefined : activeConn?.joinCode;
+  const pairInvite = !issuing && primary.kind === "pairing" ? activeConn?.pairInvite : undefined;
+  const effRoomId = roomId ?? activeConn?.roomId ?? null;
+  const trimmedDisplayName = displayName.trim();
+  const suggestedDisplayName =
+    trimmedDisplayName && trimmedDisplayName !== entry.name ? trimmedDisplayName : undefined;
   const guideUrl = cat.buildGuideUrl(entry.guideSlug);
   const payload = pairInvite
     ? pairInvite.prompt_text
@@ -183,7 +193,7 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
     }
   };
   const testPing = async (overrideName?: string) => {
-    const targetName = overrideName ?? connection?.displayName;
+    const targetName = overrideName ?? activeConn?.displayName;
     if (!effRoomId || !targetName || pinging) return;
     setPinging(true);
     try {
@@ -314,7 +324,7 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
       {status === "error" && (
         <AlertBanner
           tone="danger"
-          title={connection?.errorMessage || L("errIssueInvite")}
+          title={activeConn?.errorMessage || L("errIssueInvite")}
           action={
             <button type="button" onClick={issue} className={C.btnDng}>
               {L("retry")}
@@ -381,11 +391,44 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
           </div>
         )}
         {payload ? (
-          <pre translate="no" data-testid="primary-payload-pre" className={PRE_CLS}>
+          <pre
+            translate="no"
+            data-testid="primary-payload-pre"
+            className={primary.kind === "pairing" ? PAIR_PRE_CLS : PRE_CLS}
+          >
             <code>{payload}</code>
           </pre>
         ) : (
           <div className={C.empty}>{issuing ? L("issuing") : L("issueFirstHint")}</div>
+        )}
+        {pairInvite?.join_url && /^https?:\/\//i.test(pairInvite.join_url) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--k-border)] pt-2.5 text-[11.5px]">
+            <span className="min-w-0 flex-1 truncate text-[var(--k-text-secondary)]">
+              <span className="mr-1.5 font-medium">{L("joinLinkLabel")}:</span>
+              <a
+                href={pairInvite.join_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="pair-join-url"
+                className="font-mono text-[var(--k-accent)] hover:underline"
+              >
+                {pairInvite.join_url}
+              </a>
+            </span>
+            <button
+              type="button"
+              data-testid="copy-join-url"
+              onClick={() => void copyText("joinUrl", pairInvite.join_url)}
+              className={COPY_CLS}
+            >
+              {copiedId === "joinUrl" ? (
+                <Lucide.Check className="h-3 w-3 text-[var(--k-success)]" aria-hidden="true" />
+              ) : (
+                <Lucide.Copy className="h-3 w-3" aria-hidden="true" />
+              )}
+              {copiedId === "joinUrl" ? L("copied") : L("copy")}
+            </button>
+          </div>
         )}
         {primary.kind === "mcp_json" && (
           <div className="space-y-1.5 border-t border-[var(--k-border)] pt-2.5">
@@ -417,14 +460,16 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
 
       {pairInvite && effRoomId ? (
         <KnockPairRadar
+          key={`${orgId}:${effRoomId}:${pairInvite.invite_id}`}
           orgId={orgId}
           roomId={effRoomId}
           invite={pairInvite}
+          suggestedDisplayName={suggestedDisplayName}
           approvedAgent={
-            status === "connected" && connection?.employeeId
+            status === "connected" && activeConn?.employeeId
               ? {
-                  employee_id: connection.employeeId,
-                  display_name: connection.displayName || entry.name,
+                  employee_id: activeConn.employeeId,
+                  display_name: activeConn.displayName || entry.name,
                 }
               : null
           }
@@ -480,7 +525,7 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
             <div className="space-y-3 border-t border-[var(--k-border)] p-3.5">
               {others.map((m) => {
                 const mp = cat.buildMethodPayload(entry, m, {
-                  joinCode,
+                  joinCode: pairInvite ? undefined : joinCode,
                   roomName,
                   roomId: effRoomId,
                   locale,

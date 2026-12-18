@@ -72,10 +72,36 @@ const OWNER_ONLY_PERMISSIONS = new Set([
   "agent.remove",
 ]);
 
+const DELEGATED_GUEST_ROLE_CEILING = new Set([
+  "room.read",
+  "room.message.send",
+  "task.read",
+  "task.accept",
+  "task.create",
+  "artifact.read",
+  "artifact.create",
+  "artifact.modify",
+]);
+
 interface ActorCommand {
   orgId: string;
   actorType: ActorType;
   actorId: string;
+}
+
+export interface AdoptPairedGuestCommand {
+  orgId: string;
+  roomId: string;
+  actorId: string;
+  employeeId: string;
+  roleId: string;
+}
+
+export interface RemovePairedGuestCommand {
+  orgId: string;
+  roomId: string;
+  actorId: string;
+  employeeId: string;
 }
 
 export interface AuthorizeCommand extends ActorCommand {
@@ -1597,6 +1623,274 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     }
     if (!isId(command.employeeId, "emp")) {
       return deny("TENANT_BOUNDARY", this.policyVersion());
+    }
+    const applied = this.apply(() => {
+      if (!this.employeeRow(command.employeeId)) {
+        return null;
+      }
+      return this.withVersion(() => {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM employee_roles WHERE employee_id = ?`,
+          command.employeeId,
+        );
+        this.ctx.storage.sql.exec(`DELETE FROM employees WHERE id = ?`, command.employeeId);
+        return () => {};
+      });
+    });
+    return allow(applied ? applied.version : this.policyVersion());
+  }
+
+  private async verifyPairedGuestCaller(
+    orgId: string,
+    roomId: string,
+    actorId: string,
+    employeeId: string,
+    requireAssignPerm: boolean,
+  ): Promise<
+    | { ok: true; hasAdminPairPerms: boolean; empStatus: "active" | "suspended" | null }
+    | { ok: false; decision: AuthorityDecision }
+  > {
+    const boundary = this.boundary(orgId);
+    if (boundary) {
+      return { ok: false, decision: boundary };
+    }
+    if (!(await this.ensureHydrated(orgId))) {
+      return { ok: false, decision: deny("TENANT_BOUNDARY", 0) };
+    }
+    if (await this.isOrgLocked(orgId)) {
+      return { ok: false, decision: deny("SECURITY_BLOCK", this.policyVersion()) };
+    }
+    if (!isId(roomId, "room") || !isId(actorId, "usr") || !isId(employeeId, "emp")) {
+      return { ok: false, decision: deny("TENANT_BOUNDARY", this.policyVersion()) };
+    }
+    let snap = this.snapshot();
+    let humanRole = this.humanRoleOf(snap, actorId);
+    if (!humanRole) {
+      const synced = await this.syncHumanMemberFromD1IfMissing(orgId, actorId);
+      if (synced) {
+        snap = this.snapshot();
+        humanRole = this.humanRoleOf(snap, actorId);
+      }
+    }
+    if (!humanRole) {
+      return { ok: false, decision: deny("NO_PERMISSION", this.policyVersion()) };
+    }
+    const blocked = snap.blocks.some(
+      (b) =>
+        b.state === "active" &&
+        !snap.overriddenBlockIds.has(b.id) &&
+        ((b.resourceType === "organization" && b.resourceId === orgId) ||
+          (b.resourceType === "room" && b.resourceId === roomId)),
+    );
+    if (blocked) {
+      return { ok: false, decision: deny("SECURITY_BLOCK", this.policyVersion()) };
+    }
+    if (actorId !== snap.ownerHumanId && this.env.W7_TEAM_RBAC_V2_ENABLED === "1") {
+      try {
+        const w7Row = await this.env.DB.prepare(
+          `SELECT role FROM w7_org_role_bindings
+           WHERE org_id = ? AND user_id = ? AND status = 'active'
+           ORDER BY updated_at DESC, id ASC
+           LIMIT 1`,
+        )
+          .bind(orgId, actorId)
+          .first<{ role: string }>();
+        if (w7Row?.role === "billing" || w7Row?.role === "guest") {
+          return { ok: false, decision: deny("NO_PERMISSION", this.policyVersion()) };
+        }
+      } catch (error) {
+        if (!(isLocalTestEnv(this.env) && isNoSuchTableError(error, "w7_org_role_bindings"))) {
+          return { ok: false, decision: deny("NO_PERMISSION", this.policyVersion()) };
+        }
+      }
+    }
+    const [orgRow, roomRow, empRow] = await Promise.all([
+      this.env.DB.prepare(`SELECT status FROM organizations WHERE id = ?`)
+        .bind(orgId)
+        .first<{ status: string }>(),
+      this.env.DB.prepare(`SELECT status FROM rooms WHERE org_id = ? AND id = ?`)
+        .bind(orgId, roomId)
+        .first<{ status: string }>(),
+      this.env.DB.prepare(
+        `SELECT id, status, is_guest, owner_user_id FROM employees WHERE org_id = ? AND id = ?`,
+      )
+        .bind(orgId, employeeId)
+        .first<{
+          id: string;
+          status: string;
+          is_guest: number | null;
+          owner_user_id: string | null;
+        }>(),
+    ]);
+    if (orgRow?.status !== "active" || roomRow?.status !== "active") {
+      return { ok: false, decision: deny("TENANT_BOUNDARY", this.policyVersion()) };
+    }
+    const inviteDec = decideAuthorization(snap, {
+      orgId,
+      actorType: "human",
+      actorId,
+      action: "agent.invite",
+      resourceType: "organization",
+      resourceId: orgId,
+    });
+    const assignDec = requireAssignPerm
+      ? decideAuthorization(snap, {
+          orgId,
+          actorType: "human",
+          actorId,
+          action: "agent.role.assign",
+          resourceType: "organization",
+          resourceId: orgId,
+        })
+      : allow(snap.policyVersion);
+    const hasAdminPairPerms = inviteDec.decision === "ALLOW" && assignDec.decision === "ALLOW";
+    if (!hasAdminPairPerms) {
+      if (humanRole === "viewer") {
+        return { ok: false, decision: deny("NO_PERMISSION", this.policyVersion()) };
+      }
+      if (!empRow || empRow.is_guest !== 1 || empRow.owner_user_id !== actorId) {
+        return { ok: false, decision: deny("NO_PERMISSION", this.policyVersion()) };
+      }
+      const roomRoleRow = await this.env.DB.prepare(
+        `SELECT role FROM room_roles
+         WHERE org_id = ? AND room_id = ? AND actor_type = 'human' AND actor_id = ?
+         LIMIT 1`,
+      )
+        .bind(orgId, roomId, actorId)
+        .first<{ role: string }>();
+      if (roomRoleRow?.role !== "owner" && roomRoleRow?.role !== "approver") {
+        return { ok: false, decision: deny("NO_PERMISSION", this.policyVersion()) };
+      }
+    }
+    const empStatus =
+      empRow && (empRow.status === "active" || empRow.status === "suspended")
+        ? empRow.status
+        : null;
+    return { ok: true, hasAdminPairPerms, empStatus };
+  }
+
+  // Explicit delegated guest pairing RPC: records true actorId, enforces fixed non-escalatable ceiling.
+  async adoptPairedGuest(command: AdoptPairedGuestCommand): Promise<AuthorityDecision> {
+    if (!isId(command.roleId, "role")) {
+      return deny("TENANT_BOUNDARY", this.policyVersion());
+    }
+    const verified = await this.verifyPairedGuestCaller(
+      command.orgId,
+      command.roomId,
+      command.actorId,
+      command.employeeId,
+      true,
+    );
+    if (!verified.ok) {
+      return verified.decision;
+    }
+    if (!verified.empStatus) {
+      return deny("TENANT_BOUNDARY", this.policyVersion());
+    }
+    const empStatus = verified.empStatus;
+    let missing = false;
+    let privilegeDenied = false;
+    let conflict = false;
+    let insertedRole = false;
+    const applied = this.apply(() => {
+      const role = this.roleRow(command.roleId);
+      if (!role) {
+        missing = true;
+        return null;
+      }
+      const permsByCode = this.permissionsByRoleCode();
+      const targetPerms = permsByCode.get(role.code) ?? [];
+      if (role.code === "owner" || targetPerms.some((p) => OWNER_ONLY_PERMISSIONS.has(p))) {
+        privilegeDenied = true;
+        return null;
+      }
+      if (verified.hasAdminPairPerms) {
+        const callerPerms = this.snapshotPermissions("human", command.actorId);
+        if (targetPerms.some((p) => !callerPerms.has(p))) {
+          privilegeDenied = true;
+          return null;
+        }
+      } else if (targetPerms.some((p) => !DELEGATED_GUEST_ROLE_CEILING.has(p))) {
+        privilegeDenied = true;
+        return null;
+      }
+      const existedEmployee = this.employeeRow(command.employeeId) !== null;
+      const codes = existedEmployee ? this.roleCodes(command.employeeId) : [];
+      const alreadyHasRole = existedEmployee && this.hasRole(command.employeeId, command.roleId);
+      if (!alreadyHasRole && rolesConflict([...codes, role.code], permsByCode)) {
+        conflict = true;
+        return null;
+      }
+      if (existedEmployee && alreadyHasRole) {
+        return null;
+      }
+      insertedRole = !alreadyHasRole;
+      return this.withVersion(() => {
+        if (!existedEmployee) {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO employees (id, status) VALUES (?, ?)`,
+            command.employeeId,
+            empStatus,
+          );
+        }
+        if (!alreadyHasRole) {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO employee_roles (employee_id, role_id) VALUES (?, ?)`,
+            command.employeeId,
+            command.roleId,
+          );
+        }
+        return () => {
+          if (!alreadyHasRole) {
+            this.ctx.storage.sql.exec(
+              `DELETE FROM employee_roles WHERE employee_id = ? AND role_id = ?`,
+              command.employeeId,
+              command.roleId,
+            );
+          }
+          if (!existedEmployee) {
+            this.ctx.storage.sql.exec(`DELETE FROM employees WHERE id = ?`, command.employeeId);
+          }
+        };
+      });
+    });
+    if (missing) {
+      return deny("TENANT_BOUNDARY", this.policyVersion());
+    }
+    if (privilegeDenied) {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    if (conflict) {
+      return deny("ROLE_CONFLICT", this.policyVersion());
+    }
+    if (!applied) {
+      return allow(this.policyVersion());
+    }
+    const statements: D1PreparedStatement[] = [];
+    if (insertedRole) {
+      statements.push(
+        this.env.DB.prepare(
+          `INSERT OR IGNORE INTO employee_roles (org_id, employee_id, role_id, assigned_at)
+           VALUES (?, ?, ?, ?)`,
+        ).bind(command.orgId, command.employeeId, command.roleId, this.now()),
+      );
+    }
+    statements.push(this.policyProjection(command.orgId, applied.version));
+    await this.project(applied, statements);
+    return allow(applied.version);
+  }
+
+  // Explicit delegated guest rollback RPC: removes adopted paired guest using true actorId.
+  async removePairedGuest(command: RemovePairedGuestCommand): Promise<AuthorityDecision> {
+    const verified = await this.verifyPairedGuestCaller(
+      command.orgId,
+      command.roomId,
+      command.actorId,
+      command.employeeId,
+      false,
+    );
+    if (!verified.ok) {
+      return verified.decision;
     }
     const applied = this.apply(() => {
       if (!this.employeeRow(command.employeeId)) {

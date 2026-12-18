@@ -42,8 +42,19 @@ export async function w2RoomAccess(c: Ctx, scope = "room.read"): Promise<Respons
     if (auth.reason === "TENANT_BOUNDARY") {
       return fail(404, "NOT_FOUND", "Room was not found.");
     }
-    if (auth.reason === "SESSION_INVALID" || auth.reason === "SESSION_EXPIRED") {
+    if (
+      auth.reason === "SESSION_INVALID" ||
+      auth.reason === "SESSION_EXPIRED" ||
+      auth.reason === "TOTP_REQUIRED"
+    ) {
       return fail(401, auth.reason, "Authentication failed.");
+    }
+    if (
+      auth.reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+      auth.reason === "SCOPE_ATTENUATED_DENIED" ||
+      auth.reason === "CSRF_INVALID"
+    ) {
+      return fail(403, auth.reason, "Permission denied.");
     }
     return fail(403, "FORBIDDEN", "Permission denied.");
   }
@@ -52,19 +63,21 @@ export async function w2RoomAccess(c: Ctx, scope = "room.read"): Promise<Respons
     `SELECT o.created_by_user_id AS owner, rr.role,
        EXISTS(SELECT 1 FROM room_memberships m WHERE m.org_id=r.org_id AND m.room_id=r.id AND m.employee_id=? AND m.status='active') AS joined,
        EXISTS(SELECT 1 FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active') AS active,
-       (SELECT h.role FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active' LIMIT 1) AS org_role
+       (SELECT h.role FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active' LIMIT 1) AS org_role,
+       (SELECT e.moderation_mode FROM employees e WHERE e.org_id=r.org_id AND e.id=? LIMIT 1) AS moderation_mode
      FROM rooms r
      JOIN organizations o ON o.id=r.org_id AND o.status='active'
      LEFT JOIN room_roles rr ON rr.org_id=r.org_id AND rr.room_id=r.id AND rr.actor_type=? AND rr.actor_id=?
      WHERE r.org_id=? AND r.id=? AND r.status='active'`,
   )
-    .bind(actorId, actorId, actorId, actorType, actorId, orgId, roomId)
+    .bind(actorId, actorId, actorId, actorId, actorType, actorId, orgId, roomId)
     .first<{
       owner: string;
       role: RoomActor["role"] | null;
       joined: number;
       active: number;
       org_role: string | null;
+      moderation_mode: string | null;
     }>();
 
   if (!row) {
@@ -79,6 +92,13 @@ export async function w2RoomAccess(c: Ctx, scope = "room.read"): Promise<Respons
   const role: RoomActor["role"] = isOwner ? "owner" : (row.role ?? "member");
   if (role === "agent_readonly" && !READONLY_SCOPES.has(scope)) {
     return fail(403, "FORBIDDEN", "Read-only agents cannot perform mutations.");
+  }
+  if (
+    actorType === "employee" &&
+    row.moderation_mode === "read_only" &&
+    !READONLY_SCOPES.has(scope)
+  ) {
+    return fail(403, "AGENT_READ_ONLY", "Read-only agents cannot perform mutations.");
   }
   if (actorType === "human") {
     const w7Rbac = await enforceW7RoomRbacIfEnabled(c.env, orgId, actorId, roomId, scope);

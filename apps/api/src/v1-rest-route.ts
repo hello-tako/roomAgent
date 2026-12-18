@@ -2,6 +2,7 @@ import { isId, type TaskCommandName } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { assertEntitlement, historyCutoffIso, planLimitResponse } from "./entitlements";
 import { assertTokenRoomScope, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
+import { configuredApiOrigin } from "./http-guard";
 import {
   clampSseDurationMs,
   createRoomSseResponse,
@@ -444,6 +445,19 @@ function buildGptOpenApiSpec(baseUrl: string): Record<string, unknown> {
                   seq: { type: "integer" },
                   event_id: { type: "string" },
                   duplicate: { type: "boolean" },
+                },
+              }),
+            },
+            "202": {
+              description: "Message queued for room manager approval before publishing.",
+              content: jsonContent({
+                type: "object",
+                required: ["room_id", "status", "pending_message_id", "created_at"],
+                properties: {
+                  room_id: { type: "string" },
+                  status: { type: "string", enum: ["pending_approval"] },
+                  pending_message_id: { type: "string" },
+                  created_at: { type: "string", format: "date-time" },
                 },
               }),
             },
@@ -990,7 +1004,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       );
     }
     const url = new URL(c.req.url);
-    const baseUrl = `${url.protocol}//${url.host}`;
+    const baseUrl = configuredApiOrigin(c.env) ?? `${url.protocol}//${url.host}`;
     c.header("cache-control", "public, max-age=300");
     return c.json(buildGptOpenApiSpec(baseUrl));
   });
@@ -1376,6 +1390,26 @@ export function registerV1RestRoutes(app: ApiApp): void {
     }
     const effectiveTaskId =
       rawTaskId && isId(rawTaskId, "task") ? rawTaskId : (principal.dpopBinding?.taskId ?? null);
+    if (principal.roomId && effectiveTaskId) {
+      const taskRow = await c.env.DB.prepare(
+        `SELECT room_id FROM tasks WHERE org_id = ? AND id = ? LIMIT 1`,
+      )
+        .bind(principal.orgId, effectiveTaskId)
+        .first<{ room_id: string | null }>();
+      if (!taskRow) {
+        return v1Err(c, 404, "NOT_FOUND", "Task was not found.");
+      }
+      if (taskRow.room_id === null) {
+        return v1Err(
+          c,
+          403,
+          "TOKEN_ROOM_SCOPE_MISMATCH",
+          "Token is scoped to a specific room and cannot reference org-wide tasks.",
+        );
+      }
+      const linkedTaskScope = assertTokenRoomScope(principal.roomId, taskRow.room_id);
+      if (!linkedTaskScope.ok) return v1Err(c, 403, linkedTaskScope.code, linkedTaskScope.message);
+    }
     const sendQuota = await requireToolCallQuota(c, principal.orgId);
     if (sendQuota) return sendQuota;
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1msg_${randomHex(10)}`;
@@ -1990,18 +2024,19 @@ export function registerV1RestRoutes(app: ApiApp): void {
       )
         .bind(principal.orgId, taskId)
         .first<{ room_id: string | null }>();
-      if (taskRow) {
-        if (taskRow.room_id === null) {
-          return v1Err(
-            c,
-            403,
-            "TOKEN_ROOM_SCOPE_MISMATCH",
-            "Token is scoped to a specific room and cannot access org-wide tasks.",
-          );
-        }
-        const taskCmdScope = assertTokenRoomScope(principal.roomId, taskRow.room_id);
-        if (!taskCmdScope.ok) return v1Err(c, 403, taskCmdScope.code, taskCmdScope.message);
+      if (!taskRow) {
+        return v1Err(c, 404, "NOT_FOUND", "Task was not found.");
       }
+      if (taskRow.room_id === null) {
+        return v1Err(
+          c,
+          403,
+          "TOKEN_ROOM_SCOPE_MISMATCH",
+          "Token is scoped to a specific room and cannot access org-wide tasks.",
+        );
+      }
+      const taskCmdScope = assertTokenRoomScope(principal.roomId, taskRow.room_id);
+      if (!taskCmdScope.ok) return v1Err(c, 403, taskCmdScope.code, taskCmdScope.message);
     }
     if (principal.actorType === "human") {
       const w7Rbac = await enforceW7RoomRbacIfEnabled(

@@ -433,6 +433,7 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
         actorId: row.employee_id,
         body: finalBody,
         idempotencyKey,
+        moderationApproved: true,
       });
     } catch (error) {
       await c.env.DB.prepare(

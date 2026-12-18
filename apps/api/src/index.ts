@@ -500,7 +500,14 @@ app.post("/orgs/:orgId/rooms/:roomId/socket-ticket", async (c) => {
   );
   if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
     const status =
-      principal.reason === "TOTP_REQUIRED" || principal.reason === "CSRF_INVALID" ? 403 : 401;
+      principal.reason === "TENANT_BOUNDARY"
+        ? 404
+        : principal.reason === "TOTP_REQUIRED" ||
+            principal.reason === "CSRF_INVALID" ||
+            principal.reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+            principal.reason === "SCOPE_ATTENUATED_DENIED"
+          ? 403
+          : 401;
     return c.json(
       {
         error: {
@@ -598,15 +605,25 @@ app.get("/orgs/:orgId/rooms/:roomId/snapshot", async (c) => {
     },
   );
   if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
+    const status =
+      principal.reason === "TENANT_BOUNDARY"
+        ? 404
+        : principal.reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+            principal.reason === "SCOPE_ATTENUATED_DENIED" ||
+            principal.reason === "NO_SCOPE" ||
+            principal.reason === "SUSPENDED_AGENT_DENY" ||
+            principal.reason === "CSRF_INVALID"
+          ? 403
+          : 401;
     return c.json(
       {
         error: {
           code: principal.reason === "SESSION_INVALID" ? "SESSION_INVALID" : principal.reason,
-          message: "A valid session is required.",
+          message: status === 403 ? "Room snapshot was rejected." : "A valid session is required.",
           request_id: requestId,
         },
       },
-      401,
+      status,
     );
   }
   if (principal.actorType === "human") {
@@ -708,7 +725,9 @@ app.post("/orgs/:orgId/rooms/:roomId/controls", async (c) => {
         ? 404
         : principal.reason === "NO_SCOPE" ||
             principal.reason === "SUSPENDED_AGENT_DENY" ||
-            principal.reason === "CSRF_INVALID"
+            principal.reason === "CSRF_INVALID" ||
+            principal.reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+            principal.reason === "SCOPE_ATTENUATED_DENIED"
           ? 403
           : 401;
     return c.json(

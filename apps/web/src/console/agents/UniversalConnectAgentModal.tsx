@@ -1,27 +1,15 @@
 import { AlertBanner } from "@ai-company/ui/AlertBanner";
-import { AlertTriangle, CheckCircle2, Send, Sparkles, X } from "lucide-react";
+import { CheckCircle2, Send, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import * as api from "../../api/agents";
 import { isFeatureDisabledError } from "../../api/errors";
 import { errorText } from "../../api/kumiro";
 import { CatalogAgentIcon } from "../../shared/agent-logos";
-import { useOptionalLocale, type Locale } from "../../shared/i18n";
+import { useOptionalLocale } from "../../shared/i18n";
 import { Badge, useToast } from "../../shared/ui";
-import {
-  AGENT_UI as C,
-  ALL_CATALOG_AGENTS,
-  BYOK_PRESETS,
-  BYOK_ROLE_PRESETS,
-  CHAT_AGENTS,
-  CODING_AGENTS,
-  CONNECT_COPY,
-  CONNECT_TABS,
-  PERSONAL_AGENTS,
-  pick,
-  type AgentCatalogEntry,
-  type ConnectTabId,
-  type HarkModeId,
-} from "./agent-catalog";
+import * as cat from "./agent-catalog";
+import { AGENT_UI as C, CONNECT_COPY, pick } from "./agent-catalog";
+import { ConnectAgentCard } from "./AgentDrawerPanels";
 import {
   AgentField,
   AgentInput,
@@ -29,9 +17,7 @@ import {
   ConnectAgentDetail,
   issueAgentConnection,
   renderOverlay,
-  toneBoxStyle,
   useEscapeClose,
-  WakeBadge,
   type EntryConnectionState,
 } from "./ConnectAgentDetail";
 
@@ -48,104 +34,9 @@ export interface UniversalConnectAgentModalProps {
   onRoomChange?: (roomId: string) => void;
 }
 
-const FIRST = BYOK_PRESETS[0]!;
+const FIRST = cat.BYOK_PRESETS[0]!;
 const HEAD =
   "flex shrink-0 items-start justify-between gap-3 border-b border-[var(--k-border-subtle)] pb-3";
-
-function AgentCard(p: {
-  entry: AgentCatalogEntry;
-  featured?: boolean;
-  locale: Locale;
-  harkMode: HarkModeId;
-  conn?: EntryConnectionState;
-  onSelect: (id: string) => void;
-  onHark: (m: HarkModeId) => void;
-}) {
-  const { entry, featured, locale, harkMode, conn, onSelect, onHark } = p;
-  const ms = entry.modes?.find((m) => m.id === harkMode) ?? entry.modes?.[0];
-  const L = (k: keyof typeof CONNECT_COPY) => pick(CONNECT_COPY[k], locale);
-  return (
-    <div
-      data-testid={`agent-card-${entry.id}`}
-      onClick={(e) => {
-        const t = e.target as HTMLElement | null;
-        if (t && typeof t.closest === "function" && t.closest("button")) return;
-        onSelect(entry.id);
-      }}
-      className={featured ? C.cardFeat : C.card}
-    >
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelect(entry.id);
-        }}
-        className="flex w-full min-w-0 flex-1 cursor-pointer flex-col justify-between gap-2.5 rounded-xl text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--k-accent)]"
-      >
-        <span className="block w-full space-y-2">
-          <span className="flex items-start justify-between gap-2">
-            <span style={toneBoxStyle(entry.iconId)} className={C.iconBox}>
-              <CatalogAgentIcon id={entry.iconId} size={18} />
-            </span>
-            <span className="flex flex-wrap justify-end gap-1">
-              {conn?.status === "connected" && <Badge tone="success">{L("connected")}</Badge>}
-              {conn?.status === "waiting" && <Badge tone="cyan">{L("waitingShort")}</Badge>}
-              {featured && conn?.status !== "connected" && (
-                <Badge tone="accent">
-                  <Sparkles className="h-2.5 w-2.5" />
-                  {L("featured")}
-                </Badge>
-              )}
-              {entry.showTelegramWarning && (
-                <Badge tone="warning">
-                  <AlertTriangle className="h-2.5 w-2.5" />
-                  {L("noteBadge")}
-                </Badge>
-              )}
-            </span>
-          </span>
-          <span className="block">
-            <span className="block text-[13.5px] font-semibold text-[var(--k-text)]">
-              {entry.name}
-            </span>
-            <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--k-text-muted)]">
-              {pick(entry.summary, locale)}
-            </span>
-          </span>
-        </span>
-        <span className="block w-full space-y-1.5">
-          <WakeBadge tone={ms?.wakeTone ?? entry.wakeTone}>
-            {pick(ms?.wakeBadge ?? entry.wakeBadge, locale)}
-          </WakeBadge>
-          <span className="block truncate font-mono text-[10.5px] text-[var(--k-text-muted)]">
-            {pick((ms?.primaryMethod ?? entry.primaryMethod).label, locale)}
-          </span>
-        </span>
-      </button>
-      {entry.modes && (
-        <div
-          role="group"
-          aria-label={L("harkMode")}
-          className={C.segBox}
-          onClick={(e) => e.stopPropagation()}
-        >
-          {entry.modes.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              aria-pressed={m.id === (ms?.id ?? "pro")}
-              data-testid={`hark-card-mode-${m.id}`}
-              onClick={() => onHark(m.id)}
-              className={m.id === (ms?.id ?? "pro") ? C.segOn : C.segOff}
-            >
-              {m.label}
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
 
 export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProps) {
   const { open, mode = "modal", orgId, roomId, roomName, rooms = [] } = props;
@@ -155,15 +46,15 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
   const visible = mode === "inline" ? open !== false : Boolean(open);
   const L = (k: keyof typeof CONNECT_COPY) => pick(CONNECT_COPY[k], locale);
 
-  const [tab, setTab] = useState<ConnectTabId>("personal");
+  const [tab, setTab] = useState<cat.ConnectTabId>("personal");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [harkMode, setHarkMode] = useState<HarkModeId>("pro");
+  const [harkMode, setHarkMode] = useState<cat.HarkModeId>("pro");
   const [pickedRoom, setPickedRoom] = useState(() => rooms[0]?.id ?? "");
   const [conns, setConns] = useState<Record<string, EntryConnectionState>>({});
   const [byok, setByok] = useState({
     presetId: FIRST.id,
     name: `${FIRST.name} Agent`,
-    roleId: BYOK_ROLE_PRESETS[0]!.id,
+    roleId: cat.BYOK_ROLE_PRESETS[0]!.id,
     baseUrl: FIRST.baseUrl ?? "",
     model: FIRST.defaultModel,
     apiKey: "",
@@ -176,11 +67,41 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
     saved: { id: string; name: string; roomId: string | null } | null;
   }>({ busy: false, err: null, off: false, saved: null });
 
+  const validPickedRoom = rooms.some((r) => r.id === pickedRoom)
+    ? pickedRoom
+    : (rooms[0]?.id ?? "");
+  const effRoomId = roomId ?? (validPickedRoom || null);
+  const scopeKey = `${orgId}:${effRoomId ?? ""}:${visible ? "1" : "0"}`;
+
   const dialogRef = useRef<HTMLDivElement>(null);
   const refs = useRef({ onClose, onAgentConnected, onProvisioned });
-  refs.current = { onClose, onAgentConnected, onProvisioned };
   const notified = useRef<Set<string>>(new Set());
   const provisionedAnyRef = useRef(false);
+  const scopeRef = useRef(scopeKey);
+  const prevScopeRef = useRef(scopeKey);
+  const harkModeRef = useRef(harkMode);
+  const issueSeqRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    refs.current = { onClose, onAgentConnected, onProvisioned };
+  }, [onClose, onAgentConnected, onProvisioned]);
+  useEffect(() => {
+    harkModeRef.current = harkMode;
+  }, [harkMode]);
+  useEffect(() => {
+    if (pickedRoom !== validPickedRoom) setPickedRoom(validPickedRoom);
+  }, [pickedRoom, validPickedRoom]);
+  useEffect(() => {
+    scopeRef.current = scopeKey;
+    if (prevScopeRef.current !== scopeKey) {
+      prevScopeRef.current = scopeKey;
+      issueSeqRef.current = {};
+      notified.current.clear();
+      setConns({});
+      if (!visible) setSelectedId(null);
+    }
+  }, [scopeKey, visible]);
+
   const handleClose = () => {
     if (provisionedAnyRef.current) {
       provisionedAnyRef.current = false;
@@ -188,10 +109,6 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
     }
     refs.current.onClose?.();
   };
-
-  useEffect(() => {
-    if (!pickedRoom && rooms[0]) setPickedRoom(rooms[0].id);
-  }, [pickedRoom, rooms]);
 
   useEscapeClose(mode === "modal" && visible, handleClose);
   useEffect(() => {
@@ -244,30 +161,53 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
 
   if (!visible) return null;
 
-  const effRoomId = roomId ?? (pickedRoom || null);
   const effRoomName = roomName ?? rooms.find((r) => r.id === effRoomId)?.name;
   const selected = selectedId
-    ? (ALL_CATALOG_AGENTS.find((a) => a.id === selectedId) ?? null)
+    ? (cat.ALL_CATALOG_AGENTS.find((a) => a.id === selectedId) ?? null)
     : null;
-  const preset = BYOK_PRESETS.find((p) => p.id === byok.presetId) ?? FIRST;
+  const preset = cat.BYOK_PRESETS.find((p) => p.id === byok.presetId) ?? FIRST;
 
-  const issueInvite = async (entry: AgentCatalogEntry, displayName: string) => {
+  const changeHarkMode = (next: cat.HarkModeId) => {
+    if (next === harkMode) return;
+    harkModeRef.current = next;
+    issueSeqRef.current.hark = (issueSeqRef.current.hark ?? 0) + 1;
+    setHarkMode(next);
+    setConns((p) => {
+      if (!p.hark) return p;
+      const copy = { ...p };
+      delete copy.hark;
+      return copy;
+    });
+  };
+
+  const issueInvite = async (entry: cat.AgentCatalogEntry, displayName: string) => {
     if (!orgId) return;
+    const reqScope = scopeKey;
+    const reqHark = harkMode;
+    const reqSeq = (issueSeqRef.current[entry.id] ?? 0) + 1;
+    issueSeqRef.current[entry.id] = reqSeq;
     const cur = conns[entry.id];
-    const base = { employeeId: cur?.employeeId, displayName, roomId: effRoomId };
+    const existingId = (cur?.roomId ?? null) === effRoomId ? cur?.employeeId : undefined;
+    const base = { employeeId: existingId, displayName, roomId: effRoomId };
     setConns((p) => ({ ...p, [entry.id]: { ...base, status: "issuing" } }));
+    const stale = () =>
+      scopeRef.current !== reqScope ||
+      issueSeqRef.current[entry.id] !== reqSeq ||
+      (entry.id === "hark" && harkModeRef.current !== reqHark);
     try {
       const { state, provisioned } = await issueAgentConnection({
         orgId,
         entry,
         displayName,
-        harkMode,
+        harkMode: reqHark,
         roomId: effRoomId,
-        existingId: cur?.employeeId,
+        existingId,
       });
       if (provisioned) provisionedAnyRef.current = true;
+      if (stale()) return;
       setConns((p) => ({ ...p, [entry.id]: state }));
     } catch (err) {
+      if (stale()) return;
       const off = isFeatureDisabledError(err);
       setConns((p) => ({
         ...p,
@@ -279,7 +219,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
   };
 
   const handlePairApproved = (
-    entry: AgentCatalogEntry,
+    entry: cat.AgentCatalogEntry,
     agent: { employee_id: string; display_name: string },
   ) => {
     provisionedAnyRef.current = true;
@@ -290,7 +230,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
         status: "connected",
         employeeId: agent.employee_id,
         displayName: agent.display_name || p[entry.id]?.displayName || entry.name,
-        roomId: p[entry.id]?.roomId ?? effRoomId,
+        roomId: effRoomId,
       },
     }));
   };
@@ -304,7 +244,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
     }
     setBUi((u) => ({ ...u, busy: true, err: null, off: false }));
     try {
-      const role = BYOK_ROLE_PRESETS.find((r) => r.id === byok.roleId);
+      const role = cat.BYOK_ROLE_PRESETS.find((r) => r.id === byok.roleId);
       const displayName = byok.name.trim() || `${preset.name} Agent`;
       const id = await api.createByokAgent(orgId, {
         ...byok,
@@ -345,7 +285,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
     }
   };
 
-  const cp = { locale, harkMode, onSelect: setSelectedId, onHark: setHarkMode };
+  const cp = { locale, harkMode, onSelect: setSelectedId, onHark: changeHarkMode };
   const panel = selected ? (
     <ConnectAgentDetail
       entry={selected}
@@ -354,7 +294,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
       roomName={effRoomName}
       harkMode={harkMode}
       connection={conns[selected.id]}
-      onHarkModeChange={setHarkMode}
+      onHarkModeChange={changeHarkMode}
       onBack={() => setSelectedId(null)}
       onSwitchToPersonal={() => {
         setTab("personal");
@@ -366,8 +306,14 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
   ) : tab === "personal" ? (
     <div className="space-y-4">
       <div data-testid="featured-personal-agents" className="grid grid-cols-1 gap-3 md:grid-cols-3">
-        {PERSONAL_AGENTS.filter((a) => a.featured).map((a) => (
-          <AgentCard key={a.id} entry={a} featured conn={conns[a.id]} {...cp} />
+        {cat.PERSONAL_AGENTS.filter((a) => a.featured).map((a) => (
+          <ConnectAgentCard
+            key={a.id}
+            entry={a}
+            featured
+            connStatus={conns[a.id]?.status}
+            {...cp}
+          />
         ))}
       </div>
       <div className="space-y-2">
@@ -375,22 +321,22 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
           {L("morePersonal")}
         </h3>
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-          {PERSONAL_AGENTS.filter((a) => !a.featured).map((a) => (
-            <AgentCard key={a.id} entry={a} conn={conns[a.id]} {...cp} />
+          {cat.PERSONAL_AGENTS.filter((a) => !a.featured).map((a) => (
+            <ConnectAgentCard key={a.id} entry={a} connStatus={conns[a.id]?.status} {...cp} />
           ))}
         </div>
       </div>
     </div>
   ) : tab === "chat" || tab === "coding" ? (
     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-      {(tab === "chat" ? CHAT_AGENTS : CODING_AGENTS).map((a) => (
-        <AgentCard key={a.id} entry={a} conn={conns[a.id]} {...cp} />
+      {(tab === "chat" ? cat.CHAT_AGENTS : cat.CODING_AGENTS).map((a) => (
+        <ConnectAgentCard key={a.id} entry={a} connStatus={conns[a.id]?.status} {...cp} />
       ))}
     </div>
   ) : (
     <div className="space-y-4" data-testid="byok-runner-panel">
       <div className="flex flex-wrap gap-2">
-        {BYOK_PRESETS.map((p) => (
+        {cat.BYOK_PRESETS.map((p) => (
           <button
             key={p.id}
             type="button"
@@ -457,7 +403,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
             onChange={(e) => setByok((s) => ({ ...s, roleId: e.target.value }))}
             className={C.input}
           >
-            {BYOK_ROLE_PRESETS.map((r) => (
+            {cat.BYOK_ROLE_PRESETS.map((r) => (
               <option key={r.id} value={r.id}>
                 {pick(r.label, locale)}
               </option>
@@ -514,7 +460,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
           </label>
           <select
             id="connect-agent-room"
-            value={pickedRoom}
+            value={validPickedRoom}
             onChange={(e) => {
               setPickedRoom(e.target.value);
               onRoomChange?.(e.target.value);
@@ -539,7 +485,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
         data-testid="connect-agent-tablist"
         className={C.tabList}
       >
-        {CONNECT_TABS.map((t) => (
+        {cat.CONNECT_TABS.map((t) => (
           <button
             key={t.id}
             type="button"

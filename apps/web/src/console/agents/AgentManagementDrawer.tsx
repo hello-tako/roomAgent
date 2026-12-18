@@ -21,7 +21,6 @@ import {
   AgentArea,
   AgentInput,
   AgentSelect,
-  ByokFields,
   renderOverlay,
   useEscapeClose,
 } from "./agent-primitives";
@@ -30,6 +29,7 @@ import {
   DrawerEmailPanel,
   DrawerPushPanel,
   DrawerRoomsPanel,
+  DrawerRunnerPanel,
   DrawerTokensPanel,
   type PushFormState,
 } from "./AgentDrawerPanels";
@@ -91,6 +91,7 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
   const [tab, setTab] = useState<dc.DrawerTabId>("profile");
   const [emp, setEmp] = useState<api.ExtendedEmployeeDetail | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [pinging, setPinging] = useState(false);
   const [confirm, setConfirm] = useState<api.DrawerConfirmKind | null>(null);
@@ -105,26 +106,46 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
     setConfirm(null);
     setProf(INIT_PROF);
     setEmp(null);
+    setLoadFailed(false);
+    setPinging(false);
     setData(api.INIT_DRAWER_DATA);
     setAddRoomId("");
     setPf(INIT_PF);
     setRf(INIT_RF);
   }
 
+  const mountedRef = useRef(true);
   const empRef = useRef(employeeId);
-  empRef.current = employeeId;
   const roomsRef = useRef(rooms);
-  roomsRef.current = rooms;
   const loadErrRef = useRef(D("loadFailed"));
-  loadErrRef.current = D("loadFailed");
+  const pingingRef = useRef(false);
   const roomsKey = useMemo(() => rooms.map((r) => r.id).join(","), [rooms]);
   const secGenRef = useRef<Map<string, number>>(new Map());
   const secBusyRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    empRef.current = employeeId;
+  }, [employeeId]);
+  useEffect(() => {
+    roomsRef.current = rooms;
+  }, [rooms]);
+  useEffect(() => {
+    loadErrRef.current = D("loadFailed");
+  });
 
   useEscapeClose(open && !confirm, onClose);
   useEffect(() => {
     setConfirm(null);
     setProf(INIT_PROF);
+    pingingRef.current = false;
+    setPinging(false);
+    setLoadFailed(false);
     if (!open || !orgId || !employeeId) return;
     let dead = false;
     setLoading(true);
@@ -141,7 +162,10 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
         setProf(api.profileFromEmployee(x));
       })
       .catch((err) => {
-        if (!dead) pushToast({ tone: "error", title: errorText(err, loadErrRef.current) });
+        if (!dead) {
+          setLoadFailed(true);
+          pushToast({ tone: "error", title: errorText(err, loadErrRef.current) });
+        }
       })
       .finally(() => {
         if (!dead) setLoading(false);
@@ -256,15 +280,17 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
   };
   const addPush = (e: FormEvent) => {
     e.preventDefault();
-    if (!pf.url.trim()) return;
+    if (busy || !pf.url.trim()) return;
+    const targetEmpId = employeeId;
+    const signatureFormat = dc.effectivePushSignatureFormat(pf.kind, pf.signatureFormat);
     act(
       async () => {
-        const c = await createPushTarget(orgId, employeeId, {
+        const c = await createPushTarget(orgId, targetEmpId, {
           kind: pf.kind,
           url: pf.url.trim(),
-          signature_format: pf.signatureFormat,
+          signature_format: signatureFormat,
         });
-        if (empRef.current === employeeId)
+        if (empRef.current === targetEmpId)
           setPf((s) => ({ ...s, url: "", secret: c.signing_secret, copied: false }));
       },
       "push",
@@ -355,18 +381,32 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
   let panel: ReactNode =
     loading && !emp ? <p className={C.muted}>{D("loadingAgent")}</p> : offBanner;
 
-  const targetRoomId =
-    currentRoomId || (data.roomIds !== null ? (data.roomIds[0] ?? null) : (rooms[0]?.id ?? null));
+  const targetRoomId = currentRoomId || (data.roomIds?.[0] ?? null);
+  const targetRoomName = targetRoomId
+    ? (rooms.find((r) => r.id === targetRoomId)?.name ?? null)
+    : null;
+  const pingBlocked = !emp || loadFailed || statusStr === "suspended" || statusStr === "tripped";
+  const canPing = Boolean(targetRoomId && !pingBlocked);
   const sendPing = async () => {
-    if (!targetRoomId || pinging || busy) return;
+    if (!targetRoomId || !canPing || pingingRef.current || pinging || busy) return;
+    const targetEmpId = employeeId;
+    const pingRoomId = targetRoomId;
+    const pingRoomName = targetRoomName;
+    const pingName = displayName;
+    pingingRef.current = true;
     setPinging(true);
     try {
-      await api.sendAgentTestPing(orgId, targetRoomId, displayName);
-      pushToast({ tone: "info", title: D("pingSent") });
+      await api.sendAgentTestPing(orgId, pingRoomId, pingName);
+      if (!mountedRef.current || empRef.current !== targetEmpId) return;
+      pushToast({ tone: "info", title: dc.pingSentToRoom(locale, pingRoomName) });
     } catch (err) {
+      if (!mountedRef.current || empRef.current !== targetEmpId) return;
       pushToast({ tone: "error", title: errorText(err, D("actionFailed")) });
     } finally {
-      setPinging(false);
+      if (mountedRef.current && empRef.current === targetEmpId) {
+        pingingRef.current = false;
+        setPinging(false);
+      }
     }
   };
 
@@ -383,12 +423,13 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
           <button
             type="button"
             data-testid="drawer-test-ping-btn"
-            disabled={busy || pinging || loading || !targetRoomId}
+            title={!targetRoomId ? D("pingNoRoom") : pingBlocked ? D("pingUnavailable") : undefined}
+            disabled={busy || pinging || loading || !canPing}
             onClick={() => void sendPing()}
             className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <Send className="h-3.5 w-3.5" />
-            {pinging ? D("pinging") : D("testPing")}
+            <Send className="h-3.5 w-3.5" aria-hidden="true" />
+            {pinging ? D("pinging") : dc.testPingBtnLabel(locale, targetRoomName)}
           </button>
           <button type="submit" disabled={busy} className={C.btnPri}>
             {busy ? D("saving") : D("saveChanges")}
@@ -444,38 +485,17 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
     panel = <DrawerEmailPanel locale={locale} verifiedEmail={emp?.verified_email} />;
   } else if (!panel && tab === "runner") {
     panel = (
-      <form onSubmit={saveRunner} className="space-y-3">
-        {data.runner && (
-          <div className={`${C.box} text-[12px]`}>
-            {D("activeRunner")}: <b>{data.runner.provider}</b> / <code>{data.runner.model}</code> (
-            {D("keyWord")} {data.runner.api_key_hint})
-          </div>
-        )}
-        <AgentSelect
-          id="dr-preset"
-          label={D("providerPreset")}
-          value={rf.preset}
-          onVal={pickPreset}
-          opts={PRESET_OPTS}
-        />
-        <ByokFields
-          prefix="dr"
-          {...rf}
-          keyLabel={data.runner ? D("replaceApiKey") : D("apiKey")}
-          keyNote={D("keyNote")}
-          onChange={onRf}
-        />
-        <div className="flex flex-wrap justify-between gap-2 pt-1">
-          {data.runner && (
-            <button type="button" onClick={ask("runner")} className={C.btnDng}>
-              {D("removeRunner")}
-            </button>
-          )}
-          <button type="submit" disabled={busy} className={`${C.btnPri} ml-auto`}>
-            {busy ? D("saving") : D("saveRunner")}
-          </button>
-        </div>
-      </form>
+      <DrawerRunnerPanel
+        locale={locale}
+        runner={data.runner}
+        rf={rf}
+        presetOpts={PRESET_OPTS}
+        busy={busy}
+        onPickPreset={pickPreset}
+        onRfChange={onRf}
+        onRemove={ask("runner")}
+        onSubmit={saveRunner}
+      />
     );
   } else if (!panel && tab === "tokens") {
     panel = <DrawerTokensPanel locale={locale} tokens={data.tokens ?? []} onRevoke={revokeTk} />;
@@ -526,7 +546,7 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
             onClick={onClose}
             className={C.close}
           >
-            <X className="h-4 w-4" />
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
         <div role="tablist" aria-label={D("settingsSectionsAria")} className={C.tbar}>

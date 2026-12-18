@@ -43,28 +43,42 @@ export async function roomAccess(
     ) {
       return c.json({ error: { code: auth.reason } }, 401);
     }
-    if (auth.reason === "CSRF_INVALID") {
-      return c.json({ error: { code: "CSRF_INVALID" } }, 403);
+    if (
+      auth.reason === "CSRF_INVALID" ||
+      auth.reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+      auth.reason === "SCOPE_ATTENUATED_DENIED"
+    ) {
+      return c.json({ error: { code: auth.reason } }, 403);
     }
     return denied();
   }
   const row = await c.env.DB.prepare(
     `SELECT o.created_by_user_id AS owner, rr.role,
     EXISTS(SELECT 1 FROM room_memberships m WHERE m.org_id=r.org_id AND m.room_id=r.id AND m.employee_id=? AND m.status='active') AS joined,
-    EXISTS(SELECT 1 FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active') AS active
+    EXISTS(SELECT 1 FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active') AS active,
+    (SELECT e.moderation_mode FROM employees e WHERE e.org_id=r.org_id AND e.id=? LIMIT 1) AS moderation_mode
     FROM rooms r JOIN organizations o ON o.id=r.org_id AND o.status='active'
     LEFT JOIN room_roles rr ON rr.org_id=r.org_id AND rr.room_id=r.id AND rr.actor_type=? AND rr.actor_id=?
     WHERE r.org_id=? AND r.id=? AND r.status='active'`,
   )
-    .bind(actorId, actorId, actorType, actorId, orgId, roomId)
-    .first<{ owner: string; role: RoomActor["role"] | null; joined: number; active: number }>();
+    .bind(actorId, actorId, actorId, actorType, actorId, orgId, roomId)
+    .first<{
+      owner: string;
+      role: RoomActor["role"] | null;
+      joined: number;
+      active: number;
+      moderation_mode: string | null;
+    }>();
   if (!row) return missing();
   const isOwner = actorType === "human" && actorId === row.owner;
   if (actorType === "employee" ? !row.joined : !isOwner && !(row.active && row.role))
     return denied();
   const role = isOwner ? "owner" : (row.role ?? "member");
-  if (role === "agent_readonly" && !["room.read", "task.read", "artifact.read"].includes(scope))
-    return denied();
+  const isReadonlyScope = ["room.read", "task.read", "artifact.read"].includes(scope);
+  if (role === "agent_readonly" && !isReadonlyScope) return denied();
+  if (actorType === "employee" && row.moderation_mode === "read_only" && !isReadonlyScope) {
+    return c.json({ error: { code: "AGENT_READ_ONLY" } }, 403);
+  }
   if (actorType === "human") {
     const w7Rbac = await enforceW7RoomRbacIfEnabled(c.env, orgId, actorId, roomId, scope);
     if (!w7Rbac.allow) return denied();

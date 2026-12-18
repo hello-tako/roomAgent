@@ -340,6 +340,7 @@ export interface ResolvedHttpPrincipalDetails extends ResolvedHttpPrincipal {
   sessionExpiresAtMs?: number | null;
   effectivePermissions?: Set<string>;
   dpopBinding?: DpopTaskTokenBinding;
+  tokenRoomId?: string | null;
 }
 
 const REQUEST_PRINCIPAL_CACHE = new WeakMap<
@@ -686,6 +687,7 @@ export async function resolveHttpPrincipalDetails(
           tokenRecordId: gw.tokenId,
           verifiedOrgId: gw.orgId,
           effectivePermissions: gw.permissions,
+          tokenRoomId: gw.roomId,
         };
       }
       return {
@@ -771,6 +773,33 @@ export async function resolveHttpPrincipalDetails(
     baseEntry = await pending;
   } else {
     baseEntry = await computeBase();
+  }
+
+  if (baseEntry.decision === "ALLOW" && baseEntry.tokenRoomId) {
+    let pathname = "";
+    if (req?.url) {
+      try {
+        pathname = new URL(req.url).pathname;
+      } catch {
+        pathname = "";
+      }
+    }
+    const explicitRoomId =
+      !(cookieCtx instanceof Request) && cookieCtx?.roomId && isId(cookieCtx.roomId, "room")
+        ? cookieCtx.roomId
+        : null;
+    const pathRoomId = /\/rooms\/(room_[0-9a-f]{32})(?:\/|$)/.exec(pathname)?.[1] ?? null;
+    const boundRoomId = explicitRoomId ?? pathRoomId;
+    if (!boundRoomId || baseEntry.tokenRoomId !== boundRoomId) {
+      return {
+        decision: "DENY",
+        reason: "TOKEN_ROOM_SCOPE_MISMATCH",
+        actorType: null,
+        actorId: null,
+        tokenRecordId: baseEntry.tokenRecordId,
+        verifiedOrgId: baseEntry.verifiedOrgId,
+      };
+    }
   }
 
   if (

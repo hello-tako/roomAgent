@@ -218,13 +218,15 @@ export function deleteAgentRunner(orgId: string, employeeId: string) {
 
 /* ---------- Agent Push Targets ---------- */
 
-export type PushTargetKind = "webhook" | "a2a_push" | "bot_api";
+export type PushTargetKind = "webhook" | "standard_webhooks" | "mcp_event" | "a2a_push" | "bot_api";
+export type PushTargetSignatureFormat = "kumiro_v1" | "standard_webhooks";
 
 export interface AgentPushTarget {
   id: string;
   kind: PushTargetKind;
   url: string;
   status: string;
+  signature_format?: PushTargetSignatureFormat;
   consecutive_failures?: number;
   created_at?: string;
   updated_at?: string;
@@ -236,6 +238,7 @@ export interface CreatedPushTarget {
   kind: PushTargetKind;
   url: string;
   status: string;
+  signature_format?: PushTargetSignatureFormat;
   signing_secret: string;
 }
 
@@ -248,7 +251,7 @@ export function listAgentPushTargets(orgId: string, employeeId: string) {
 export function createAgentPushTarget(
   orgId: string,
   employeeId: string,
-  input: { kind: PushTargetKind; url: string },
+  input: { kind: PushTargetKind; url: string; signature_format?: PushTargetSignatureFormat },
 ) {
   return requestJson<CreatedPushTarget>(orgPath(orgId, `agents/${enc(employeeId)}/push-targets`), {
     method: "POST",

@@ -71,12 +71,25 @@ export const DRAWER_COPY = {
     "Standard Webhooks (webhook-signature)",
     "Standard Webhooks (webhook-signature)",
   ],
+  sigBadgeKumiroV1: ["Kumiro v1 HMAC", "Chữ ký Kumiro v1", "Kumiro v1 署名"],
+  sigBadgeStandard: ["Standard Webhooks", "Chữ ký Standard Webhooks", "Standard Webhooks 署名"],
+  pushUrlLabel: ["Endpoint URL", "URL đích", "エンドポイント URL"],
   testPing: ["Test Ping", "Gửi tin kiểm tra", "テスト送信"],
   pinging: ["Sending…", "Đang gửi…", "送信中…"],
   pingSent: [
     "Test ping sent to the room.",
     "Đã gửi tin kiểm tra vào phòng.",
     "ルームにテストメッセージを送信しました。",
+  ],
+  pingNoRoom: [
+    "No target room available for test ping.",
+    "Chưa có phòng đích để gửi tin kiểm tra.",
+    "テスト送信先のルームがありません。",
+  ],
+  pingUnavailable: [
+    "Test ping is unavailable while this agent is paused or unreachable.",
+    "Không thể gửi tin kiểm tra khi agent đang tạm khóa hoặc không khả dụng.",
+    "エージェントが一時停止中または読み込み失敗のためテスト送信できません。",
   ],
   statusActive: ["Active", "Đang hoạt động", "稼働中"],
   statusSuspended: ["Suspended", "Đã tạm khóa", "一時停止中"],
@@ -250,6 +263,34 @@ export function pushKindLabel(locale: Locale, kind: string): string {
   return kind;
 }
 
+export function effectivePushSignatureFormat(
+  kind: string,
+  format?: string | null,
+): "kumiro_v1" | "standard_webhooks" {
+  if (kind === "standard_webhooks" || kind === "mcp_event") return "standard_webhooks";
+  return format === "standard_webhooks" ? "standard_webhooks" : "kumiro_v1";
+}
+
+export function sigFormatBadgeLabel(locale: Locale, kind: string, format?: string | null): string {
+  return effectivePushSignatureFormat(kind, format) === "standard_webhooks"
+    ? drawerText(locale, "sigBadgeStandard")
+    : drawerText(locale, "sigBadgeKumiroV1");
+}
+
+export function testPingBtnLabel(locale: Locale, roomName?: string | null): string {
+  const base = drawerText(locale, "testPing");
+  return roomName ? `${base} (#${roomName})` : base;
+}
+
+export function pingSentToRoom(locale: Locale, roomName?: string | null): string {
+  if (!roomName) return drawerText(locale, "pingSent");
+  return tr(locale, [
+    `Test ping sent to #${roomName}.`,
+    `Đã gửi tin kiểm tra vào #${roomName}.`,
+    `#${roomName} にテストメッセージを送信しました。`,
+  ]);
+}
+
 export interface ConfirmCopyPayload {
   tone: "warning" | "danger";
   title: string;
@@ -394,4 +435,5 @@ export const CONNECT_EXTRA = {
     "Clipboard unavailable||Bộ nhớ tạm không khả dụng||クリップボードを使用できません",
   openVscode: "Open in VS Code||Mở trong VS Code||VS Code で開く",
   openCursor: "Open in Cursor||Mở trong Cursor||Cursor で開く",
+  joinLinkLabel: "Join link||Liên kết tham gia||参加リンク",
 } as const satisfies Record<string, string>;

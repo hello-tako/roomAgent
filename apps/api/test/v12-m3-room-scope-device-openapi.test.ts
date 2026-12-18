@@ -817,5 +817,445 @@ describe("M3-D: Room-Scoped Gateway Tokens, room_join Deprecation, Device Flow, 
     expect(opCount).toBeGreaterThan(0);
     expect(opCount).toBeLessThanOrEqual(25);
     expect(opCount).toBe(14);
+    const postMsgResponses = doc.paths["/v1/rooms/{roomId}/messages"]?.post?.responses as
+      Record<string, unknown> | undefined;
+    expect(postMsgResponses?.["202"]).toBeDefined();
+
+    // Respects configured API_ORIGIN when set
+    const customOriginRes = await apiFetch(
+      withEnv({ V7_GATEWAY_ENABLED: "1", API_ORIGIN: "https://api.kumiro.dev" }),
+      "/v1/openapi-gpt.json",
+    );
+    expect(customOriginRes.status).toBe(200);
+    expect(((await customOriginRes.json()) as { servers: Array<{ url: string }> }).servers).toEqual(
+      [{ url: "https://api.kumiro.dev" }],
+    );
+  });
+
+  it("blocks room-scoped gateway tokens across resolveHttpPrincipal, ACP, A2A, V10 mesh, webhooks, REST task_id, and archived rooms (Gate E C1/H2/H3/L1/L3)", async () => {
+    const e = withEnv({
+      W2_MCP_MODERN_ENABLED: "1",
+      W2_A2A_ENABLED: "1",
+      W5_PUBLIC_API_SDK_ENABLED: "1",
+      V10_PROTOCOL_MESH_ENABLED: "1",
+      V11_KNOCK_PAIR_ENABLED: "1",
+    });
+    const ws = await setupTwoRoomWorkspace("Gate E BE1 Studio");
+
+    // Mint a room-A scoped Bot PAT for the employee
+    const scopedRes = await apiFetch(e, `/orgs/${ws.org.id}/tokens`, {
+      method: "POST",
+      token: ws.ownerToken,
+      json: {
+        employee_id: ws.emp.id,
+        name: "Room A Strict Bot",
+        room_id: ws.roomA.id,
+        scopes: ["room.read", "room.message.send", "task.read", "task.create", "task.accept"],
+      },
+    });
+    expect(scopedRes.status).toBe(201);
+    const scoped = (await scopedRes.json()) as { id: string; token: string };
+
+    // Seed a room-A scoped human OAuth access token (tests org-wide webhook & org-wide routes)
+    const humanScopedRaw = ["kmr", "at", randomHexString(32)].join("_");
+    const humanScopedId = `tok_${randomHexString(12)}`;
+    const seededAt = new Date().toISOString();
+    const seededExp = new Date(Date.now() + 3_600_000).toISOString();
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens
+         (id, org_id, actor_type, actor_id, token_kind, name, token_hash, token_prefix, scopes_json, room_id, created_by_user_id, created_at, expires_at)
+       VALUES (?, ?, 'human', ?, 'oauth_access', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        humanScopedId,
+        ws.org.id,
+        ws.org.createdByUserId,
+        "Human Room A Access",
+        await sha256Hex(humanScopedRaw),
+        humanScopedRaw.slice(0, 12),
+        JSON.stringify([
+          "room.read",
+          "room.message.send",
+          "organization.policy.manage",
+          "security.audit",
+        ]),
+        ws.roomA.id,
+        ws.org.createdByUserId,
+        seededAt,
+        seededExp,
+      )
+      .run();
+    const humanScoped = { id: humanScopedId, token: humanScopedRaw };
+
+    // Create a task in Room B
+    const taskB = await taskStub(ws.org.id).execute({
+      orgId: ws.org.id,
+      actorType: "human",
+      actorId: ws.org.createdByUserId,
+      idempotencyKey: `tsk_be1_b_${randomHexString(6)}`,
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: "Room B Secret Task",
+      objective: "Must stay isolated to room B",
+      roomId: ws.roomB.id,
+      dependsOn: [],
+    });
+    expect(taskB.decision).toBe("ALLOW");
+
+    // 1. resolveHttpPrincipal routes: Room A snapshot allowed, Room B snapshot/search/controls -> 403 TOKEN_ROOM_SCOPE_MISMATCH
+    const snapA = await apiFetch(e, `/orgs/${ws.org.id}/rooms/${ws.roomA.id}/snapshot`, {
+      token: scoped.token,
+    });
+    expect(snapA.status).toBe(200);
+
+    const snapB = await apiFetch(e, `/orgs/${ws.org.id}/rooms/${ws.roomB.id}/snapshot`, {
+      token: scoped.token,
+    });
+    expect(snapB.status).toBe(403);
+    expect(await snapB.json()).toMatchObject({ error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" } });
+
+    const searchB = await apiFetch(
+      e,
+      `/orgs/${ws.org.id}/rooms/${ws.roomB.id}/messages/search?q=hello`,
+      { token: scoped.token },
+    );
+    expect(searchB.status).toBe(403);
+    expect(await searchB.json()).toMatchObject({ error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" } });
+
+    const controlsB = await apiFetch(e, `/orgs/${ws.org.id}/rooms/${ws.roomB.id}/controls`, {
+      method: "POST",
+      token: humanScoped.token,
+      json: { action: "pause" },
+    });
+    expect(controlsB.status).toBe(403);
+    expect(await controlsB.json()).toMatchObject({ error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" } });
+
+    // 2. ACP route: Room B session/prompt rejected with 403 (must NOT fall through to resolveHttpPrincipal!)
+    const acpPromptB = await apiFetch(e, `/orgs/${ws.org.id}/acp`, {
+      method: "POST",
+      token: scoped.token,
+      json: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "session/prompt",
+        params: { room_id: ws.roomB.id, text: "Cross-room ACP attempt" },
+      },
+    });
+    expect(acpPromptB.status).toBe(403);
+    expect(await acpPromptB.json()).toMatchObject({
+      error: { message: expect.stringContaining("TOKEN_ROOM_SCOPE_MISMATCH") },
+    });
+
+    // 3. A2A routes: Room B message/send & org-wide agent card -> 403 TOKEN_ROOM_SCOPE_MISMATCH
+    const a2aCard = await apiFetch(
+      e,
+      `/orgs/${ws.org.id}/agents/${ws.emp.id}/.well-known/agent-card.json`,
+      { token: scoped.token },
+    );
+    expect(a2aCard.status).toBe(403);
+    expect(await a2aCard.json()).toMatchObject({ error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" } });
+
+    const a2aSendB = await apiFetch(e, `/orgs/${ws.org.id}/a2a`, {
+      method: "POST",
+      token: scoped.token,
+      json: {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "message/send",
+        params: {
+          room_id: ws.roomB.id,
+          employee_id: ws.emp.id,
+          message: { parts: [{ text: "Cross-room A2A attempt" }] },
+        },
+      },
+    });
+    expect(a2aSendB.status).toBe(403);
+    expect(await a2aSendB.json()).toMatchObject({
+      error: { message: expect.stringContaining("TOKEN_ROOM_SCOPE_MISMATCH") },
+    });
+
+    // 4. W2 room A2A route: Room B -> 403 TOKEN_ROOM_SCOPE_MISMATCH
+    const w2A2aB = await apiFetch(e, `/v1/rooms/${ws.roomB.id}/a2a`, {
+      method: "POST",
+      token: scoped.token,
+      json: { jsonrpc: "2.0", id: 3, method: "tasks/get", params: { id: "a2a_missing" } },
+    });
+    expect(w2A2aB.status).toBe(403);
+    expect(await w2A2aB.json()).toMatchObject({
+      error: { code: -32001, data: { code: "TOKEN_ROOM_SCOPE_MISMATCH" } },
+    });
+
+    // 5. Org-wide /v1/webhooks rejects room-scoped token with 403 TOKEN_ROOM_SCOPE_MISMATCH
+    const webhookRes = await apiFetch(e, "/v1/webhooks", {
+      method: "GET",
+      token: humanScoped.token,
+    });
+    expect(webhookRes.status).toBe(403);
+    expect(await webhookRes.json()).toMatchObject({ error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" } });
+
+    // 6. V10 protocol mesh org-wide routes & cross-room ACP session + remote MCP routers
+    const finopsSummary = await apiFetch(e, "/v1/finops/summary", { token: humanScoped.token });
+    expect(finopsSummary.status).toBe(403);
+    expect(await finopsSummary.json()).toMatchObject({
+      error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" },
+    });
+
+    const policySim = await apiFetch(e, "/v1/policies/simulate", {
+      method: "POST",
+      token: humanScoped.token,
+      json: {},
+    });
+    expect(policySim.status).toBe(403);
+    expect(await policySim.json()).toMatchObject({
+      error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" },
+    });
+
+    const replayFork = await apiFetch(e, "/v1/replays/software-release-control-pack/fork", {
+      method: "POST",
+      token: scoped.token,
+      json: {},
+    });
+    expect(replayFork.status).toBe(403);
+    expect(await replayFork.json()).toMatchObject({
+      error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" },
+    });
+
+    // Seed a V10 ACP session in Room B and verify room-A token cannot prompt it
+    const sessionBId = `acps_${randomHexString(16)}`;
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO v10_acp_sessions
+         (id, org_id, room_id, actor_type, actor_id, mode, cursor_seq, status, created_at, updated_at)
+       VALUES (?, ?, ?, 'employee', ?, 'agent', 0, 'active', ?, ?)`,
+    )
+      .bind(sessionBId, ws.org.id, ws.roomB.id, ws.emp.id, nowIso, nowIso)
+      .run();
+    const v10AcpB = await apiFetch(e, `/v1/acp/sessions/${sessionBId}/prompt`, {
+      method: "POST",
+      token: scoped.token,
+      json: { text: "Cross-room V10 ACP prompt" },
+    });
+    expect(v10AcpB.status).toBe(403);
+    expect(await v10AcpB.json()).toMatchObject({ error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" } });
+
+    // Seed an org-wide (room_id IS NULL) remote MCP router and a Room A router; verify room-A token only sees Room A & cannot invoke org-wide
+    const orgRouterId = `rmcp_${randomHexString(10)}`;
+    const roomARouterId = `rmcp_${randomHexString(10)}`;
+    await env.DB.prepare(
+      `INSERT INTO v9_remote_mcp_routers
+         (id, org_id, room_id, name, endpoint_url, oauth_flow, pinned_schema_sha256, tools_json, tool_count, status, created_by, created_at, updated_at)
+       VALUES (?, ?, NULL, 'Org Router', 'https://mcp.example.com/org', 'none', 'deadbeef', '[]', 0, 'active', ?, ?, ?),
+              (?, ?, ?, 'Room A Router', 'https://mcp.example.com/a', 'none', 'deadbeef', '[]', 0, 'active', ?, ?, ?)`,
+    )
+      .bind(
+        orgRouterId,
+        ws.org.id,
+        ws.org.createdByUserId,
+        nowIso,
+        nowIso,
+        roomARouterId,
+        ws.org.id,
+        ws.roomA.id,
+        ws.org.createdByUserId,
+        nowIso,
+        nowIso,
+      )
+      .run();
+    const listRoutersRes = await apiFetch(e, "/v1/mcp/routers", { token: scoped.token });
+    expect(listRoutersRes.status).toBe(200);
+    const listRouters = (await listRoutersRes.json()) as { routers: Array<{ id: string }> };
+    expect(listRouters.routers.map((r) => r.id)).toEqual([roomARouterId]);
+
+    const invokeOrgRouterRes = await apiFetch(e, `/v1/mcp/routers/${orgRouterId}/invoke`, {
+      method: "POST",
+      token: scoped.token,
+      json: { tool_name: "ping", arguments: {} },
+    });
+    expect(invokeOrgRouterRes.status).toBe(403);
+    expect(await invokeOrgRouterRes.json()).toMatchObject({
+      error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" },
+    });
+
+    // 7. REST v1 POST /v1/rooms/:roomA/messages with Room B task_id -> 403; unknown task_id -> 404; /v1/tasks/:missing/commands -> 404
+    const msgCrossTask = await apiFetch(e, `/v1/rooms/${ws.roomA.id}/messages`, {
+      method: "POST",
+      token: scoped.token,
+      json: { text: "Sneaky task ref", task_id: taskB.taskId },
+    });
+    expect(msgCrossTask.status).toBe(403);
+    expect(await msgCrossTask.json()).toMatchObject({
+      error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" },
+    });
+
+    const missingTaskId = `task_${"9".repeat(32)}`;
+    const msgMissingTask = await apiFetch(e, `/v1/rooms/${ws.roomA.id}/messages`, {
+      method: "POST",
+      token: scoped.token,
+      json: { text: "Unknown task ref", task_id: missingTaskId },
+    });
+    expect(msgMissingTask.status).toBe(404);
+
+    const cmdMissingTask = await apiFetch(e, `/v1/tasks/${missingTaskId}/commands`, {
+      method: "POST",
+      token: scoped.token,
+      json: { command: "ack" },
+    });
+    expect(cmdMissingTask.status).toBe(404);
+
+    // 8. approve_before_post moderation enforced on ACP, V10 ACP session prompt, and V10 A2A stream
+    await env.DB.prepare(
+      `UPDATE employees SET moderation_mode = 'approve_before_post' WHERE org_id = ? AND id = ?`,
+    )
+      .bind(ws.org.id, ws.emp.id)
+      .run();
+
+    const acpModRes = await apiFetch(e, `/orgs/${ws.org.id}/acp`, {
+      method: "POST",
+      token: scoped.token,
+      json: {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "session/prompt",
+        params: { room_id: ws.roomA.id, text: "Moderated ACP prompt" },
+      },
+    });
+    expect(acpModRes.status).toBe(200);
+    expect(await acpModRes.json()).toMatchObject({
+      result: { stopReason: "pending_approval", status: "pending_approval" },
+    });
+
+    const sessionAId = `acps_${randomHexString(16)}`;
+    await env.DB.prepare(
+      `INSERT INTO v10_acp_sessions
+         (id, org_id, room_id, actor_type, actor_id, mode, cursor_seq, status, created_at, updated_at)
+       VALUES (?, ?, ?, 'employee', ?, 'agent', 0, 'active', ?, ?)`,
+    )
+      .bind(sessionAId, ws.org.id, ws.roomA.id, ws.emp.id, nowIso, nowIso)
+      .run();
+    const v10AcpModRes = await apiFetch(e, `/v1/acp/sessions/${sessionAId}/prompt`, {
+      method: "POST",
+      token: scoped.token,
+      json: { text: "Moderated V10 ACP prompt" },
+    });
+    expect(v10AcpModRes.status).toBe(202);
+    expect(await v10AcpModRes.json()).toMatchObject({
+      stop_reason: "pending_approval",
+      status: "pending_approval",
+    });
+
+    const v10A2aModRes = await apiFetch(e, "/v1/a2a/stream", {
+      method: "POST",
+      token: scoped.token,
+      json: { room_id: ws.roomA.id, text: "Moderated A2A stream msg" },
+    });
+    expect(v10A2aModRes.status).toBe(202);
+    expect(await v10A2aModRes.json()).toMatchObject({ status: "pending_approval" });
+
+    // read_only moderation blocks A2A message/send
+    await env.DB.prepare(
+      `UPDATE employees SET moderation_mode = 'read_only' WHERE org_id = ? AND id = ?`,
+    )
+      .bind(ws.org.id, ws.emp.id)
+      .run();
+    const a2aReadOnlyRes = await apiFetch(e, `/orgs/${ws.org.id}/a2a`, {
+      method: "POST",
+      token: scoped.token,
+      json: {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "message/send",
+        params: {
+          room_id: ws.roomA.id,
+          employee_id: ws.emp.id,
+          message: { parts: [{ text: "Blocked read-only A2A" }] },
+        },
+      },
+    });
+    expect(a2aReadOnlyRes.status).toBe(403);
+
+    // 9. Archived room invalidates room-scoped gateway token (L1)
+    await env.DB.prepare(`UPDATE rooms SET status = 'archived' WHERE org_id = ? AND id = ?`)
+      .bind(ws.org.id, ws.roomA.id)
+      .run();
+    const archivedMe = await apiFetch(e, "/v1/me", { token: scoped.token });
+    expect(archivedMe.status).toBe(401);
+    expect(await archivedMe.json()).toMatchObject({ error: { code: "SESSION_INVALID" } });
+  });
+
+  it("backfills room_id from legacy mcp_oauth_grants.target_room_id during refresh_token rotation (Gate E L3)", async () => {
+    const ws = await setupTwoRoomWorkspace("Legacy Refresh Backfill Studio");
+    const e = withEnv({ V11_KNOCK_PAIR_ENABLED: "1", W1_SECURITY_HARDENING_ENABLED: "1" });
+    const dcrRes = await apiFetch(e, "/oauth/mcp/register", {
+      method: "POST",
+      json: {
+        client_name: "Legacy Refresh CLI",
+        grant_types: [DEVICE_GRANT, "refresh_token"],
+      },
+    });
+    expect(dcrRes.status).toBe(201);
+    const { client_id: clientId } = (await dcrRes.json()) as { client_id: string };
+
+    const grantId = `grt_${randomHexString(12)}`;
+    const rawRefresh = ["kmr", "rt", randomHexString(32)].join("_");
+    const refreshId = `tok_${randomHexString(12)}`;
+    const nowIso = new Date().toISOString();
+    const expIso = new Date(Date.now() + 86_400_000).toISOString();
+    await env.DB.prepare(
+      `INSERT INTO mcp_oauth_grants
+         (id, grant_kind, client_id, org_id, actor_type, actor_id, code_hash, scopes_json, status, expires_at, created_at, created_by_user_id, target_room_id)
+       VALUES (?, 'device_code', ?, ?, 'employee', ?, ?, ?, 'consumed', ?, ?, ?, ?)`,
+    )
+      .bind(
+        grantId,
+        clientId,
+        ws.org.id,
+        ws.emp.id,
+        await sha256Hex(`legacy_code_${grantId}`),
+        JSON.stringify(["room.read"]),
+        expIso,
+        nowIso,
+        ws.org.createdByUserId,
+        ws.roomA.id,
+      )
+      .run();
+    // Simulate a legacy pre-M3 refresh token row whose gateway_tokens.room_id was NULL
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens
+         (id, org_id, actor_type, actor_id, token_kind, name, token_hash, token_prefix, scopes_json, client_id, room_id, created_by_user_id, created_at, expires_at)
+       VALUES (?, ?, 'employee', ?, 'oauth_refresh', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+    )
+      .bind(
+        refreshId,
+        ws.org.id,
+        ws.emp.id,
+        `MCP OAuth Refresh [${grantId}]`,
+        await sha256Hex(rawRefresh),
+        rawRefresh.slice(0, 12),
+        JSON.stringify(["room.read"]),
+        clientId,
+        ws.org.createdByUserId,
+        nowIso,
+        expIso,
+      )
+      .run();
+
+    const refRes = await apiFetch(e, "/oauth/mcp/token", {
+      method: "POST",
+      json: { grant_type: "refresh_token", client_id: clientId, refresh_token: rawRefresh },
+    });
+    expect(refRes.status).toBe(200);
+    const rotated = (await refRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      room_id?: string;
+    };
+    expect(rotated.room_id).toBe(ws.roomA.id);
+    const rotAt = await env.DB.prepare(
+      `SELECT room_id FROM gateway_tokens WHERE token_hash = ? LIMIT 1`,
+    )
+      .bind(await sha256Hex(rotated.access_token))
+      .first<{ room_id: string | null }>();
+    expect(rotAt?.room_id).toBe(ws.roomA.id);
   });
 });

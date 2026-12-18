@@ -18,6 +18,7 @@ import { controls, limitedBody } from "./platform-control";
 import { recordRoomActivity, type RoomActor } from "./room-access";
 import { clampSseDurationMs, parseSseCursor } from "./sse-stream";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { moderateEmployeeMessageIfNeeded } from "./v11-moderation";
 import {
   isSpeculativeBranchRoom,
   recordSpeculativeShadowOutbound,
@@ -230,6 +231,7 @@ export interface V10ActorContext {
   actorId: string;
   displayName?: string;
   tokenId?: string;
+  roomId?: string | null;
   permissions: Set<string>;
   dpopBinding?: DpopTaskTokenBinding;
 }
@@ -810,6 +812,14 @@ async function resolveRoomMembershipForV10(
       message: "DPoP ephemeral task token is strictly scoped to its bound room.",
     };
   }
+  if (!actor.dpopBinding && actor.roomId && actor.roomId !== roomId) {
+    return {
+      ok: false,
+      status: 403,
+      code: "TOKEN_ROOM_SCOPE_MISMATCH",
+      message: "Token is scoped to a different room.",
+    };
+  }
   if ((await controls(env.DB, actor.orgId, env)).locked) {
     return { ok: false, status: 403, code: "FORBIDDEN", message: "Organization is locked." };
   }
@@ -828,6 +838,8 @@ async function resolveRoomMembershipForV10(
               JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id AND e.status = 'active'
               WHERE m.org_id = r.org_id AND m.room_id = r.id AND m.employee_id = ? AND m.status = 'active'
             ) AS emp_joined,
+            (SELECT e.moderation_mode FROM employees e
+             WHERE e.org_id = r.org_id AND e.id = ? LIMIT 1) AS emp_moderation_mode,
             EXISTS(
               SELECT 1 FROM organization_human_memberships h
               WHERE h.org_id = r.org_id AND h.user_id = ? AND h.status = 'active'
@@ -845,6 +857,7 @@ async function resolveRoomMembershipForV10(
       actor.actorId,
       actor.actorId,
       actor.actorId,
+      actor.actorId,
       actor.actorType,
       actor.actorId,
       actor.orgId,
@@ -855,6 +868,7 @@ async function resolveRoomMembershipForV10(
       owner: string;
       room_role: RoomActor["role"] | null;
       emp_joined: number;
+      emp_moderation_mode: string | null;
       hum_active: number;
       org_role: string | null;
     }>();
@@ -889,6 +903,14 @@ async function resolveRoomMembershipForV10(
       ok: false,
       status: 403,
       code: "FORBIDDEN",
+      message: "Read-only agents cannot perform mutations.",
+    };
+  }
+  if (mutating && actor.actorType === "employee" && row.emp_moderation_mode === "read_only") {
+    return {
+      ok: false,
+      status: 403,
+      code: "AGENT_READ_ONLY",
       message: "Read-only agents cannot perform mutations.",
     };
   }
@@ -3229,7 +3251,7 @@ export async function v10FinopsRouteModel(
   const roomId =
     typeof body.room_id === "string" && body.room_id.trim()
       ? body.room_id.trim()
-      : (actor.dpopBinding?.roomId ?? "");
+      : (actor.dpopBinding?.roomId ?? actor.roomId ?? "");
   if (!isId(roomId, "room")) {
     return { ok: false, status: 400, code: "INVALID_INPUT", message: "Valid room_id is required." };
   }
@@ -4046,6 +4068,14 @@ export async function v10ReplayFork(
       message: "Room-bound DPoP task tokens cannot fork new rooms.",
     };
   }
+  if (actor.roomId) {
+    return {
+      ok: false,
+      status: 403,
+      code: "TOKEN_ROOM_SCOPE_MISMATCH",
+      message: "Room-scoped tokens cannot fork new rooms.",
+    };
+  }
   if (
     (await controls(env.DB, actor.orgId, env)).locked ||
     (await isOrgAbuseLocked(env.DB, actor.orgId))
@@ -4255,12 +4285,13 @@ export async function v10RemoteMcpList(
   actor: V10ActorContext,
   roomId?: string,
 ): Promise<V10OperationResult<{ routers: Array<Record<string, unknown>> }>> {
-  const effectiveRoomId = roomId ?? actor.dpopBinding?.roomId;
+  const pinnedRoomId = actor.dpopBinding?.roomId ?? actor.roomId ?? null;
+  const effectiveRoomId = roomId ?? pinnedRoomId ?? undefined;
   if (effectiveRoomId) {
     const roomCheck = await resolveRoomMembershipForV10(env, actor, effectiveRoomId, false);
     if (!roomCheck.ok) return roomCheck;
     const rows = await (
-      actor.dpopBinding
+      pinnedRoomId
         ? env.DB.prepare(
             `SELECT id, org_id, room_id, name, endpoint_url, oauth_flow,
                     pinned_schema_sha256, tools_json, tool_count, status,
@@ -4361,30 +4392,33 @@ export async function v10RemoteMcpInvoke(
     };
   }
 
+  const pinnedRoomId = actor.dpopBinding?.roomId ?? actor.roomId ?? null;
+  const pinnedErrCode = actor.dpopBinding ? "SCOPE_ATTENUATED_DENIED" : "TOKEN_ROOM_SCOPE_MISMATCH";
+
   if (router.room_id && bodyRoomId && bodyRoomId !== router.room_id) {
     return {
       ok: false,
       status: 403,
-      code: actor.dpopBinding ? "SCOPE_ATTENUATED_DENIED" : "FORBIDDEN",
+      code: pinnedRoomId ? pinnedErrCode : "FORBIDDEN",
       message: "Supplied room_id does not match the remote MCP router's bound room.",
     };
   }
-  if (actor.dpopBinding && router.room_id === null) {
+  if (pinnedRoomId && router.room_id === null) {
     return {
       ok: false,
       status: 403,
-      code: "SCOPE_ATTENUATED_DENIED",
-      message: "Room-bound DPoP task tokens cannot invoke org-wide remote MCP routers.",
+      code: pinnedErrCode,
+      message: "Room-bound tokens cannot invoke org-wide remote MCP routers.",
     };
   }
 
-  const effectiveRoomId = router.room_id ?? bodyRoomId ?? actor.dpopBinding?.roomId ?? null;
-  if (actor.dpopBinding && (!effectiveRoomId || effectiveRoomId !== actor.dpopBinding.roomId)) {
+  const effectiveRoomId = router.room_id ?? bodyRoomId ?? pinnedRoomId ?? null;
+  if (pinnedRoomId && (!effectiveRoomId || effectiveRoomId !== pinnedRoomId)) {
     return {
       ok: false,
       status: 403,
-      code: "SCOPE_ATTENUATED_DENIED",
-      message: "DPoP token is strictly scoped to its bound room.",
+      code: pinnedErrCode,
+      message: "Token is strictly scoped to its bound room.",
     };
   }
   let employeeActiveRoomIds: string[] = [];
@@ -5405,6 +5439,9 @@ function mapGatewayDeny(c: Ctx, reason: string): Response {
       "DPoP ephemeral token scope or boundary denied.",
     );
   }
+  if (reason === "TOKEN_ROOM_SCOPE_MISMATCH") {
+    return v10Err(c, 403, "TOKEN_ROOM_SCOPE_MISMATCH", "Token is scoped to a different room.");
+  }
   if (
     reason === "DPOP_PROOF_INVALID" ||
     reason === "DPOP_JKT_MISMATCH" ||
@@ -5469,6 +5506,7 @@ async function resolveV10Actor(
       actorId: principal.actorId,
       displayName: principal.displayName,
       tokenId: principal.tokenId,
+      roomId: principal.roomId,
       permissions: principal.permissions,
       dpopBinding: principal.dpopBinding,
     },
@@ -6036,6 +6074,14 @@ export function registerV10ProtocolMeshRoutes(app: ApiApp): void {
         "Room-bound DPoP task tokens cannot access org-wide FinOps summary.",
       );
     }
+    if (auth.actor.roomId) {
+      return v10Err(
+        c,
+        403,
+        "TOKEN_ROOM_SCOPE_MISMATCH",
+        "Room-scoped tokens cannot access org-wide FinOps summary.",
+      );
+    }
     const res = await v10FinopsSummary(c.env, auth.actor);
     return mapOpResult(c, res);
   });
@@ -6052,6 +6098,14 @@ export function registerV10ProtocolMeshRoutes(app: ApiApp): void {
         403,
         "SCOPE_ATTENUATED_DENIED",
         "Room-bound DPoP task tokens cannot run org-wide policy simulations.",
+      );
+    }
+    if (auth.actor.roomId) {
+      return v10Err(
+        c,
+        403,
+        "TOKEN_ROOM_SCOPE_MISMATCH",
+        "Room-scoped tokens cannot run org-wide policy simulations.",
       );
     }
     const body = await readV10JsonBody(c, true);
@@ -6195,6 +6249,19 @@ export function registerV10ProtocolMeshRoutes(app: ApiApp): void {
       return v10Err(c, 403, "SCOPE_ATTENUATED_DENIED", "DPoP token is scoped to its bound task.");
     }
     const effectiveTaskId = taskId ?? auth.actor.dpopBinding?.taskId;
+    if (!auth.actor.dpopBinding && auth.actor.roomId && effectiveTaskId) {
+      const linkedTask = await c.env.DB.prepare(
+        `SELECT room_id FROM tasks WHERE org_id = ? AND id = ? LIMIT 1`,
+      )
+        .bind(auth.actor.orgId, effectiveTaskId)
+        .first<{ room_id: string | null }>();
+      if (!linkedTask) {
+        return v10Err(c, 404, "NOT_FOUND", "Task was not found.");
+      }
+      if (linkedTask.room_id !== auth.actor.roomId) {
+        return v10Err(c, 403, "TOKEN_ROOM_SCOPE_MISMATCH", "Token is scoped to a different room.");
+      }
+    }
     const roomCheck = await resolveRoomMembershipForV10(c.env, auth.actor, roomId, hasMessage);
     if (!roomCheck.ok) return mapOpResult(c, roomCheck);
 
@@ -6226,10 +6293,39 @@ export function registerV10ProtocolMeshRoutes(app: ApiApp): void {
         firstPartText ?? (typeof msgObj.text === "string" ? msgObj.text : "")
       ).trim();
       if (rawText.length > 0 && rawText.length <= 2000) {
+        const redactedBody = redactSecrets(rawText);
+        const a2aIdempotencyKey = `a2as_${randomHex(10)}`;
+        if (auth.actor.actorType === "employee") {
+          const moderation = await moderateEmployeeMessageIfNeeded(c.env, {
+            orgId: auth.actor.orgId,
+            roomId,
+            employeeId: auth.actor.actorId,
+            body: redactedBody,
+            metadata: {
+              source: "a2a_stream",
+              idempotency_key: a2aIdempotencyKey,
+              ...(effectiveTaskId ? { task_id: effectiveTaskId } : {}),
+            },
+          });
+          if (moderation.action === "deny") {
+            return v10Err(c, moderation.status, moderation.code, moderation.message);
+          }
+          if (moderation.action === "queued") {
+            return c.json(
+              {
+                room_id: roomId,
+                status: moderation.status,
+                pending_message_id: moderation.id,
+                created_at: moderation.created_at,
+              },
+              202,
+            );
+          }
+        }
         const posted = await stub.postMessage({
           ...base,
-          body: redactSecrets(rawText),
-          idempotencyKey: `a2as_${randomHex(10)}`,
+          body: redactedBody,
+          idempotencyKey: a2aIdempotencyKey,
           replyToSeq: null,
           taskId: effectiveTaskId ?? null,
         });
@@ -7005,6 +7101,19 @@ export function registerV10ProtocolMeshRoutes(app: ApiApp): void {
     if (auth.actor.dpopBinding && taskId !== auth.actor.dpopBinding.taskId) {
       return v10Err(c, 403, "SCOPE_ATTENUATED_DENIED", "DPoP token is scoped to its bound task.");
     }
+    if (!auth.actor.dpopBinding && auth.actor.roomId && taskId) {
+      const linkedTask = await c.env.DB.prepare(
+        `SELECT room_id FROM tasks WHERE org_id = ? AND id = ? LIMIT 1`,
+      )
+        .bind(auth.actor.orgId, taskId)
+        .first<{ room_id: string | null }>();
+      if (!linkedTask) {
+        return v10Err(c, 404, "NOT_FOUND", "Task was not found.");
+      }
+      if (linkedTask.room_id !== auth.actor.roomId) {
+        return v10Err(c, 403, "TOKEN_ROOM_SCOPE_MISMATCH", "Token is scoped to a different room.");
+      }
+    }
 
     if (rec.create_task === true) {
       if (auth.actor.dpopBinding) {
@@ -7055,6 +7164,37 @@ export function registerV10ProtocolMeshRoutes(app: ApiApp): void {
       typeof rec.idempotency_key === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(rec.idempotency_key)
         ? rec.idempotency_key
         : `acps_${randomHex(10)}`;
+    const replyToSeq = typeof rec.reply_to_seq === "number" ? rec.reply_to_seq : null;
+    if (auth.actor.actorType === "employee") {
+      const moderation = await moderateEmployeeMessageIfNeeded(c.env, {
+        orgId: auth.actor.orgId,
+        roomId: row.room_id,
+        employeeId: auth.actor.actorId,
+        body: rawText,
+        metadata: {
+          source: "v10_acp_session",
+          idempotency_key: idempotencyKey,
+          ...(taskId ? { task_id: taskId } : {}),
+          ...(replyToSeq !== null ? { reply_to_seq: replyToSeq } : {}),
+        },
+      });
+      if (moderation.action === "deny") {
+        return v10Err(c, moderation.status, moderation.code, moderation.message);
+      }
+      if (moderation.action === "queued") {
+        return c.json(
+          {
+            session_id: sessionId,
+            room_id: row.room_id,
+            stop_reason: "pending_approval",
+            status: moderation.status,
+            pending_message_id: moderation.id,
+            created_at: moderation.created_at,
+          },
+          202,
+        );
+      }
+    }
     const stub = c.env.ROOM.getByName(`room:${auth.actor.orgId}:${row.room_id}`);
     const posted = await stub.postMessage({
       orgId: auth.actor.orgId,
@@ -7063,7 +7203,7 @@ export function registerV10ProtocolMeshRoutes(app: ApiApp): void {
       actorId: auth.actor.actorId,
       body: rawText,
       idempotencyKey,
-      replyToSeq: typeof rec.reply_to_seq === "number" ? rec.reply_to_seq : null,
+      replyToSeq,
       taskId,
     });
     if (posted.decision !== "ALLOW" || !posted.event) {

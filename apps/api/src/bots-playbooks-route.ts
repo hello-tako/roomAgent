@@ -16,6 +16,7 @@ import { checkResourceLimit, denialBody } from "./entitlements";
 import { generateGatewayToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principal";
 import { isUltraFlagEnabled } from "./ultra-flags";
+import { moderateEmployeeMessageIfNeeded } from "./v11-moderation";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
 import { enforceW7RoomRbacIfEnabled, resolveW7HumanRole } from "./w7-team-enterprise-growth";
 
@@ -199,7 +200,8 @@ async function resolvePlaybookPrincipal(
       ? 404
       : reason === "NO_SCOPE" ||
           reason === "SUSPENDED_AGENT_DENY" ||
-          reason === "SCOPE_ATTENUATED_DENIED"
+          reason === "SCOPE_ATTENUATED_DENIED" ||
+          reason === "TOKEN_ROOM_SCOPE_MISMATCH"
         ? 403
         : 401;
   return {
@@ -894,16 +896,48 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       ? `${baseAnnouncement}\nContext: ${contextNote}`
       : baseAnnouncement;
 
-    const posted = await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).postMessage({
-      orgId,
-      roomId,
-      actorType: principal.actorType,
-      actorId: principal.actorId,
-      body: announcementText,
-      idempotencyKey: `pbmsg_${randomHex(10)}`,
-      taskId: createdTasks[0]?.task_id ?? null,
-      ...(matchedIds.size > 0 ? { mentionsJson: JSON.stringify([...matchedIds]) } : {}),
-    });
+    const announcementIdempotencyKey = `pbmsg_${randomHex(10)}`;
+    const announcementTaskId = createdTasks[0]?.task_id ?? null;
+    let announcementSeq: number | null = null;
+    let announcementPendingMessageId: string | null = null;
+
+    let shouldPostAnnouncement = true;
+    if (principal.actorType === "employee") {
+      const moderation = await moderateEmployeeMessageIfNeeded(c.env, {
+        orgId,
+        roomId,
+        employeeId: principal.actorId,
+        body: announcementText,
+        metadata: {
+          source: "playbook",
+          idempotency_key: announcementIdempotencyKey,
+          ...(announcementTaskId ? { task_id: announcementTaskId } : {}),
+          ...(matchedIds.size > 0 ? { mentions: [...matchedIds] } : {}),
+        },
+      });
+      if (moderation.action === "queued") {
+        announcementPendingMessageId = moderation.id;
+        shouldPostAnnouncement = false;
+      } else if (moderation.action === "deny") {
+        shouldPostAnnouncement = false;
+      }
+    }
+
+    if (shouldPostAnnouncement) {
+      const posted = await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).postMessage({
+        orgId,
+        roomId,
+        actorType: principal.actorType,
+        actorId: principal.actorId,
+        body: announcementText,
+        idempotencyKey: announcementIdempotencyKey,
+        taskId: announcementTaskId,
+        ...(matchedIds.size > 0 ? { mentionsJson: JSON.stringify([...matchedIds]) } : {}),
+      });
+      if (posted.decision === "ALLOW") {
+        announcementSeq = posted.event?.seq ?? null;
+      }
+    }
 
     return c.json(
       {
@@ -911,7 +945,13 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
         playbook_name: playbook.name,
         room_id: roomId,
         tasks: createdTasks,
-        announcement_seq: posted.decision === "ALLOW" ? (posted.event?.seq ?? null) : null,
+        announcement_seq: announcementSeq,
+        ...(announcementPendingMessageId
+          ? {
+              announcement_status: "pending_approval",
+              announcement_pending_message_id: announcementPendingMessageId,
+            }
+          : {}),
       },
       201,
     );

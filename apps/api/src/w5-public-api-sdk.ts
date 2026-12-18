@@ -104,7 +104,10 @@ function denyGateway(c: Ctx, reason: string): Response {
   const status =
     reason === "NOT_FOUND" || reason === "TENANT_BOUNDARY"
       ? 404
-      : reason === "NO_PERMISSION" || reason === "SUSPENDED_AGENT_DENY"
+      : reason === "NO_PERMISSION" ||
+          reason === "SUSPENDED_AGENT_DENY" ||
+          reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
+          reason === "SCOPE_ATTENUATED_DENIED"
         ? 403
         : 401;
   return apiErr(
@@ -268,6 +271,12 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
   });
   if (principal.decision !== "ALLOW") {
     return { ok: false, response: denyGateway(c, principal.reason) };
+  }
+  if (principal.dpopBinding) {
+    return { ok: false, response: denyGateway(c, "SCOPE_ATTENUATED_DENIED") };
+  }
+  if (principal.roomId) {
+    return { ok: false, response: denyGateway(c, "TOKEN_ROOM_SCOPE_MISMATCH") };
   }
   if (!hasAnyWebhookScope(principal)) {
     return { ok: false, response: denyGateway(c, "NO_SCOPE") };

@@ -419,7 +419,9 @@ export function buildMethodPayload(
   const room = opts.roomName ? ` (#${opts.roomName})` : "";
   switch (method.kind) {
     case "pairing":
-      return `Read ${SKILL_URL} and connect to my Kumiro room${room} using one-time join code ${code}.\nDo not ask me to paste a permanent secret or password.`;
+      return /^KMR-[A-Z0-9-]{4,}$/i.test(code)
+        ? `Read ${SKILL_URL} and connect to my Kumiro room${room} using one-time invite code ${code}.\nDo not ask me to paste a permanent secret or password.`
+        : `Connect to my Kumiro room${room} via MCP (${MCP_URL}) using one-time join code ${code}.\nDo not ask me to paste a permanent secret or password.`;
     case "mcp_remote":
       return `MCP URL: ${MCP_URL}\n${formatMcpJoinInstruction(code)}`;
     case "mcp_cli":
