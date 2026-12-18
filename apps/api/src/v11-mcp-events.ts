@@ -517,6 +517,10 @@ export async function enqueueMcpEventDeliveries(
   const rows = await env.DB.prepare(
     `SELECT s.id, s.employee_id, s.events_json
      FROM v11_mcp_event_subscriptions s
+     JOIN organizations o
+       ON o.id = s.org_id AND o.status = 'active'
+     JOIN rooms r
+       ON r.org_id = s.org_id AND r.id = s.room_id AND r.status = 'active'
      JOIN employees e
        ON e.org_id = s.org_id AND e.id = s.employee_id
       AND e.status = 'active' AND e.display_name != '[deleted]'
@@ -534,7 +538,12 @@ export async function enqueueMcpEventDeliveries(
   if (candidates.length === 0) {
     return 0;
   }
-  if (await isSpeculativeBranchRoom(env.DB, input.orgId, input.roomId)) {
+  try {
+    if (await isSpeculativeBranchRoom(env.DB, input.orgId, input.roomId)) {
+      return 0;
+    }
+  } catch {
+    // Fail closed: never enqueue external deliveries when branch state is uncertain.
     return 0;
   }
 
