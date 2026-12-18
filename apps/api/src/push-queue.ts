@@ -536,9 +536,13 @@ export async function executeMcpEventJob(
       : 1;
 
   const sub = await env.DB.prepare(
-    `SELECT id, org_id, room_id, employee_id, callback_url, secret_enc, events_json, refresh_before
-     FROM v11_mcp_event_subscriptions
-     WHERE id = ? AND org_id = ? AND status = 'active' AND refresh_before > ?`,
+    `SELECT s.id, s.org_id, s.room_id, s.employee_id, s.callback_url, s.secret_enc, s.events_json, s.refresh_before
+     FROM v11_mcp_event_subscriptions s
+     JOIN organizations o
+       ON o.id = s.org_id AND o.status = 'active'
+     JOIN rooms r
+       ON r.org_id = s.org_id AND r.id = s.room_id AND r.status = 'active'
+     WHERE s.id = ? AND s.org_id = ? AND s.status = 'active' AND s.refresh_before > ?`,
   )
     .bind(job.subscription_id, job.org_id, nowIso)
     .first<{
@@ -566,6 +570,15 @@ export async function executeMcpEventJob(
     .bind(job.room_id, job.org_id, job.employee_id)
     .first<{ ok: number }>();
   if (!member) {
+    return { outcome: "skipped" as const };
+  }
+
+  try {
+    if (await isSpeculativeBranchRoom(env.DB, job.org_id, job.room_id)) {
+      return { outcome: "skipped" as const };
+    }
+  } catch {
+    // Fail closed: suppress external delivery when branch state is uncertain.
     return { outcome: "skipped" as const };
   }
 
