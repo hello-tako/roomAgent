@@ -85,6 +85,7 @@ export interface RoomSocketEnvelope {
   event_id?: string;
   seq?: number;
   ts?: string;
+  room_id?: string;
   data?: Record<string, unknown>;
 }
 
@@ -118,7 +119,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parseEphemeralFrame(env: RoomSocketEnvelope, roomId: string): RoomEphemeralEvent | null {
   const data = isRecord(env.data) ? env.data : {};
-  const targetRoomId = typeof data.room_id === "string" && data.room_id ? data.room_id : roomId;
+  const envelopeRoomId = typeof env.room_id === "string" && env.room_id ? env.room_id : null;
+  const dataRoomId = typeof data.room_id === "string" && data.room_id ? data.room_id : null;
+  const targetRoomId = envelopeRoomId ?? dataRoomId ?? roomId;
+  if (targetRoomId !== roomId) return null;
   const meta = {
     ...(typeof env.event_id === "string" && env.event_id ? { event_id: env.event_id } : {}),
     ...(typeof env.ts === "string" && env.ts ? { ts: env.ts } : {}),
@@ -377,7 +381,9 @@ export function useRoomSocket({
   onEphemeralRef.current = onEphemeralEvent;
 
   useEffect(() => {
-    lastSeqRef.current = 0;
+    // Preserve the caller's latest sequence on the first hello after a room mount.
+    // Resetting to zero here causes avoidable replay storms when reconnecting with a cursor.
+    lastSeqRef.current = Math.max(0, lastSeq);
     lastTypingTrueSentAtRef.current = 0;
   }, [orgId, roomId]);
 
