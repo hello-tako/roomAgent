@@ -1083,6 +1083,35 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         return jsonErr(c, 403, adopted.reason, "Employee adoption was denied.");
       }
 
+      const [employeeActor, callerActor] = await Promise.all([
+        orgStub.describeActor({
+          orgId: manager.orgId,
+          actorType: "employee",
+          actorId: createdEmployeeId,
+        }),
+        orgStub.describeActor({
+          orgId: manager.orgId,
+          actorType: "human",
+          actorId: manager.actorId,
+        }),
+      ]);
+      if (employeeActor.decision !== "ALLOW" || callerActor.decision !== "ALLOW") {
+        await cleanupProvisioned();
+        return jsonErr(c, 403, "NO_PERMISSION", "Pairing scopes could not be verified.");
+      }
+      const effectiveScopeSet = new Set(
+        employeeActor.permissions.filter((permission) => callerActor.permissions.includes(permission)),
+      );
+      if (scopes.some((scope) => !effectiveScopeSet.has(scope))) {
+        await cleanupProvisioned();
+        return jsonErr(
+          c,
+          403,
+          "NO_PERMISSION",
+          "Requested scopes exceed the intersection of employee and approver permissions.",
+        );
+      }
+
       const joined = await roomStub.joinPairedGuest({
         orgId: manager.orgId,
         roomId: manager.roomId,
