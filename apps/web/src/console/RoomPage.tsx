@@ -451,6 +451,7 @@ export function RoomPage() {
         open={selectedAgentId !== null}
         orgId={orgId}
         employeeId={selectedAgentId}
+        currentRoomId={activeRoomId}
         rooms={roomOptions}
         initialSummary={selectedAgentSummary}
         hasActiveSession={Boolean(
