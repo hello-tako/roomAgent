@@ -120,8 +120,11 @@ export const isPushDeadLetterNotice = (b: unknown): boolean =>
   Boolean(b && typeof b === "object" && (b as { kind?: string }).kind === "v7_push_dead_letter");
 
 export const makeG2Id = (prefix: string) => `${prefix}_${randomHex(16)}`;
-export const deterministicDeliveryId = async (eventId: string, targetId: string) =>
-  `whd_${(await sha256Hex(`${eventId}:${targetId}`)).slice(0, 24)}`;
+export const deterministicDeliveryId = async (
+  eventId: string,
+  targetId: string,
+  eventType = "",
+) => `whd_${(await sha256Hex(`${eventId}:${eventType}:${targetId}`)).slice(0, 24)}`;
 export const backoffDelaySeconds = (attempt: number): number =>
   Math.min(300, 5 * 2 ** Math.max(0, attempt - 1));
 const retryable = (st: number | null) => st === null || st === 408 || st === 429 || st >= 500;
@@ -264,7 +267,7 @@ export async function enqueueDomainPushJobs(env: Env, event: DomainEvent): Promi
       job_kind,
       org_id: event.org_id,
       target_id,
-      delivery_id: await deterministicDeliveryId(event.event_id, target_id),
+      delivery_id: await deterministicDeliveryId(event.event_id, target_id, event.type),
       event_id: event.event_id,
       event_type: event.type,
       room_id: event.room_id,
@@ -360,7 +363,7 @@ export async function gateDirectPush(
     org_id: orgId,
     room_id: roomId,
     target_id: targetId,
-    delivery_id: await deterministicDeliveryId(eventId, targetId),
+    delivery_id: await deterministicDeliveryId(eventId, targetId, eventType),
     event_id: eventId,
     event_type: eventType,
     payload,
@@ -617,7 +620,7 @@ export async function executeMcpEventJob(
     },
   });
 
-  const deliveryId = await deterministicDeliveryId(job.event_id, sub.id);
+  const deliveryId = await deterministicDeliveryId(job.event_id, sub.id, job.event_type);
   const msgId = `msg_${deliveryId}`;
   const tsSec = Math.floor(nowMs / 1000);
   let signature: string;
