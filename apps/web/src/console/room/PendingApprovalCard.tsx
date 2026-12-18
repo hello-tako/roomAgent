@@ -36,7 +36,8 @@ export function PendingApprovalCard({
   };
 
   return (
-    <div
+    <article
+      aria-label={`${item.actor_name} — ${t("pendingApprovalBadge")}`}
       data-testid={`pending-approval-${item.id}`}
       className="rounded-2xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)]/35 px-4 py-3 shadow-[var(--k-shadow-xs)]"
     >
@@ -52,6 +53,8 @@ export function PendingApprovalCard({
       {editing ? (
         <div className="mt-2 space-y-2">
           <textarea
+            aria-label={t("edit")}
+            maxLength={16000}
             rows={3}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
@@ -64,7 +67,7 @@ export function PendingApprovalCard({
               onClick={() => void run("approve", draft.trim())}
               className="inline-flex items-center gap-1 rounded-lg bg-[var(--k-accent)] px-2.5 py-1 text-[12px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-45"
             >
-              <Check className="h-3 w-3" />
+              <Check className="h-3 w-3" aria-hidden="true" />
               {t("saveAndPublish")}
             </button>
             <button
@@ -102,7 +105,7 @@ export function PendingApprovalCard({
                 onClick={() => setEditing(true)}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)] disabled:opacity-45"
               >
-                <Edit3 className="h-3 w-3" />
+                <Edit3 className="h-3 w-3" aria-hidden="true" />
                 {t("edit")}
               </button>
               <button
@@ -111,7 +114,7 @@ export function PendingApprovalCard({
                 onClick={() => void run("reject")}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-danger)] disabled:opacity-45"
               >
-                <X className="h-3 w-3" />
+                <X className="h-3 w-3" aria-hidden="true" />
                 {t("reject")}
               </button>
             </div>
