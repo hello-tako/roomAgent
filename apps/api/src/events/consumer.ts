@@ -359,7 +359,12 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
     if (!mcpEvent) {
       throw new EventDeliveryError("INVALID_EVENT");
     }
-    if (await isSpeculativeBranchRoom(env.DB, mcpEvent.orgId, mcpEvent.roomId)) {
+    try {
+      if (await isSpeculativeBranchRoom(env.DB, mcpEvent.orgId, mcpEvent.roomId)) {
+        return;
+      }
+    } catch {
+      // Fail closed: do not enqueue external deliveries when branch state is uncertain.
       return;
     }
     const basePayload = {
