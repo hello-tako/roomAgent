@@ -304,7 +304,9 @@ export default function ConsoleRoutes() {
         <Route
           path="join"
           element={
-            <StandaloneThemeShell>{lazyRoute(<JoinPage />, copy.join)}</StandaloneThemeShell>
+            <StandaloneThemeShell>
+              <main className="bg-[var(--k-bg)] pt-16">{lazyRoute(<JoinPage />, copy.join)}</main>
+            </StandaloneThemeShell>
           }
         />
 
