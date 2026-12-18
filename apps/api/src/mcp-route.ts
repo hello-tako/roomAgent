@@ -4907,15 +4907,63 @@ export function registerMcpRoutes(
             protoVer,
           );
         }
-        const subResult = await subscribeMcpEvents(c.env, {
-          orgId: employee.orgId,
-          roomId: rawRoomId,
-          employeeId: employee.employeeId,
-          events: evParams.events,
-          callbackUrl: typeof evParams.callback_url === "string" ? evParams.callback_url : "",
-          secret: typeof evParams.secret === "string" ? evParams.secret : undefined,
-          ttlSeconds: typeof evParams.ttl_seconds === "number" ? evParams.ttl_seconds : undefined,
-        });
+        const clientIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "unknown";
+        const employeeRateKey = `mcp-events-sub:employee:${employee.orgId}:${employee.employeeId}`;
+        const ipRateKey = `mcp-events-sub:ip:${employee.orgId}:${clientIp}`;
+        if (
+          (await bumped(c.env.DB, employeeRateKey, 60, 10)) ||
+          (await bumped(c.env.DB, ipRateKey, 60, 30))
+        ) {
+          return jsonRpcError(
+            rpcId,
+            -32000,
+            "Too many event subscription attempts. Try again later.",
+            429,
+            { code: "RATE_LIMITED", retry_after_seconds: 60 },
+            protoVer,
+          );
+        }
+        if (evParams.secret !== undefined && typeof evParams.secret !== "string") {
+          return jsonRpcError(
+            rpcId,
+            -32602,
+            "secret must be a string.",
+            400,
+            { code: "INVALID_INPUT" },
+            protoVer,
+          );
+        }
+        if (evParams.ttl_seconds !== undefined && typeof evParams.ttl_seconds !== "number") {
+          return jsonRpcError(
+            rpcId,
+            -32602,
+            "ttl_seconds must be a number.",
+            400,
+            { code: "INVALID_INPUT" },
+            protoVer,
+          );
+        }
+        let subResult: Awaited<ReturnType<typeof subscribeMcpEvents>>;
+        try {
+          subResult = await subscribeMcpEvents(c.env, {
+            orgId: employee.orgId,
+            roomId: rawRoomId,
+            employeeId: employee.employeeId,
+            events: evParams.events,
+            callbackUrl: typeof evParams.callback_url === "string" ? evParams.callback_url : "",
+            secret: typeof evParams.secret === "string" ? evParams.secret : undefined,
+            ttlSeconds: typeof evParams.ttl_seconds === "number" ? evParams.ttl_seconds : undefined,
+          });
+        } catch {
+          return jsonRpcError(
+            rpcId,
+            -32000,
+            "Event subscription verification failed.",
+            503,
+            { code: "SUBSCRIPTION_UNAVAILABLE" },
+            protoVer,
+          );
+        }
         if (!subResult.ok) {
           return jsonRpcError(
             rpcId,
