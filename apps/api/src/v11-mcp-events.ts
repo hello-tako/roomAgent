@@ -103,7 +103,11 @@ function randomChallengeBase64Url(byteLength = 32): string {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string | null> {
+async function readBoundedResponseText(
+  res: Response,
+  maxBytes: number,
+  deadlineMs = Date.now() + CHALLENGE_TIMEOUT_MS,
+): Promise<string | null> {
   const declaredRaw = res.headers.get("content-length");
   if (declaredRaw !== null && declaredRaw.trim() !== "") {
     const declared = Number(declaredRaw);
@@ -120,14 +124,33 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
   let total = 0;
   try {
     while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
         await reader.cancel().catch(() => {});
         return null;
       }
-      chunks.push(value);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("CHALLENGE_TIMEOUT")), remainingMs);
+          }),
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+        const { value, done } = result;
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      } catch {
+        if (timer !== undefined) clearTimeout(timer);
+        await reader.cancel().catch(() => {});
+        return null;
+      }
     }
   } catch {
     await reader.cancel().catch(() => {});
@@ -295,23 +318,25 @@ export async function subscribeMcpEvents(
   }
 
   const challenge = randomChallengeBase64Url(32);
+  const challengeDeadlineMs = Date.now() + CHALLENGE_TIMEOUT_MS;
   const pinnedFetcher = createIpPinnedFetch(fetcher, pinned.hostname, pinned.pinnedIps, dnsFetcher);
   let res: Response;
   try {
+    const remainingMs = Math.max(1, challengeDeadlineMs - Date.now());
     res = await fetchWithTimeout(
       pinnedFetcher,
       pinned.url.toString(),
       {
         method: "POST",
         redirect: "manual",
-        signal: AbortSignal.timeout(CHALLENGE_TIMEOUT_MS),
+        signal: AbortSignal.timeout(remainingMs),
         headers: {
           "content-type": "application/json",
           "user-agent": "Kumiro-MCP-Events/1.0",
         },
         body: JSON.stringify({ type: "verification", challenge }),
       },
-      CHALLENGE_TIMEOUT_MS,
+      remainingMs,
     );
   } catch {
     return {
@@ -341,7 +366,7 @@ export async function subscribeMcpEvents(
     };
   }
 
-  const responseText = await readBoundedResponseText(res, MAX_CHALLENGE_RESPONSE_BYTES);
+  const responseText = await readBoundedResponseText(res, MAX_CHALLENGE_RESPONSE_BYTES, challengeDeadlineMs);
   if (responseText === null) {
     return {
       ok: false,
