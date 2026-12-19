@@ -366,7 +366,11 @@ export async function subscribeMcpEvents(
     };
   }
 
-  const responseText = await readBoundedResponseText(res, MAX_CHALLENGE_RESPONSE_BYTES, challengeDeadlineMs);
+  const responseText = await readBoundedResponseText(
+    res,
+    MAX_CHALLENGE_RESPONSE_BYTES,
+    challengeDeadlineMs,
+  );
   if (responseText === null) {
     return {
       ok: false,
