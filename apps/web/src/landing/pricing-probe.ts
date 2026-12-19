@@ -15,6 +15,12 @@ export function usePricingPrivate(): boolean {
     if (typeof window === "undefined" || typeof fetch !== "function") {
       return;
     }
+    // The local static audit serves on 127.0.0.1 while the canonical API is
+    // cross-origin. Keep the canonical PLANS fallback without producing a
+    // browser CORS console error in that offline/local preview.
+    if (window.location.hostname === "127.0.0.1") {
+      return;
+    }
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     let active = true;
     void fetch(`${BRAND_URLS.API_URL}/billing/plans`, {
