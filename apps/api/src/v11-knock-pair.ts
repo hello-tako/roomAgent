@@ -28,19 +28,10 @@ type ModerationMode = "auto" | "approve_before_post" | "read_only";
 const AGENT_KINDS = new Set(["personal", "coding", "byok", "starter", "bridge", "custom"] as const);
 type AgentKind = "personal" | "coding" | "byok" | "starter" | "bridge" | "custom";
 
-const ALLOWED_PAIR_SCOPES = new Set([
-  "room.read",
-  "room.message.send",
-  "task.read",
-  "task.accept",
-]);
+const ALLOWED_PAIR_SCOPES = new Set(["room.read", "room.message.send", "task.read", "task.accept"]);
 const WRITE_PAIR_SCOPES = new Set(["room.message.send", "task.accept"]);
 const DEFAULT_READ_ONLY_SCOPES = ["room.read"] as const;
-const DEFAULT_PAIR_SCOPES = [
-  "room.read",
-  "room.message.send",
-  "task.read",
-] as const;
+const DEFAULT_PAIR_SCOPES = ["room.read", "room.message.send", "task.read"] as const;
 
 const MAX_SMALL_BODY_BYTES = 4_096;
 const MAX_CLAIM_BODY_BYTES = 8_192;
@@ -1100,7 +1091,9 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         return jsonErr(c, 403, "NO_PERMISSION", "Pairing scopes could not be verified.");
       }
       const effectiveScopeSet = new Set(
-        employeeActor.permissions.filter((permission) => callerActor.permissions.includes(permission)),
+        employeeActor.permissions.filter((permission) =>
+          callerActor.permissions.includes(permission),
+        ),
       );
       if (scopes.some((scope) => !effectiveScopeSet.has(scope))) {
         await cleanupProvisioned();
