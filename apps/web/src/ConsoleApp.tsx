@@ -43,11 +43,11 @@ export default function ConsoleApp() {
         <Route
           path="/join"
           element={
-            <div className="min-h-screen bg-[var(--k-bg)]">
+            <main className="min-h-screen bg-[var(--k-bg)]">
               <Suspense fallback={null}>
                 <JoinRoute />
               </Suspense>
-            </div>
+            </main>
           }
         />
         <Route

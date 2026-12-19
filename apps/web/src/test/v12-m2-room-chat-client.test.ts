@@ -435,6 +435,12 @@ describe("useRoomSocket ephemeral frames and sendTyping", () => {
     ).toEqual({ kind: "ignore" });
     expect(
       parseRoomSocketFrame(
+        JSON.stringify({ v: 1, type: "pair.knock", room_id: "room_other", data: {} }),
+        ROOM_ID,
+      ),
+    ).toEqual({ kind: "ignore" });
+    expect(
+      parseRoomSocketFrame(
         JSON.stringify({
           v: 1,
           type: "reaction.updated",

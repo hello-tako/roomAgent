@@ -36,8 +36,9 @@ export function PendingApprovalCard({
   };
 
   return (
-    <div
+    <article
       data-testid={`pending-approval-${item.id}`}
+      aria-label={`${t("pendingApprovalBadge")}: ${item.actor_name}`}
       className="rounded-2xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)]/35 px-4 py-3 shadow-[var(--k-shadow-xs)]"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -51,8 +52,13 @@ export function PendingApprovalCard({
       </div>
       {editing ? (
         <div className="mt-2 space-y-2">
+          <label className="sr-only" htmlFor={`pending-body-${item.id}`}>
+            {t("pendingEditLabel")}
+          </label>
           <textarea
+            id={`pending-body-${item.id}`}
             rows={3}
+            maxLength={16000}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 text-[16px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] md:text-[13.5px]"
@@ -64,7 +70,7 @@ export function PendingApprovalCard({
               onClick={() => void run("approve", draft.trim())}
               className="inline-flex items-center gap-1 rounded-lg bg-[var(--k-accent)] px-2.5 py-1 text-[12px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-45"
             >
-              <Check className="h-3 w-3" />
+              <Check className="h-3 w-3" aria-hidden="true" />
               {t("saveAndPublish")}
             </button>
             <button
@@ -93,7 +99,7 @@ export function PendingApprovalCard({
                 onClick={() => void run("approve")}
                 className="inline-flex items-center gap-1 rounded-lg bg-[var(--k-accent)] px-2.5 py-1 text-[12px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-45"
               >
-                <Check className="h-3 w-3" />
+                <Check className="h-3 w-3" aria-hidden="true" />
                 {t("publish")}
               </button>
               <button
@@ -102,7 +108,7 @@ export function PendingApprovalCard({
                 onClick={() => setEditing(true)}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)] disabled:opacity-45"
               >
-                <Edit3 className="h-3 w-3" />
+                <Edit3 className="h-3 w-3" aria-hidden="true" />
                 {t("edit")}
               </button>
               <button
@@ -111,13 +117,13 @@ export function PendingApprovalCard({
                 onClick={() => void run("reject")}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-danger)] disabled:opacity-45"
               >
-                <X className="h-3 w-3" />
+                <X className="h-3 w-3" aria-hidden="true" />
                 {t("reject")}
               </button>
             </div>
           )}
         </>
       )}
-    </div>
+    </article>
   );
 }

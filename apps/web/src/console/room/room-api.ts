@@ -218,7 +218,17 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     }>(`/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/elicitations`).catch(
       () => ({ elicitations: [] }),
     ),
-    listPendingMessages(orgId, roomId).catch(() => ({ items: [] })),
+    listPendingMessages(orgId, roomId).catch((err: unknown) => {
+      const status = typeof err === "object" && err && "status" in err ? err.status : undefined;
+      const code = typeof err === "object" && err && "code" in err ? err.code : undefined;
+      if (
+        (status === 404 && code === "FEATURE_DISABLED") ||
+        (status === 403 && code === "FORBIDDEN")
+      ) {
+        return { items: [] };
+      }
+      throw err;
+    }),
   ]);
 
   const hasLinkedRepos = (repoRes.repositories ?? []).some((r) => !r.installation_revoked);
@@ -264,6 +274,7 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
       actor_name: item.employee_name || memberNameById.get(item.employee_id) || item.employee_id,
       body: item.body,
       created_at: item.created_at,
+      ...(item.thread_id ? { thread_id: item.thread_id } : {}),
     }));
 
   return {

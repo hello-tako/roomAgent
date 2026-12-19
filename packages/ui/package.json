@@ -14,8 +14,11 @@
     "./ConfirmDialog": "./src/ConfirmDialog.tsx",
     "./EmptyState": "./src/EmptyState.tsx",
     "./Input": "./src/Input.tsx",
+    "./IconButton": "./src/IconButton.tsx",
     "./PageHeader": "./src/PageHeader.tsx",
+    "./Skeleton": "./src/Skeleton.tsx",
     "./Select": "./src/Select.tsx",
+    "./Surface": "./src/Surface.tsx",
     "./Tabs": "./src/Tabs.tsx",
     "./Textarea": "./src/Textarea.tsx",
     "./theme": "./src/theme.ts"

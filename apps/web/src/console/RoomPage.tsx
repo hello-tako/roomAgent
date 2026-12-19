@@ -41,8 +41,15 @@ export function RoomPage() {
   const currentUserId = user?.id ?? "";
   const currentUserName = user?.display_name ?? "";
   const role = (activeWorkspace?.role ?? "").toLowerCase();
-  const canModerate = role === "owner" || role === "admin" || role === "manager";
   const activeRoomId = paramRoomId ?? rooms[0]?.id ?? "";
+  const data = useRoomData(orgId, activeRoomId, currentUserId, currentUserName);
+  const canModerate =
+    data.detail?.can_moderate === true ||
+    data.detail?.my_room_role === "owner" ||
+    data.detail?.my_room_role === "approver" ||
+    role === "owner" ||
+    role === "admin" ||
+    role === "manager";
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
@@ -68,11 +75,12 @@ export function RoomPage() {
   }, []);
 
   const layout = useRoomLayout(searchParams, setSearchParams, openSearchShortcut);
-  const data = useRoomData(orgId, activeRoomId, currentUserId, currentUserName);
 
   useEffect(() => {
     setActiveThreadRoot(null);
     setSelectedTask(null);
+    setSelectedAgentId(null);
+    setConnectOpen(false);
     sendSeqRef.current += 1;
     setSending(false);
   }, [activeRoomId]);
@@ -194,9 +202,11 @@ export function RoomPage() {
     action: "approve" | "reject",
     editedBody?: string,
   ): Promise<boolean> => {
-    if (!orgId || !activeRoomId) return false;
+    const targetRoomId = activeRoomId;
+    if (!orgId || !targetRoomId) return false;
     try {
-      await decidePendingMessage(orgId, activeRoomId, id, action, editedBody);
+      await decidePendingMessage(orgId, targetRoomId, id, action, editedBody);
+      if (activeRoomIdRef.current !== targetRoomId) return false;
       data.setPendingApprovals((prev) => prev.filter((item) => item.id !== id));
       pushToast({
         tone: "success",
@@ -435,6 +445,7 @@ export function RoomPage() {
       />
 
       <UniversalConnectAgentModal
+        key={activeRoomId}
         open={connectOpen}
         orgId={orgId}
         roomId={activeRoomId}
@@ -452,6 +463,7 @@ export function RoomPage() {
         orgId={orgId}
         employeeId={selectedAgentId}
         rooms={roomOptions}
+        currentRoomId={activeRoomId}
         initialSummary={selectedAgentSummary}
         hasActiveSession={Boolean(
           selectedAgentId && data.presenceMap.get(selectedAgentId)?.state === "online",

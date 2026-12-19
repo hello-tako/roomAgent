@@ -367,7 +367,13 @@ export function RoomMessageList({
           )}
 
           {showPending && (
-            <div className="space-y-2" data-testid="pending-approvals-queue">
+            <div
+              className="space-y-2"
+              data-testid="pending-approvals-queue"
+              role="region"
+              aria-live="polite"
+              aria-label={t("filterApprovals")}
+            >
               {pendingApprovals.map((item) => (
                 <PendingApprovalCard
                   key={item.id}

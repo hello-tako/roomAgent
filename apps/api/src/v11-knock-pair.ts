@@ -4,13 +4,17 @@ import type { Context } from "hono";
 import { assertEntitlement, planLimitResponse } from "./entitlements";
 import { generateGatewayToken, randomHex } from "./gateway-auth";
 import { configuredApiOrigin, configuredOrigin } from "./http-guard";
-import { resolveHttpPrincipal } from "./http-principal";
+import { isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
 import { bumped, digest, limitedBody } from "./platform-control";
 import type { ApiApp } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { decryptOrgEnvelopeV2, encryptOrgEnvelopeV2 } from "./v9-finops-kms-v2";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
-import { resolveW7HumanRole } from "./w7-team-enterprise-growth";
+import {
+  enforceW7RoomRbacIfEnabled,
+  isOrgAbuseLocked,
+  resolveW7HumanRole,
+} from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -32,10 +36,25 @@ const ALLOWED_PAIR_SCOPES = new Set([
   "room.read",
   "room.message.send",
   "task.read",
+  "task.accept",
   "task.update",
   "room.memory.read",
 ]);
-const WRITE_PAIR_SCOPES = new Set(["room.message.send", "task.update"]);
+const WRITE_PAIR_SCOPES = new Set(["room.message.send", "task.accept", "task.update"]);
+const PAIR_SCOPE_ALIASES: Record<string, string> = {
+  "task.update": "task.accept",
+  "room.memory.read": "room.read",
+};
+const EMPLOYEE_ROLE_SCOPES = new Set([
+  "room.read",
+  "room.message.send",
+  "task.read",
+  "task.accept",
+  "task.create",
+  "artifact.read",
+  "artifact.create",
+  "artifact.modify",
+]);
 const DEFAULT_READ_ONLY_SCOPES = ["room.read"] as const;
 const DEFAULT_PAIR_SCOPES = [
   "room.read",
@@ -73,6 +92,7 @@ export interface VerifiedRoomManager {
   orgOwnerId: string;
   isOrgAdmin: boolean;
   roomRole: string | null;
+  effectivePermissions: string[];
 }
 
 interface InviteReturningRow {
@@ -244,9 +264,10 @@ async function isIpRateLimited(
   prefix: string,
   cap: number,
   minutes = 1,
+  deployed = false,
 ): Promise<boolean> {
-  if (!cfIp) return false;
-  const ip = cfIp.split(",", 1)[0]?.trim() || "unknown";
+  if (!cfIp && !deployed) return false;
+  const ip = cfIp?.split(",", 1)[0]?.trim() || "unknown";
   return bumped(db, `${prefix}:${await digest(`${prefix}:${ip}`)}`, cap, minutes);
 }
 
@@ -423,6 +444,25 @@ export async function requireRoomManager(
     return jsonErr(c, 403, "FORBIDDEN", "Active room manager role is required.");
   }
 
+  const w7 = await enforceW7RoomRbacIfEnabled(
+    c.env,
+    orgId,
+    principal.actorId,
+    roomId,
+    isOrgAdmin ? scope : "room.read",
+  );
+  if (!w7.allow) {
+    return jsonErr(c, 403, w7.reason, "Permission denied.");
+  }
+  const actorDescription = await c.env.ORGANIZATION.getByName(`org:${orgId}`).describeActor({
+    orgId,
+    actorType: "human",
+    actorId: principal.actorId,
+  });
+  if (actorDescription.decision !== "ALLOW") {
+    return jsonErr(c, 403, actorDescription.reason, "Permission denied.");
+  }
+
   return {
     orgId,
     roomId,
@@ -430,6 +470,7 @@ export async function requireRoomManager(
     orgOwnerId: row.owner_id,
     isOrgAdmin,
     roomRole: row.room_role,
+    effectivePermissions: actorDescription.permissions,
   };
 }
 
@@ -646,6 +687,7 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         "v11_pair_claim_ip",
         CLAIMS_PER_IP_PER_MINUTE,
         1,
+        isDeployedEnv(c.env.ENV ?? c.env.ENVIRONMENT),
       )
     ) {
       return rateLimitErr(c, secondsUntilNextWindow(1));
@@ -942,6 +984,9 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
       return jsonErr(c, 410, "PAIR_EXPIRED", "Pairing claim has expired.");
     }
 
+    if (await isOrgAbuseLocked(c.env.DB, manager.orgId)) {
+      return jsonErr(c, 403, "SECURITY_BLOCK", "Organization pairing is temporarily blocked.");
+    }
     const entitlement = await assertEntitlement(c.env, manager.orgId, { kind: "agents" });
     if (!entitlement.ok) {
       return planLimitResponse(c, entitlement.denial);
@@ -951,18 +996,25 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
     const finalDisplayName = overrideDisplayName ?? claim.display_name;
     const agentKind: AgentKind = isAgentKind(claim.agent_kind) ? claim.agent_kind : "custom";
     let scopes: string[];
+    const allowedByManager = new Set(
+      manager.effectivePermissions.filter((permission) => EMPLOYEE_ROLE_SCOPES.has(permission)),
+    );
     if (requestedScopes) {
       scopes =
         moderationMode === "read_only"
           ? requestedScopes.filter((s) => !WRITE_PAIR_SCOPES.has(s))
           : requestedScopes;
+      scopes = scopes.map((scope) => PAIR_SCOPE_ALIASES[scope] ?? scope);
+      scopes = scopes.filter((scope) => allowedByManager.has(scope));
       if (scopes.length === 0) {
         scopes = [...DEFAULT_READ_ONLY_SCOPES];
       }
     } else {
       scopes =
         moderationMode === "read_only" ? [...DEFAULT_READ_ONLY_SCOPES] : [...DEFAULT_PAIR_SCOPES];
+      scopes = scopes.filter((scope) => allowedByManager.has(scope));
     }
+    if (scopes.length === 0) scopes = [...DEFAULT_READ_ONLY_SCOPES];
 
     const generated = await generateGatewayToken("bot_pat");
     let issuedTokenEnc: string;
@@ -975,10 +1027,8 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
       return jsonErr(c, 503, "KMS_UNAVAILABLE", "Token encryption service is unavailable.");
     }
 
-    // Room approvers are authorized above by requireRoomManager; OrganizationDO lacks a system
-    // actor for employee adoption/join, so delegate DO provisioning via orgOwnerId when needed
-    // while attributing approved_by_user_id, owner_user_id, and created_by_user_id to manager.actorId.
-    const provisionActorId = manager.isOrgAdmin ? manager.actorId : manager.orgOwnerId;
+    // All delegated pairing mutations must be attributed to the authenticated manager.
+    const provisionActorId = manager.actorId;
     const store = new FoundationStore(c.env.DB);
     const orgStub = c.env.ORGANIZATION.getByName(`org:${manager.orgId}`);
     const roomStub = c.env.ROOM.getByName(`room:${manager.orgId}:${manager.roomId}`);
@@ -997,21 +1047,20 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
       if (createdEmployeeId) {
         if (joinedRoom) {
           await roomStub
-            .leave({
+            .leavePairedGuest({
               orgId: manager.orgId,
               roomId: manager.roomId,
-              actorType: "human",
               actorId: provisionActorId,
               employeeId: createdEmployeeId,
             })
             .catch(() => {});
         }
         await orgStub
-          .removeOrphanEmployee({
+          .removePairedGuest({
             orgId: manager.orgId,
-            actorType: "human",
             actorId: provisionActorId,
             employeeId: createdEmployeeId,
+            roomId: manager.roomId,
           })
           .catch(() => {});
         await c.env.DB.batch([
@@ -1056,39 +1105,27 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         )
         .run();
 
-      const adopted = await orgStub.adoptEmployee({
-        orgId: manager.orgId,
-        actorType: "human",
-        actorId: provisionActorId,
-        employeeId: createdEmployeeId,
-      });
-      if (adopted.decision !== "ALLOW") {
-        await cleanupProvisioned();
-        return jsonErr(c, 403, adopted.reason, "Employee adoption was denied.");
-      }
-
       const empRole = await store.getRoleByCode(manager.orgId, "employee");
       if (!empRole) {
         await cleanupProvisioned();
         return jsonErr(c, 500, "INTERNAL", "Default employee role was not found.");
       }
 
-      const assigned = await orgStub.assignRole({
+      const adopted = await orgStub.adoptPairedGuest({
         orgId: manager.orgId,
-        actorType: "human",
         actorId: provisionActorId,
         employeeId: createdEmployeeId,
+        roomId: manager.roomId,
         roleId: empRole.id,
       });
-      if (assigned.decision !== "ALLOW") {
+      if (adopted.decision !== "ALLOW") {
         await cleanupProvisioned();
-        return jsonErr(c, 403, assigned.reason, "Default employee role assignment was denied.");
+        return jsonErr(c, 403, adopted.reason, "Employee adoption was denied.");
       }
 
-      const joined = await roomStub.join({
+      const joined = await roomStub.joinPairedGuest({
         orgId: manager.orgId,
         roomId: manager.roomId,
-        actorType: "human",
         actorId: provisionActorId,
         employeeId: createdEmployeeId,
       });
@@ -1234,6 +1271,7 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         "v11_pair_status_ip",
         STATUS_PER_IP_PER_MINUTE,
         1,
+        isDeployedEnv(c.env.ENV ?? c.env.ENVIRONMENT),
       )
     ) {
       return rateLimitErr(c, secondsUntilNextWindow(1));
@@ -1259,11 +1297,13 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
     }
 
     const claim = await c.env.DB.prepare(
-      `SELECT id, org_id, room_id, code_challenge, status,
+      `SELECT pc.id, pc.org_id, pc.room_id, pc.code_challenge, pc.status,
               approved_moderation_mode, approved_employee_id,
               issued_token_enc, issued_at, claimed_at, expires_at
-       FROM v11_pair_claims
-       WHERE id = ?
+       FROM v11_pair_claims pc
+       JOIN organizations o ON o.id = pc.org_id AND o.status = 'active'
+       JOIN rooms r ON r.org_id = pc.org_id AND r.id = pc.room_id AND r.status = 'active'
+       WHERE pc.id = ?
        LIMIT 1`,
     )
       .bind(rec.claim_id)
@@ -1328,6 +1368,9 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
       return jsonErr(c, 410, "ALREADY_CLAIMED", "Pairing token has already been claimed.");
     }
 
+    if (!claim.issued_token_enc.startsWith("enc:v2:")) {
+      return jsonErr(c, 503, "KMS_UNAVAILABLE", "Unable to decrypt pairing token.");
+    }
     let rawToken: string;
     try {
       rawToken = await decryptOrgEnvelopeV2(c.env, claim.org_id, claim.issued_token_enc);

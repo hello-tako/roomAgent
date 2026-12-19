@@ -9,6 +9,8 @@ export const tokens = {
   cyanGlow: "#E0F7FF",
   alabaster: "#F6F8FC",
   ink: "#090D1A",
+  bgDeep: "#07080C",
+  accentSecondary: "#06B6D4",
   white: "#FFFFFF",
 
   /* Backward-compatible core keys remapped to Optical Cobalt */
@@ -63,6 +65,11 @@ export const tokens = {
   spaceLg: "24px",
   spaceXl: "32px",
   space2xl: "48px",
+  space3: "24px",
+  space4: "32px",
+  space5: "40px",
+  space6: "48px",
+  space8: "64px",
 
   motionFast: "140ms",
   motion: "180ms",

@@ -8,6 +8,14 @@ export { EmptyState, type EmptyStateProps } from "./EmptyState";
 export { Input, type InputProps } from "./Input";
 export { PageHeader, type PageHeaderProps } from "./PageHeader";
 export { Select, type SelectProps } from "./Select";
+export {
+  IconButton,
+  type IconButtonProps,
+  type IconButtonSize,
+  type IconButtonTone,
+} from "./IconButton";
+export { Skeleton, SkeletonRows, type SkeletonProps } from "./Skeleton";
+export { Surface, type SurfaceProps, type SurfaceVariant } from "./Surface";
 export { Tabs, type TabItem, type TabsProps } from "./Tabs";
 export { Textarea, type TextareaProps } from "./Textarea";
 export {

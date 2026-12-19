@@ -1843,6 +1843,27 @@ async function room(c: Ctx): Promise<Response> {
     actorType: "human",
     actorId: actor.human.userId,
   });
+  const roomPermission = await c.env.DB.prepare(
+    `SELECT o.created_by_user_id AS owner_id,
+            (SELECT m.role FROM organization_human_memberships m
+             WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'active' LIMIT 1) AS member_role,
+            (SELECT rr.role FROM room_roles rr
+             WHERE rr.org_id = o.id AND rr.room_id = r.id
+               AND rr.actor_type = 'human' AND rr.actor_id = ? LIMIT 1) AS room_role
+     FROM rooms r JOIN organizations o ON o.id = r.org_id
+     WHERE r.org_id = ? AND r.id = ?`,
+  )
+    .bind(actor.human.userId, actor.human.userId, actor.orgId, roomId)
+    .first<{ owner_id: string; member_role: string | null; room_role: string | null }>();
+  const myRoomRole =
+    roomPermission?.room_role ??
+    (roomPermission?.owner_id === actor.human.userId ? "owner" : roomPermission?.member_role);
+  const canModerate =
+    roomPermission?.owner_id === actor.human.userId ||
+    roomPermission?.member_role === "owner" ||
+    roomPermission?.member_role === "admin" ||
+    roomPermission?.room_role === "owner" ||
+    roomPermission?.room_role === "approver";
   return c.json({
     room: record,
     members: members.results,
@@ -1855,6 +1876,8 @@ async function room(c: Ctx): Promise<Response> {
       ...(item.activeWorkCount !== undefined ? { active_work_count: item.activeWorkCount } : {}),
       ...(item.deliveryMode !== undefined ? { delivery_mode: item.deliveryMode } : {}),
     })),
+    my_room_role: myRoomRole,
+    can_moderate: canModerate,
     deliveries: (snapshot.deliveries ?? []).map((d) => ({
       seq: d.seq,
       event_id: d.eventId,

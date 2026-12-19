@@ -157,6 +157,7 @@ export const ROOM_COPY = {
     "Thao tác duyệt tin nhắn hiện chưa khả dụng.",
     "承認アクションは現在利用できません。",
   ],
+  pendingEditLabel: ["Edited message", "Nội dung tin nhắn đã sửa", "編集済みメッセージ"],
 
   // Thread panel
   threadTitle: ["Thread", "Chuỗi trả lời", "スレッド"],

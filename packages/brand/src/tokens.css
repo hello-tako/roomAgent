@@ -86,6 +86,8 @@
   --k-cyan-ice: #67e8f9;
   --k-alabaster: #f6f8fc;
   --k-ink: #090d1a;
+  --k-bg-deep: #07080c;
+  --k-accent-secondary: #06b6d4;
 
   /* Backward-compatible brand scale aliases (remapped to V9 Optical Cobalt & Alabaster) */
   --k-indigo: #2e44e6;
@@ -228,6 +230,14 @@
   --k-space-lg: 24px;
   --k-space-xl: 32px;
   --k-space-2xl: 48px;
+  --k-space-3: 24px;
+  --k-space-4: 32px;
+  --k-space-5: 40px;
+  --k-space-6: 48px;
+  --k-space-8: 64px;
+
+  /* Shared shimmer for loading primitives. */
+  --k-shimmer-duration: 1.4s;
 
   /* Motion Physics */
   --k-motion-fast: 140ms;
@@ -367,5 +377,20 @@ h3 {
     --k-motion-fast: 0ms;
     --k-motion: 0ms;
     --k-motion-slow: 0ms;
+  }
+}
+
+@keyframes k-skeleton-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [aria-busy="true"] [aria-hidden="true"] {
+    animation: none !important;
   }
 }

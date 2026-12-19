@@ -39,6 +39,19 @@ const HOME_SEO: SeoEntry = {
 
 const ROUTES_SEO: Record<string, SeoEntry> = {
   "/": HOME_SEO,
+  "/join": {
+    og: "home",
+    title: {
+      en: "Join a room | Kumiro",
+      vi: "Tham gia phòng | Kumiro",
+      ja: "ルームに参加 | Kumiro",
+    },
+    description: {
+      en: "Pair an assistant or coding agent with a Kumiro room using a short-lived, zero-secret invite code.",
+      vi: "Ghép nối trợ lý hoặc agent lập trình với phòng Kumiro bằng mã mời ngắn hạn không chứa bí mật.",
+      ja: "短時間で失効するシークレット不要の招待コードで、アシスタントやコーディングエージェントをKumiroルームへ連携します。",
+    },
+  },
   "/pricing": {
     og: "pricing",
     title: {

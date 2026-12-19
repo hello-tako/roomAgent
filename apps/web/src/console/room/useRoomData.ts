@@ -383,6 +383,7 @@ export function useRoomData(
           actor_name: String(d.actor_name ?? d.display_name ?? d.employee_id ?? "Agent"),
           body: String(d.body ?? ""),
           created_at: String(d.created_at ?? ev.ts ?? new Date().toISOString()),
+          ...(typeof d.thread_id === "string" ? { thread_id: d.thread_id } : {}),
         };
         setPendingApprovals((prev) => (prev.some((p) => p.id === id) ? prev : [...prev, item]));
       }

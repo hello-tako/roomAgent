@@ -59,6 +59,7 @@ export interface PendingApprovalItem {
   actor_name: string;
   body: string;
   created_at: string;
+  thread_id?: string | null;
 }
 
 export interface NormalizedMemoryNote {
@@ -301,6 +302,7 @@ export function pendingFromEvent(ev: RoomEvent): PendingApprovalItem {
     actor_name: ev.actor_name ?? (ev.actor_id || "Agent"),
     body: ev.body ?? String(d.body ?? ""),
     created_at: ev.created_at,
+    ...(typeof d.thread_id === "string" ? { thread_id: d.thread_id } : {}),
   };
 }
 

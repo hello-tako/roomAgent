@@ -366,6 +366,9 @@ export interface RoomDetailResponse {
     delivery_mode?: string;
   }>;
   deliveries?: RoomDeliveryReceipt[];
+  /** Effective human capability for moderation in this room. */
+  my_room_role?: string | null;
+  can_moderate?: boolean;
 }
 
 export function getRoom(orgId: string, roomId: string) {

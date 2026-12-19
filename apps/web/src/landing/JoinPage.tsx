@@ -132,7 +132,13 @@ function CopyBtn(p: {
   onClick: () => void;
 }) {
   return (
-    <button type="button" data-testid={p.testId} onClick={p.onClick} className={COPY_CLS}>
+    <button
+      type="button"
+      aria-label={p.copied ? p.copiedLabel : p.label}
+      data-testid={p.testId}
+      onClick={p.onClick}
+      className={COPY_CLS}
+    >
       {p.copied ? (
         <Check className="h-3.5 w-3.5 text-[var(--k-success)]" />
       ) : (
@@ -155,6 +161,7 @@ export function JoinPage() {
   const [copiedKey, setCopiedKey] = useState<"skill" | "prompt" | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => setCodeInput(queryCode ?? ""), [queryCode]);
   useEffect(() => {
@@ -162,6 +169,7 @@ export function JoinPage() {
   }, [copy.docTitle]);
   useEffect(
     () => () => {
+      mountedRef.current = false;
       if (timerRef.current !== null) clearTimeout(timerRef.current);
     },
     [],
@@ -182,9 +190,12 @@ export function JoinPage() {
         throw new Error("clipboard_unavailable");
       }
       await navigator.clipboard.writeText(text);
+      if (!mountedRef.current) return;
       setCopiedKey(key);
       if (timerRef.current !== null) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => setCopiedKey((c) => (c === key ? null : c)), 1800);
+      timerRef.current = setTimeout(() => {
+        if (mountedRef.current) setCopiedKey((c) => (c === key ? null : c));
+      }, 1800);
     } catch {
       setCopiedKey((c) => (c === key ? null : c));
       setCopyError(copy.copyFailed);
@@ -231,6 +242,8 @@ export function JoinPage() {
                 spellCheck={false}
                 value={codeInput}
                 onChange={(e) => setCodeInput(e.target.value)}
+                aria-invalid={trimmed.length > 0 && !validCode}
+                aria-describedby="join-code-help join-code-query-error"
                 placeholder="KMR-ABCD-2345-EFGH-6723"
                 className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2 pr-3.5 pl-10 font-mono text-[16px] tracking-wide text-[var(--k-text)] uppercase outline-none transition-colors focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)] md:text-[14px]"
               />
@@ -248,6 +261,7 @@ export function JoinPage() {
           {ignoredQuery && !trimmed && (
             <p
               role="alert"
+              id="join-code-query-error"
               data-testid="join-query-invalid"
               className="m-0 text-[12px] text-[var(--k-warning)]"
             >
@@ -257,6 +271,7 @@ export function JoinPage() {
           {trimmed.length > 0 && !validCode ? (
             <p
               role="alert"
+              id="join-code-help"
               data-testid="join-code-invalid"
               className="m-0 text-[12px] text-[var(--k-danger)]"
             >
@@ -265,13 +280,16 @@ export function JoinPage() {
           ) : validCode ? (
             <p
               role="status"
+              id="join-code-help"
               data-testid="join-code-valid"
               className="m-0 text-[12px] text-[var(--k-success)]"
             >
               {copy.codeValid}
             </p>
           ) : (
-            <p className="m-0 text-[12px] text-[var(--k-text-muted)]">{copy.codeHint}</p>
+            <p id="join-code-help" className="m-0 text-[12px] text-[var(--k-text-muted)]">
+              {copy.codeHint}
+            </p>
           )}
         </div>
 

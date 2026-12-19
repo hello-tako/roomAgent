@@ -9,7 +9,14 @@ import {
   readCsrfCookie,
 } from "../api/kumiro";
 import { apiHref } from "../api/origin";
-import { getStoredSession, subscribeSession, type StoredSession } from "../api/session";
+import { inspectApiErrorResponse } from "../api/errors";
+import {
+  getStoredSession,
+  notifyTotpRequired,
+  notifyUnauthorized,
+  subscribeSession,
+  type StoredSession,
+} from "../api/session";
 import { KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL } from "../shared/constants";
 import { ConvergenceRoomIcon, ProtocolMcpIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
@@ -616,13 +623,6 @@ export function McpDeviceApprovePage() {
           },
         );
         if (controller.signal.aborted) return;
-        if (res.status === 401) {
-          void navigate(
-            `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
-            { replace: true },
-          );
-          return;
-        }
         const json = await readJsonSafely<
           Partial<DeviceGrantInfo> & {
             error_description?: string;
@@ -630,7 +630,25 @@ export function McpDeviceApprovePage() {
           }
         >(res);
         if (controller.signal.aborted) return;
+        const errorCode =
+          typeof json?.error === "object" && json.error ? json.error.code : undefined;
+        if (res.status === 401) {
+          if (errorCode === "TOTP_REQUIRED") {
+            notifyTotpRequired();
+            void navigate(`${CONSOLE_URL}/auth/totp?next=${encodeURIComponent(returnTarget)}`, {
+              replace: true,
+            });
+          } else {
+            notifyUnauthorized();
+            void navigate(
+              `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
+              { replace: true },
+            );
+          }
+          return;
+        }
         if (!res.ok) {
+          inspectApiErrorResponse(res.status, json);
           const fallbackErr =
             typeof json?.error === "string"
               ? json.error
@@ -814,19 +832,29 @@ export function McpDeviceApprovePage() {
           room_id: deviceInfo?.target_room_id ?? undefined,
         }),
       });
-      if (res.status === 401) {
-        void navigate(
-          `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
-          { replace: true },
-        );
-        return;
-      }
       const json = await readJsonSafely<{
         status?: string;
         error_description?: string;
         error?: string | { message?: string; code?: string };
       }>(res);
+      const errorCode = typeof json?.error === "object" && json.error ? json.error.code : undefined;
+      if (res.status === 401) {
+        if (errorCode === "TOTP_REQUIRED") {
+          notifyTotpRequired();
+          void navigate(`${CONSOLE_URL}/auth/totp?next=${encodeURIComponent(returnTarget)}`, {
+            replace: true,
+          });
+        } else {
+          notifyUnauthorized();
+          void navigate(
+            `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
+            { replace: true },
+          );
+        }
+        return;
+      }
       if (!res.ok) {
+        inspectApiErrorResponse(res.status, json);
         const fallbackErr =
           typeof json?.error === "string"
             ? json.error
@@ -899,6 +927,8 @@ export function McpDeviceApprovePage() {
                           lookupAbortRef.current?.abort();
                           setDeviceLookup({ status: "idle" });
                         }
+                        setStatus(null);
+                        setError(null);
                       }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !busy && normalizedUserCode) {
@@ -1109,7 +1139,7 @@ export function McpDeviceApprovePage() {
           <div className="flex items-center justify-end gap-2.5 border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-6 py-4 sm:px-7">
             <button
               type="button"
-              disabled={busy || !normalizedUserCode}
+              disabled={busy || !normalizedUserCode || status !== null}
               onClick={() => void submitDevice("deny")}
               className="min-h-[42px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-danger-border)] hover:text-[var(--k-danger)] disabled:opacity-50"
             >
@@ -1117,7 +1147,7 @@ export function McpDeviceApprovePage() {
             </button>
             <button
               type="button"
-              disabled={busy || deviceInfo === null || !resolvedEmployeeId}
+              disabled={busy || status !== null || deviceInfo === null || !resolvedEmployeeId}
               onClick={() => void submitDevice("approve")}
               className="min-h-[42px] rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
             >
