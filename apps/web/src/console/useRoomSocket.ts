@@ -54,6 +54,7 @@ export function useRoomSocket({
 
   const lastSeqRef = useRef(lastSeq);
   lastSeqRef.current = Math.max(lastSeqRef.current, lastSeq);
+  const roomKeyRef = useRef<string | null>(null);
 
   const onEventsRef = useRef(onEvents);
   onEventsRef.current = onEvents;
@@ -65,7 +66,11 @@ export function useRoomSocket({
   onEphemeralRef.current = onEphemeralEvent;
 
   useEffect(() => {
-    lastSeqRef.current = Math.max(0, Math.floor(lastSeq));
+    const nextRoomKey = `${orgId}:${roomId}`;
+    if (roomKeyRef.current !== null && roomKeyRef.current !== nextRoomKey) {
+      lastSeqRef.current = Math.max(0, Math.floor(lastSeq));
+    }
+    roomKeyRef.current = nextRoomKey;
     lastTypingTrueSentAtRef.current = 0;
   }, [orgId, roomId]);
 

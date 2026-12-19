@@ -103,7 +103,11 @@ function randomChallengeBase64Url(byteLength = 32): string {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string | null> {
+async function readBoundedResponseText(
+  res: Response,
+  maxBytes: number,
+  timeoutMs = CHALLENGE_TIMEOUT_MS,
+): Promise<string | null> {
   const declaredRaw = res.headers.get("content-length");
   if (declaredRaw !== null && declaredRaw.trim() !== "") {
     const declared = Number(declaredRaw);
@@ -118,9 +122,22 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  const timeoutMarker = Symbol("timeout");
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const result = (await Promise.race([
+        reader.read(),
+        new Promise<typeof timeoutMarker>((resolve) => {
+          timer = setTimeout(() => resolve(timeoutMarker), timeoutMs);
+        }),
+      ])) as ReadableStreamReadResult<Uint8Array> | typeof timeoutMarker;
+      if (timer !== undefined) clearTimeout(timer);
+      if (result === timeoutMarker) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      const { value, done } = result;
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
@@ -341,7 +358,11 @@ export async function subscribeMcpEvents(
     };
   }
 
-  const responseText = await readBoundedResponseText(res, MAX_CHALLENGE_RESPONSE_BYTES);
+  const responseText = await readBoundedResponseText(
+    res,
+    MAX_CHALLENGE_RESPONSE_BYTES,
+    CHALLENGE_TIMEOUT_MS,
+  );
   if (responseText === null) {
     return {
       ok: false,
@@ -517,6 +538,10 @@ export async function enqueueMcpEventDeliveries(
   const rows = await env.DB.prepare(
     `SELECT s.id, s.employee_id, s.events_json
      FROM v11_mcp_event_subscriptions s
+     JOIN organizations o
+       ON o.id = s.org_id AND o.status = 'active'
+     JOIN rooms r
+       ON r.org_id = s.org_id AND r.id = s.room_id AND r.status = 'active'
      JOIN employees e
        ON e.org_id = s.org_id AND e.id = s.employee_id
       AND e.status = 'active' AND e.display_name != '[deleted]'
@@ -534,7 +559,10 @@ export async function enqueueMcpEventDeliveries(
   if (candidates.length === 0) {
     return 0;
   }
-  if (await isSpeculativeBranchRoom(env.DB, input.orgId, input.roomId)) {
+  try {
+    if (await isSpeculativeBranchRoom(env.DB, input.orgId, input.roomId)) return 0;
+  } catch {
+    // Branch resolution is a safety gate. Fail closed if the lookup is unavailable.
     return 0;
   }
 

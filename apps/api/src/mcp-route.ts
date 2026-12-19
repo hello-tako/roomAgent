@@ -286,7 +286,8 @@ type McpErrorCode =
   | "PLAN_LIMIT_REACHED"
   | "DEPRECATED_TOOL"
   | "TOKEN_ROOM_SCOPE_MISMATCH"
-  | "AGENT_READ_ONLY";
+  | "AGENT_READ_ONLY"
+  | "INVALID_INPUT";
 
 interface AuthenticatedEmployee {
   orgId: string;
@@ -1266,7 +1267,11 @@ function buildMcpServer(
         });
         if (moderation.action === "deny") {
           return toolErr(
-            moderation.code === "NOT_MEMBER" ? "FORBIDDEN" : moderation.code,
+            moderation.code === "NOT_MEMBER"
+              ? "FORBIDDEN"
+              : moderation.code === "INVALID_INPUT"
+                ? "VALIDATION"
+                : moderation.code,
             moderation.message,
           );
         }
@@ -3853,6 +3858,7 @@ function buildMcpServer(
       displayName: emp.displayName,
       tokenId: emp.authKind === "gateway_token" ? emp.sessionId : undefined,
       permissions: emp.permissions,
+      roomId: emp.dpopBinding?.roomId ?? emp.roomId,
       dpopBinding: emp.dpopBinding,
     });
 
@@ -4206,6 +4212,12 @@ function buildMcpServer(
       async (args) => {
         if (!isAuthenticatedEmployee(employee)) {
           return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        if (employee.dpopBinding?.roomId || employee.roomId) {
+          return toolErr(
+            "TOKEN_ROOM_SCOPE_MISMATCH",
+            "Room-scoped credentials cannot fork a replay into another room.",
+          );
         }
         const scopeCheck = await verifyEmployeeScope(env, employee, "task.create");
         if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
@@ -4593,7 +4605,13 @@ export function registerMcpRoutes(
       const modernRequestedVer =
         typeof metaVer === "string" ? metaVer : typeof headerVer === "string" ? headerVer : null;
 
-      if (v10MeshEnabled && modernRequestedVer === MODERN_MCP_REVISION) {
+      const modernEventsOnly =
+        isUltraFlagEnabled(c.env, "V11_MCP_2_CIMD_ENABLED") &&
+        (rpcMethod === "server/discover" ||
+          rpcMethod === "events/list" ||
+          rpcMethod === "events/subscribe" ||
+          rpcMethod === "events/unsubscribe");
+      if ((v10MeshEnabled || modernEventsOnly) && modernRequestedVer === MODERN_MCP_REVISION) {
         if (
           typeof metaVer === "string" &&
           headerVer !== undefined &&
@@ -4639,6 +4657,9 @@ export function registerMcpRoutes(
                   tools: { listChanged: false },
                   resources: { subscribe: true },
                   elicitation: {},
+                  ...(isUltraFlagEnabled(c.env, "V11_MCP_2_CIMD_ENABLED")
+                    ? { events: { listChanged: false } }
+                    : {}),
                 },
                 _meta: {
                   "io.modelcontextprotocol/serverInfo": {
@@ -4850,6 +4871,7 @@ export function registerMcpRoutes(
           ? (rpc.params as Record<string, unknown>)
           : {};
       if (rpcMethod === "events/subscribe") {
+        const effectivePinnedRoomId = employee.dpopBinding?.roomId ?? employee.roomId ?? null;
         const rawRoomId =
           typeof evParams.room_id === "string" && evParams.room_id.trim() !== ""
             ? evParams.room_id.trim()
@@ -4864,7 +4886,7 @@ export function registerMcpRoutes(
             protoVer,
           );
         }
-        const roomScope = assertTokenRoomScope(employee.roomId ?? null, rawRoomId);
+        const roomScope = assertTokenRoomScope(effectivePinnedRoomId, rawRoomId);
         if (!roomScope.ok) {
           return jsonRpcError(
             rpcId,
@@ -4907,14 +4929,64 @@ export function registerMcpRoutes(
             protoVer,
           );
         }
+        const suppliedSecret = evParams.secret;
+        const suppliedTtl = evParams.ttl_seconds;
+        if (suppliedSecret !== undefined && typeof suppliedSecret !== "string") {
+          return jsonRpcError(
+            rpcId,
+            -32602,
+            "secret must be a string.",
+            400,
+            {
+              code: "INVALID_INPUT",
+            },
+            protoVer,
+          );
+        }
+        if (
+          suppliedTtl !== undefined &&
+          (typeof suppliedTtl !== "number" || !Number.isFinite(suppliedTtl))
+        ) {
+          return jsonRpcError(
+            rpcId,
+            -32602,
+            "ttl_seconds must be a number.",
+            400,
+            {
+              code: "INVALID_INPUT",
+            },
+            protoVer,
+          );
+        }
+        const ip = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "unknown";
+        if (
+          (await bumped(c.env.DB, `mcp_events_sub:employee:${employee.employeeId}`, 10, 1)) ||
+          (await bumped(
+            c.env.DB,
+            `mcp_events_sub:org-ip:${employee.orgId}:${await digest(ip)}`,
+            30,
+            1,
+          ))
+        ) {
+          return jsonRpcError(
+            rpcId,
+            -32029,
+            "Too many event subscriptions.",
+            429,
+            {
+              code: "RATE_LIMITED",
+            },
+            protoVer,
+          );
+        }
         const subResult = await subscribeMcpEvents(c.env, {
           orgId: employee.orgId,
           roomId: rawRoomId,
           employeeId: employee.employeeId,
           events: evParams.events,
           callbackUrl: typeof evParams.callback_url === "string" ? evParams.callback_url : "",
-          secret: typeof evParams.secret === "string" ? evParams.secret : undefined,
-          ttlSeconds: typeof evParams.ttl_seconds === "number" ? evParams.ttl_seconds : undefined,
+          secret: suppliedSecret as string | undefined,
+          ttlSeconds: suppliedTtl as number | undefined,
         });
         if (!subResult.ok) {
           return jsonRpcError(
@@ -4943,7 +5015,8 @@ export function registerMcpRoutes(
       }
       const subscriptionId =
         typeof evParams.subscription_id === "string" ? evParams.subscription_id.trim() : "";
-      if (employee.roomId && subscriptionId) {
+      const effectivePinnedRoomId = employee.dpopBinding?.roomId ?? employee.roomId ?? null;
+      if (effectivePinnedRoomId && subscriptionId) {
         const subRow = await c.env.DB.prepare(
           `SELECT room_id FROM v11_mcp_event_subscriptions
            WHERE id = ? AND org_id = ? AND employee_id = ? LIMIT 1`,
@@ -4951,7 +5024,7 @@ export function registerMcpRoutes(
           .bind(subscriptionId, employee.orgId, employee.employeeId)
           .first<{ room_id: string }>();
         if (subRow) {
-          const subScope = assertTokenRoomScope(employee.roomId, subRow.room_id);
+          const subScope = assertTokenRoomScope(effectivePinnedRoomId, subRow.room_id);
           if (!subScope.ok) {
             return jsonRpcError(
               rpcId,
@@ -5256,8 +5329,8 @@ export function registerMcpRoutes(
       }
 
       // Hard-enforce gateway_tokens.room_id across all MCP tool calls.
-      if (employee?.roomId && callArgs) {
-        const pinnedRoomId = employee.roomId;
+      if (employee && (employee.roomId || employee.dpopBinding?.roomId) && callArgs) {
+        const pinnedRoomId = employee.dpopBinding?.roomId ?? employee.roomId!;
         if (typeof callArgs.room_id === "string" && callArgs.room_id.trim() !== "") {
           const roomScope = assertTokenRoomScope(pinnedRoomId, callArgs.room_id);
           if (!roomScope.ok) {
@@ -5281,22 +5354,25 @@ export function registerMcpRoutes(
           )
             .bind(employee.orgId, rawTaskId.trim())
             .first<{ room_id: string | null }>();
-          if (taskRow) {
-            if (taskRow.room_id === null) {
-              return jsonRpcError(
-                rpcId,
-                -32003,
-                "Token is scoped to a specific room and cannot access org-wide tasks.",
-                403,
-                { code: "TOKEN_ROOM_SCOPE_MISMATCH" },
-              );
-            }
-            const taskScope = assertTokenRoomScope(pinnedRoomId, taskRow.room_id);
-            if (!taskScope.ok) {
-              return jsonRpcError(rpcId, -32003, taskScope.message, taskScope.status, {
-                code: taskScope.code,
-              });
-            }
+          if (!taskRow) {
+            return jsonRpcError(rpcId, -32004, "Task was not found.", 404, {
+              code: "NOT_FOUND",
+            });
+          }
+          if (taskRow.room_id === null) {
+            return jsonRpcError(
+              rpcId,
+              -32003,
+              "Token is scoped to a specific room and cannot access org-wide tasks.",
+              403,
+              { code: "TOKEN_ROOM_SCOPE_MISMATCH" },
+            );
+          }
+          const taskScope = assertTokenRoomScope(pinnedRoomId, taskRow.room_id);
+          if (!taskScope.ok) {
+            return jsonRpcError(rpcId, -32003, taskScope.message, taskScope.status, {
+              code: taskScope.code,
+            });
           }
         }
         const artifactIdsToCheck: string[] = [];
@@ -5319,13 +5395,16 @@ export function registerMcpRoutes(
           )
             .bind(employee.orgId, artId)
             .first<{ room_id: string }>();
-          if (artRow) {
-            const artScope = assertTokenRoomScope(pinnedRoomId, artRow.room_id);
-            if (!artScope.ok) {
-              return jsonRpcError(rpcId, -32003, artScope.message, artScope.status, {
-                code: artScope.code,
-              });
-            }
+          if (!artRow) {
+            return jsonRpcError(rpcId, -32004, "Artifact was not found.", 404, {
+              code: "NOT_FOUND",
+            });
+          }
+          const artScope = assertTokenRoomScope(pinnedRoomId, artRow.room_id);
+          if (!artScope.ok) {
+            return jsonRpcError(rpcId, -32003, artScope.message, artScope.status, {
+              code: artScope.code,
+            });
           }
         }
         if (typeof callArgs.lease_id === "string" && isId(callArgs.lease_id.trim(), "lse")) {
@@ -5353,13 +5432,16 @@ export function registerMcpRoutes(
               // Ignore DO fallback lookup error; handler enforces ownership.
             }
           }
-          if (leaseRoomId !== null) {
-            const leaseScope = assertTokenRoomScope(pinnedRoomId, leaseRoomId);
-            if (!leaseScope.ok) {
-              return jsonRpcError(rpcId, -32003, leaseScope.message, leaseScope.status, {
-                code: leaseScope.code,
-              });
-            }
+          if (leaseRoomId === null) {
+            return jsonRpcError(rpcId, -32004, "Lease was not found.", 404, {
+              code: "NOT_FOUND",
+            });
+          }
+          const leaseScope = assertTokenRoomScope(pinnedRoomId, leaseRoomId);
+          if (!leaseScope.ok) {
+            return jsonRpcError(rpcId, -32003, leaseScope.message, leaseScope.status, {
+              code: leaseScope.code,
+            });
           }
         }
       }

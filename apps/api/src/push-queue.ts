@@ -10,6 +10,7 @@ import {
   signStandardWebhook,
 } from "./standard-webhooks";
 import { decryptOrgEnvelopeV2, encryptOrgEnvelopeV2, KmsEnvelopeError } from "./v9-finops-kms-v2";
+import { isSpeculativeBranchRoom } from "./v10-time-travel-branching";
 import {
   assertSafeWebhookUrl,
   CIRCUIT_BREAKER_THRESHOLD,
@@ -120,8 +121,14 @@ export const isPushDeadLetterNotice = (b: unknown): boolean =>
   Boolean(b && typeof b === "object" && (b as { kind?: string }).kind === "v7_push_dead_letter");
 
 export const makeG2Id = (prefix: string) => `${prefix}_${randomHex(16)}`;
-export const deterministicDeliveryId = async (eventId: string, targetId: string) =>
-  `whd_${(await sha256Hex(`${eventId}:${targetId}`)).slice(0, 24)}`;
+export const deterministicDeliveryId = async (
+  eventId: string,
+  targetId: string,
+  eventType?: string,
+) =>
+  `whd_${(
+    await sha256Hex(eventType ? `${eventId}:${eventType}:${targetId}` : `${eventId}:${targetId}`)
+  ).slice(0, 24)}`;
 export const backoffDelaySeconds = (attempt: number): number =>
   Math.min(300, 5 * 2 ** Math.max(0, attempt - 1));
 const retryable = (st: number | null) => st === null || st === 408 || st === 429 || st >= 500;
@@ -533,9 +540,12 @@ export async function executeMcpEventJob(
       : 1;
 
   const sub = await env.DB.prepare(
-    `SELECT id, org_id, room_id, employee_id, callback_url, secret_enc, events_json, refresh_before
-     FROM v11_mcp_event_subscriptions
-     WHERE id = ? AND org_id = ? AND status = 'active' AND refresh_before > ?`,
+    `SELECT s.id, s.org_id, s.room_id, s.employee_id, s.callback_url, s.secret_enc,
+            s.events_json, s.refresh_before
+     FROM v11_mcp_event_subscriptions s
+     JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
+     JOIN rooms r ON r.org_id = s.org_id AND r.id = s.room_id AND r.status = 'active'
+     WHERE s.id = ? AND s.org_id = ? AND s.status = 'active' AND s.refresh_before > ?`,
   )
     .bind(job.subscription_id, job.org_id, nowIso)
     .first<{
@@ -565,6 +575,13 @@ export async function executeMcpEventJob(
   if (!member) {
     return { outcome: "skipped" as const };
   }
+  try {
+    if (await isSpeculativeBranchRoom(env.DB, job.org_id, job.room_id)) {
+      return { outcome: "skipped" as const };
+    }
+  } catch {
+    return { outcome: "skipped" as const };
+  }
 
   const dl = (st: number | null, err: string) =>
     recordPushDeadLetter(env, {
@@ -586,6 +603,16 @@ export async function executeMcpEventJob(
   } catch (err) {
     const decryptErr =
       err instanceof Error ? err.message.slice(0, 200) : "MCP_EVENT_SECRET_DECRYPT_FAILED";
+    const retryableKms =
+      err instanceof KmsEnvelopeError &&
+      (err.code === "KMS_DEK_NOT_FOUND" || err.code === "KMS_DECRYPT_FAILED");
+    if (retryableKms && attempt < MAX_PUSH_ATTEMPTS) {
+      const delaySeconds = backoffDelaySeconds(attempt);
+      await env.AGENT_DELIVERY.send({ ...job, attempt: attempt + 1 } satisfies McpEventQueueJob, {
+        delaySeconds,
+      });
+      return { outcome: "retried" as const, httpStatus: null, delaySeconds };
+    }
     await dl(null, decryptErr);
     return { outcome: "dead_letter" as const, httpStatus: null };
   }
@@ -617,7 +644,7 @@ export async function executeMcpEventJob(
     },
   });
 
-  const deliveryId = await deterministicDeliveryId(job.event_id, sub.id);
+  const deliveryId = await deterministicDeliveryId(job.event_id, sub.id, job.event_type);
   const msgId = `msg_${deliveryId}`;
   const tsSec = Math.floor(nowMs / 1000);
   let signature: string;

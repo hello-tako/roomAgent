@@ -179,8 +179,8 @@ export type ModerateEmployeeMessageResult =
   | { action: "queued"; id: string; status: "pending_approval"; created_at: string }
   | {
       action: "deny";
-      status: 403 | 429;
-      code: "AGENT_READ_ONLY" | "NOT_MEMBER" | "RATE_LIMITED";
+      status: 400 | 403 | 429;
+      code: "AGENT_READ_ONLY" | "NOT_MEMBER" | "RATE_LIMITED" | "INVALID_INPUT";
       message: string;
     };
 
@@ -192,6 +192,19 @@ export async function moderateEmployeeMessageIfNeeded(
   env: Env,
   input: EnqueuePendingAgentMessageInput,
 ): Promise<ModerateEmployeeMessageResult> {
+  const normalizedBody = normalizeNewlines(input.body).trim();
+  if (
+    normalizedBody.length === 0 ||
+    normalizedBody.length > MAX_MESSAGE_BODY_CHARS ||
+    hasDisallowedBodyControlChars(normalizedBody)
+  ) {
+    return {
+      action: "deny",
+      status: 400,
+      code: "INVALID_INPUT",
+      message: "Message body is invalid.",
+    };
+  }
   const mode = await getEmployeeModerationMode(env.DB, input.orgId, input.employeeId);
   if (mode === "read_only") {
     return {
@@ -240,9 +253,31 @@ export async function moderateEmployeeMessageIfNeeded(
   }
   const id = `pmsg_${randomHex(16)}`;
   const createdAt = new Date().toISOString();
-  const sanitizedBody = redactSecrets(normalizeNewlines(input.body));
+  const sanitizedBody = redactSecrets(normalizedBody);
   const threadId = input.threadId ?? null;
   const metadataJson = input.metadata ? redactSecrets(JSON.stringify(input.metadata)) : "{}";
+  const idempotencyKey =
+    typeof input.metadata?.idempotency_key === "string" ? input.metadata.idempotency_key : null;
+  if (idempotencyKey) {
+    const existing = await env.DB.prepare(
+      `SELECT id, created_at
+       FROM v11_pending_agent_messages
+       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'pending'
+         AND json_extract(metadata_json, '$.idempotency_key') = ?
+       ORDER BY created_at ASC, rowid ASC
+       LIMIT 1`,
+    )
+      .bind(input.orgId, input.roomId, input.employeeId, idempotencyKey)
+      .first<{ id: string; created_at: string }>();
+    if (existing) {
+      return {
+        action: "queued",
+        id: existing.id,
+        status: "pending_approval",
+        created_at: existing.created_at,
+      };
+    }
+  }
   const inserted = await env.DB.prepare(
     `INSERT INTO v11_pending_agent_messages (
        id, org_id, room_id, employee_id, body, thread_id, metadata_json,
@@ -253,7 +288,13 @@ export async function moderateEmployeeMessageIfNeeded(
        SELECT COUNT(*)
        FROM v11_pending_agent_messages
        WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'pending'
-     ) < ?`,
+     ) < ?
+       AND NOT EXISTS (
+         SELECT 1 FROM v11_pending_agent_messages
+         WHERE org_id = ? AND room_id = ? AND employee_id = ?
+           AND status = 'pending'
+           AND json_extract(metadata_json, '$.idempotency_key') = ?
+       )`,
   )
     .bind(
       id,
@@ -268,9 +309,33 @@ export async function moderateEmployeeMessageIfNeeded(
       input.roomId,
       input.employeeId,
       MAX_PENDING_MESSAGES_PER_EMPLOYEE_ROOM,
+      input.orgId,
+      input.roomId,
+      input.employeeId,
+      typeof input.metadata?.idempotency_key === "string" ? input.metadata.idempotency_key : "",
     )
     .run();
   if (!(inserted.meta.changes > 0)) {
+    if (idempotencyKey) {
+      const existing = await env.DB.prepare(
+        `SELECT id, created_at
+         FROM v11_pending_agent_messages
+         WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'pending'
+           AND json_extract(metadata_json, '$.idempotency_key') = ?
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 1`,
+      )
+        .bind(input.orgId, input.roomId, input.employeeId, idempotencyKey)
+        .first<{ id: string; created_at: string }>();
+      if (existing) {
+        return {
+          action: "queued",
+          id: existing.id,
+          status: "pending_approval",
+          created_at: existing.created_at,
+        };
+      }
+    }
     return {
       action: "deny",
       status: 429,
@@ -423,6 +488,17 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
     const finalBody = editedBody ?? normalizeNewlines(row.body);
     const stub = c.env.ROOM.getByName(`room:${manager.orgId}:${manager.roomId}`);
     const idempotencyKey = `pend_app_${row.id}`.slice(0, 80);
+    const metadata = safeParseObject(row.metadata_json);
+    const mentions = Array.isArray(metadata.mentions) ? metadata.mentions : null;
+    const attachments = Array.isArray(metadata.attachments) ? metadata.attachments : null;
+    const replyToSeq =
+      typeof metadata.reply_to_seq === "number" && Number.isInteger(metadata.reply_to_seq)
+        ? metadata.reply_to_seq
+        : null;
+    const taskId =
+      typeof metadata.task_id === "string" && isId(metadata.task_id, "task")
+        ? metadata.task_id
+        : null;
 
     let posted: Awaited<ReturnType<typeof stub.postMessage>>;
     try {
@@ -433,6 +509,11 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
         actorId: row.employee_id,
         body: finalBody,
         idempotencyKey,
+        strictIdempotency: true,
+        mentionsJson: mentions ? JSON.stringify(mentions) : null,
+        replyToSeq,
+        taskId,
+        attachmentsJson: attachments ? JSON.stringify(attachments) : null,
         moderationApproved: true,
       });
     } catch (error) {
@@ -465,12 +546,14 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
     }
 
     const publishedSeq = posted.event.seq;
+    const publishedBody =
+      typeof posted.event.data.body === "string" ? posted.event.data.body : finalBody;
     await c.env.DB.prepare(
       `UPDATE v11_pending_agent_messages
        SET published_seq = ?, body = ?
        WHERE id = ? AND org_id = ? AND room_id = ?`,
     )
-      .bind(publishedSeq, finalBody, row.id, manager.orgId, manager.roomId)
+      .bind(publishedSeq, publishedBody, row.id, manager.orgId, manager.roomId)
       .run();
 
     if (row.thread_id && THREAD_ID_RE.test(row.thread_id)) {
@@ -493,7 +576,7 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
           room_id: manager.roomId,
           author_type: "employee" as const,
           author_id: row.employee_id,
-          body: finalBody,
+          body: publishedBody,
           linked_task_id: null,
           created_at: msgCreatedAt,
         };
@@ -528,7 +611,7 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
             messageId: msgId,
             actorType: "employee",
             actorId: row.employee_id,
-            body: finalBody,
+            body: publishedBody,
             messageCount: nextCount,
           });
         } catch {
@@ -559,7 +642,7 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
       status: "approved",
       employee_id: row.employee_id,
       room_id: manager.roomId,
-      body: finalBody,
+      body: publishedBody,
       thread_id: row.thread_id,
       published_seq: publishedSeq,
       reviewed_by_user_id: manager.actorId,
