@@ -127,6 +127,6 @@ export function PendingApprovalCard({
           )}
         </>
       )}
-    </div>
+    </article>
   );
 }
