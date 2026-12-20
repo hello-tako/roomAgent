@@ -918,7 +918,7 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
         orgId: org.id,
         roomId: room.id,
         employeeId: emp2.id,
-        events: ["room.message.mentioned"],
+        events: ["room.message.mentioned", "task.assigned"],
         callbackUrl: "https://agent2.example.com/mcp-events",
       },
       { fetcher: echoChallengeFetcher(), dnsFetcher: publicDns },

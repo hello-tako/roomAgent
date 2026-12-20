@@ -527,7 +527,7 @@ export async function enqueueMcpEventDeliveries(
   }
 
   let targetSet: Set<string> | null = null;
-  if (input.eventType === "room.message.mentioned") {
+  if (input.targetEmployeeIds !== undefined) {
     targetSet = new Set((input.targetEmployeeIds ?? []).filter((id) => isId(id, "emp")));
     if (targetSet.size === 0) {
       return 0;

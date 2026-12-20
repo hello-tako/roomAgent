@@ -486,6 +486,9 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
         occurred_at: event.occurred_at,
         payload: event.payload,
       },
+      ...(event.type === "task.assigned" && typeof event.payload.assignee_id === "string"
+        ? { targetEmployeeIds: [event.payload.assignee_id] }
+        : {}),
     });
   }
   if (

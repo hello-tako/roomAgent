@@ -73,6 +73,21 @@ interface RoomEnv {
 type RoomActorType = "human" | "employee";
 type EventActorType = RoomActorType | "system" | "external_chat";
 
+// System events that have a first-class MCP wake contract. Keep this allowlist
+// tight so internal timeline notes never become unsolicited agent executions.
+const MCP_WAKE_EVENT_TYPES = new Set([
+  "task.created",
+  "task.assigned",
+  "task.updated",
+  "review.requested",
+  "lease.expiring",
+  "approval.requested",
+]);
+
+export function isMcpWakeEventType(type: string): boolean {
+  return MCP_WAKE_EVENT_TYPES.has(type);
+}
+
 export interface RoomExternalBridgeMessageCommand {
   orgId: string;
   roomId: string;
@@ -1427,7 +1442,19 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
     await this.project(input.orgId, input.roomId, applied);
     this.broadcast(applied.envelope);
-    if (input.type === "task.created" && this.currentRoomState() !== "paused") {
+    if (isMcpWakeEventType(input.type) && this.currentRoomState() !== "paused") {
+      const targetEmployeeId =
+        typeof input.data.assignee_id === "string"
+          ? input.data.assignee_id
+          : typeof input.data.employee_id === "string"
+            ? input.data.employee_id
+            : null;
+      const mcpTargetEmployeeIds =
+        input.wakeEmployeeIds && input.wakeEmployeeIds.length > 0
+          ? input.wakeEmployeeIds
+          : targetEmployeeId
+            ? [targetEmployeeId]
+            : undefined;
       this.ctx.waitUntil(
         this.enqueueAgentWakes(
           input.orgId,
@@ -1441,6 +1468,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           {
             allowAgentWakes: true,
             includeMcpEvents: true,
+            ...(mcpTargetEmployeeIds ? { mcpTargetEmployeeIds } : {}),
             mcpEventType: input.type,
             mcpEventData: input.data,
           },
@@ -4851,6 +4879,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       triggerMessageId?: string | null;
       includeMcpEvents?: boolean;
       mentionTargets?: readonly string[];
+      mcpTargetEmployeeIds?: readonly string[];
       mcpEventType?: string;
       mcpEventData?: RoomData;
     },
@@ -5054,9 +5083,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
               ...(options?.threadId ? { thread_id: options.threadId } : {}),
             });
             let mcpQueued = 0;
+            const mcpTargetSet = options?.mcpTargetEmployeeIds
+              ? new Set(options.mcpTargetEmployeeIds)
+              : null;
             for (const sub of mcpSubs) {
               if (mcpQueued >= 50) break;
               if (actorType === "employee" && sub.employee_id === actorId) continue;
+              if (mcpTargetSet && !mcpTargetSet.has(sub.employee_id)) continue;
               let subscribed: string[] = [];
               try {
                 const parsed: unknown = JSON.parse(sub.events_json);
@@ -5100,6 +5133,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
               }
               if (
                 mcpQueued < 50 &&
+                !customEvent &&
                 !options?.threadId &&
                 subscribed.includes("room.message.created")
               ) {

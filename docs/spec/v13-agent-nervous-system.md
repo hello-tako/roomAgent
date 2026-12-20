@@ -71,6 +71,18 @@ and public `wake_configure` / `breaker_reset` routes remain outside this commit.
 They require a separate rollout for DO-local batch state and a human-only
 breaker policy.
 
+## Independent audit delta
+
+`RoomDO.emitSystemEvent()` now forwards the bounded system-event wake classes
+(`task.created`, `task.assigned`, `task.updated`, `review.requested`,
+`lease.expiring`, `approval.requested`) into the existing MCP delivery queue.
+Previously only `task.created` entered that path, so task assignment and lease
+expiry could reach the AgentDO stream while silently missing webhook/MCP
+subscribers. `TaskDO` now mirrors its one-shot `lease.expiring` stream notice
+into the room timeline, preserving the same durable queue and retry path.
+Task-assignment deliveries are target-bound to the assignee, and system-event
+deliveries no longer synthesize a `room.message.created` wake.
+
 ## Orchestration contract
 
 Use the existing DAG and workflow primitives for `plan → execute → test → review → fix`. Every run must carry a task id, dependency set, lease paths, deadline, budget and maximum rounds. `LOOP_GUARD`, `TIMEOUT`, `INSTANCE_FAILED` and budget holds require the existing governance path. Merge, production deploy, secret changes and destructive operations remain explicit policy gates.
