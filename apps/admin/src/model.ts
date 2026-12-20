@@ -2,14 +2,25 @@ import {
   Blocks,
   Building2,
   ClipboardList,
+  CreditCard,
   Flag,
   GitFork,
   Hourglass,
   Inbox,
   LayoutDashboard,
   Radio,
+  ShieldAlert,
 } from "lucide-react";
-export const sections = [
+export function isW7AdminOpsEnabled(...args: [raw?: unknown]): boolean {
+  const raw = args.length > 0 ? args[0] : import.meta.env.VITE_W7_ADMIN_OPS_ENABLED;
+  return ["1", "true"].includes(
+    String(raw ?? "")
+      .trim()
+      .toLowerCase(),
+  );
+}
+
+const allSections = [
   {
     id: "overview",
     label: "Overview",
@@ -82,14 +93,33 @@ export const sections = [
     group: "Platform",
     icon: Flag,
   },
+  {
+    id: "commercial",
+    label: "Commercial Ops",
+    title: "Commercial operations",
+    hint: "Inspect org plans, usage meters, refund notes, abuse locks, and funnel analytics.",
+    group: "Platform",
+    icon: CreditCard,
+  },
+  {
+    id: "control-plane",
+    label: "Control Plane v2",
+    title: "Control Plane v2",
+    hint: "Status & outbox, DLQ throttled replay, noisy-neighbor throttle, RFC 9162 Merkle verify, and Dual-Control Break-Glass.",
+    group: "Platform",
+    icon: ShieldAlert,
+  },
 ] as const;
-export type Section = (typeof sections)[number]["id"];
+export type Section = (typeof allSections)[number]["id"];
+export const sections: ReadonlyArray<(typeof allSections)[number]> = allSections.filter(
+  (s) => s.id !== "commercial" || isW7AdminOpsEnabled(),
+);
 export type Route = { section: Section; org?: string } | null;
 export function parseRoute(path: string): Route {
   const parts = path.replace(/^\/+|\/+$/g, "").split("/");
   if (!parts[0]) return { section: "overview" };
   const section = sections.find((s) => s.id === parts[0])?.id;
-  if (!section) return null;
+  if (!section || (section === "commercial" && !isW7AdminOpsEnabled())) return null;
   if (section === "orgs" && parts.length === 2 && parts[1]) {
     try {
       const org = decodeURIComponent(parts[1]);

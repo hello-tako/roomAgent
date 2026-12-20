@@ -9,7 +9,17 @@ import {
   type GitHubAppEnvironment,
 } from "./github-client";
 import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
-import { resolveHttpPrincipal } from "./http-principal";
+import { checkFeature, denialBody } from "./entitlements";
+import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principal";
+import { limitedBody } from "./platform-control";
+import { managedRoomActionDetailed, ownerNeedsApprover } from "./room-approvals";
+import { isV7GatewayEnabled } from "./v7-flag";
+import {
+  hasRedeemedWebAuthnMergeReceipt,
+  isWebAuthnMergePolicyEnabled,
+  precheckWebAuthnStepUpIfRequired,
+  verifyAndRedeemWebAuthnStepUpIfRequired,
+} from "./v9-webauthn-stepup";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -60,6 +70,33 @@ async function approveAndMerge(
   if (!isId(orgId, "org") || !isId(artifactId, "art")) {
     return error(c, 404, "NOT_FOUND", "Artifact was not found.");
   }
+  const principal = await resolveHttpPrincipal(
+    c.env,
+    orgId,
+    c.req.header("authorization"),
+    c.req.header("x-employee-id"),
+    "artifact.approve",
+    {
+      cookieHeader: c.req.header("cookie"),
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
+    },
+    c.req.raw,
+  );
+  if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {
+    return error(
+      c,
+      principal.reason === "SESSION_INVALID" ? 401 : 403,
+      principal.reason,
+      "A valid approval session is required.",
+    );
+  }
+  const featureDenial = await checkFeature(c.env, orgId, "approve_merge");
+  if (featureDenial) {
+    return c.json(denialBody(c.get("requestId"), featureDenial), 402);
+  }
+
   const idempotencyKey = c.req.header("x-idempotency-key") ?? "";
   if (!KEY.test(idempotencyKey)) {
     return error(c, 400, "INVALID_INPUT", "Idempotency key is not valid.");
@@ -74,7 +111,7 @@ async function approveAndMerge(
             a.canonical_version, s.repo_full_name, s.pr_number, s.head_sha, s.ci_state,
             s.review_state, s.mergeable, s.lease_check, s.violation_paths_json, r.installation_id
      FROM artifacts a
-     JOIN artifact_github_state s ON s.artifact_id = a.id
+     JOIN artifact_github_state s ON s.artifact_id = a.id AND s.org_id = a.org_id
      JOIN org_repos r ON r.org_id = a.org_id AND r.repo_full_name = s.repo_full_name
      JOIN github_installations i
        ON i.org_id = r.org_id AND i.installation_id = r.installation_id
@@ -85,9 +122,53 @@ async function approveAndMerge(
   if (!artifact)
     return error(c, 404, "NOT_FOUND", "GitHub artifact was not found or is not linked.");
 
-  const actorResult = await authorizeMergeActor(c, orgId, artifactId, artifact.creator_id);
+  const actorResult = await authorizeMergeActor(c, orgId, artifact, {
+    actorType: principal.actorType,
+    actorId: principal.actorId,
+  });
   if (!("actor" in actorResult)) return actorResult.response;
   const actor = actorResult.actor;
+
+  const bodyReceipt =
+    typeof body.step_up_receipt === "string" && body.step_up_receipt.trim().length > 0
+      ? body.step_up_receipt.trim()
+      : null;
+  const receiptToken = bodyReceipt ?? c.req.header("x-kumiro-stepup-receipt") ?? null;
+  const hasReceiptToken = typeof receiptToken === "string" && receiptToken.trim().length > 0;
+
+  if (
+    actor.actorType === "employee" &&
+    !isV7GatewayEnabled(c.env) &&
+    (await isWebAuthnMergePolicyEnabled(c.env, orgId))
+  ) {
+    return error(
+      c,
+      403,
+      "STEP_UP_WEBAUTHN_REQUIRED",
+      "Hardware-backed WebAuthn passkey step-up verification by a human approver is required for merge.",
+    );
+  }
+
+  if (actor.actorType === "human" && hasReceiptToken) {
+    const precheck = await precheckWebAuthnStepUpIfRequired(c.env, {
+      orgId,
+      userId: actor.actorId,
+      actionScope: "approve_merge",
+      targetId: artifactId,
+      payloadDigest: body.head_sha.toLowerCase(),
+      receiptToken,
+    });
+    if (!precheck.ok) {
+      return stepUpDenied(
+        c,
+        artifactId,
+        body.head_sha.toLowerCase(),
+        precheck.code,
+        precheck.message,
+        precheck.tx_digest_sha256,
+      );
+    }
+  }
 
   if (!isGitHubConfigured(c.env)) {
     return error(c, 503, "GITHUB_NOT_CONFIGURED", "GitHub App integration is not configured.");
@@ -95,9 +176,9 @@ async function approveAndMerge(
 
   const previousAttempt = await c.env.DB.prepare(
     `SELECT state, head_sha, actor_type, actor_id, updated_at
-     FROM github_merge_attempts WHERE artifact_id = ?`,
+     FROM github_merge_attempts WHERE org_id = ? AND artifact_id = ?`,
   )
-    .bind(artifactId)
+    .bind(orgId, artifactId)
     .first<{
       state: "pending" | "merged";
       head_sha: string;
@@ -166,7 +247,7 @@ async function approveAndMerge(
   await c.env.DB.prepare(
     `UPDATE artifact_github_state
      SET head_sha = ?, ci_state = ?, mergeable = ?, lease_check = ?, violation_paths_json = ?, updated_at = ?
-     WHERE artifact_id = ?`,
+     WHERE org_id = ? AND artifact_id = ?`,
   )
     .bind(
       diff.headSha,
@@ -175,6 +256,7 @@ async function approveAndMerge(
       leaseCheck,
       JSON.stringify(violationSummary),
       new Date().toISOString(),
+      orgId,
       artifactId,
     )
     .run();
@@ -220,18 +302,128 @@ async function approveAndMerge(
   }
   if (reasons.length > 0) return blocked(c, [...new Set(reasons)]);
 
+  const grantResult = await managedRoomActionDetailed(
+    c.env,
+    {
+      orgId,
+      roomId: artifact.room_id,
+      actorId: actor.actorId,
+      action: "merge",
+      target: JSON.stringify([
+        artifactId,
+        artifact.canonical_version,
+        artifact.installation_id,
+        repo,
+        artifact.pr_number,
+        diff.headSha,
+        "squash",
+      ]),
+    },
+    actor.actorType === "human" &&
+      (Boolean(c.req.header("authorization")?.startsWith("Bearer hum_")) ||
+        (!c.req.header("authorization") &&
+          Boolean(extractCookieSessionToken(c.req.header("cookie"))))),
+  );
+  if (grantResult.allowed === null) return error(c, 403, "FORBIDDEN", "Room membership required.");
+  if (!grantResult.allowed) {
+    if (
+      actor.actorType === "human" &&
+      (await ownerNeedsApprover(c.env, orgId, artifact.room_id, actor.actorId))
+    )
+      return c.json(
+        {
+          error: {
+            code: "MERGE_BLOCKED",
+            reasons: ["APPROVAL_REQUIRED", "NO_INDEPENDENT_APPROVER"],
+            message:
+              "Assign another active human member the room approver role, then ask them to approve this merge.",
+          },
+        },
+        409,
+      );
+    return blocked(c, ["APPROVAL_REQUIRED"]);
+  }
+
+  const normalizedHeadSha = diff.headSha.toLowerCase();
+  if (grantResult.consumedDecidedBy !== null) {
+    if (actor.actorType === "human" && hasReceiptToken) {
+      const stepUp = await verifyAndRedeemWebAuthnStepUpIfRequired(c.env, {
+        orgId,
+        userId: actor.actorId,
+        actionScope: "approve_merge",
+        targetId: artifactId,
+        payloadDigest: normalizedHeadSha,
+        receiptToken,
+      });
+      if (!stepUp.ok) {
+        return stepUpDenied(
+          c,
+          artifactId,
+          normalizedHeadSha,
+          stepUp.code,
+          stepUp.message,
+          stepUp.tx_digest_sha256,
+        );
+      }
+    } else if (await isWebAuthnMergePolicyEnabled(c.env, orgId)) {
+      const approverSteppedUp = await hasRedeemedWebAuthnMergeReceipt(c.env, {
+        orgId,
+        userId: grantResult.consumedDecidedBy,
+        targetId: artifactId,
+        payloadDigest: normalizedHeadSha,
+      });
+      if (!approverSteppedUp) {
+        return error(
+          c,
+          403,
+          "STEP_UP_WEBAUTHN_REQUIRED",
+          "Hardware-backed WebAuthn passkey step-up verification by a human approver is required for merge.",
+        );
+      }
+    }
+  } else if (actor.actorType === "employee") {
+    if (await isWebAuthnMergePolicyEnabled(c.env, orgId)) {
+      return error(
+        c,
+        403,
+        "STEP_UP_WEBAUTHN_REQUIRED",
+        "Hardware-backed WebAuthn passkey step-up verification by a human approver is required for merge.",
+      );
+    }
+  } else {
+    const stepUp = await verifyAndRedeemWebAuthnStepUpIfRequired(c.env, {
+      orgId,
+      userId: actor.actorId,
+      actionScope: "approve_merge",
+      targetId: artifactId,
+      payloadDigest: normalizedHeadSha,
+      receiptToken,
+    });
+    if (!stepUp.ok) {
+      return stepUpDenied(
+        c,
+        artifactId,
+        normalizedHeadSha,
+        stepUp.code,
+        stepUp.message,
+        stepUp.tx_digest_sha256,
+      );
+    }
+  }
+
   const now = new Date().toISOString();
   let reservationChanges: number;
   if (previousAttempt?.state === "pending") {
     const reservation = await c.env.DB.prepare(
       `UPDATE github_merge_attempts
        SET actor_type = ?, actor_id = ?, updated_at = ?
-       WHERE artifact_id = ? AND state = 'pending' AND head_sha = ? AND updated_at = ?`,
+       WHERE org_id = ? AND artifact_id = ? AND state = 'pending' AND head_sha = ? AND updated_at = ?`,
     )
       .bind(
         actor.actorType,
         actor.actorId,
         now,
+        orgId,
         artifactId,
         previousAttempt.head_sha,
         previousAttempt.updated_at,
@@ -263,9 +455,9 @@ async function approveAndMerge(
   }
   if (reservationChanges !== 1) {
     const current = await c.env.DB.prepare(
-      "SELECT state, head_sha, actor_type, actor_id FROM github_merge_attempts WHERE artifact_id = ?",
+      "SELECT state, head_sha, actor_type, actor_id FROM github_merge_attempts WHERE org_id = ? AND artifact_id = ?",
     )
-      .bind(artifactId)
+      .bind(orgId, artifactId)
       .first<{
         state: "pending" | "merged";
         head_sha: string;
@@ -286,26 +478,43 @@ async function approveAndMerge(
   }
 
   let mergeResponseFromGitHub: Response;
+  const [owner, name] = repo.split("/");
+  const client = githubClientFactory(c.env);
+  const prPath = `/repos/${encodeURIComponent(owner ?? "")}/${encodeURIComponent(name ?? "")}/pulls/${artifact.pr_number}`;
   try {
-    const [owner, name] = repo.split("/");
-    mergeResponseFromGitHub = await githubClientFactory(c.env).request(
-      artifact.installation_id,
-      `/repos/${encodeURIComponent(owner ?? "")}/${encodeURIComponent(name ?? "")}/pulls/${artifact.pr_number}/merge`,
-      {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ sha: diff.headSha, merge_method: "squash" }),
-      },
-    );
+    mergeResponseFromGitHub = await client.request(artifact.installation_id, `${prPath}/merge`, {
+      method: "PUT",
+      retry: false,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sha: diff.headSha, merge_method: "squash" }),
+    });
   } catch {
     // Keep the reservation: after a network error we cannot know whether GitHub merged.
     return blocked(c, ["MERGE_STATUS_UNCERTAIN"]);
   }
   if (!mergeResponseFromGitHub.ok) {
+    try {
+      const verifyPr = await client.request(artifact.installation_id, prPath);
+      if (!verifyPr.ok) {
+        return blocked(c, ["MERGE_STATUS_UNCERTAIN"]);
+      }
+      const prBody = (await verifyPr.json()) as { merged?: unknown; merge_commit_sha?: unknown };
+      if (prBody.merged === true) {
+        const result = await markMerged(c, artifact, diff.headSha, actor);
+        return mergeResponse(
+          c,
+          result,
+          false,
+          typeof prBody.merge_commit_sha === "string" ? prBody.merge_commit_sha : null,
+        );
+      }
+    } catch {
+      return blocked(c, ["MERGE_STATUS_UNCERTAIN"]);
+    }
     await c.env.DB.prepare(
-      "DELETE FROM github_merge_attempts WHERE artifact_id = ? AND state = 'pending'",
+      "DELETE FROM github_merge_attempts WHERE org_id = ? AND artifact_id = ? AND state = 'pending'",
     )
-      .bind(artifactId)
+      .bind(orgId, artifactId)
       .run();
     return blocked(c, ["GITHUB_REJECTED_MERGE"]);
   }
@@ -317,9 +526,9 @@ async function approveAndMerge(
   }
   if (mergeResult.merged !== true) {
     await c.env.DB.prepare(
-      "DELETE FROM github_merge_attempts WHERE artifact_id = ? AND state = 'pending'",
+      "DELETE FROM github_merge_attempts WHERE org_id = ? AND artifact_id = ? AND state = 'pending'",
     )
-      .bind(artifactId)
+      .bind(orgId, artifactId)
       .run();
     return blocked(c, ["GITHUB_REJECTED_MERGE"]);
   }
@@ -336,77 +545,44 @@ async function approveAndMerge(
 async function authorizeMergeActor(
   c: Ctx,
   orgId: string,
-  artifactId: string,
-  creatorId: string,
+  artifact: GitHubArtifactRow,
+  actor: Actor,
 ): Promise<{ actor: Actor } | { response: Response }> {
-  const principal = await resolveHttpPrincipal(
-    c.env,
-    orgId,
-    c.req.header("authorization"),
-    c.req.header("x-employee-id"),
-    "artifact.approve",
-  );
-  if (principal.decision === "ALLOW" && principal.actorType && principal.actorId) {
-    const authority = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
-      orgId,
-      actorType: principal.actorType,
-      actorId: principal.actorId,
-      action: "artifact.approve",
-      resourceType: "artifact",
-      resourceId: artifactId,
-      creatorId,
-    });
-    if (authority.decision === "ALLOW")
-      return { actor: { actorType: principal.actorType, actorId: principal.actorId } };
-    if (authority.reason !== "NO_PERMISSION") {
-      return {
-        response: error(
-          c,
-          authority.reason === "TENANT_BOUNDARY" ? 404 : 403,
-          authority.reason,
-          "Merge approval was rejected.",
-        ),
-      };
-    }
-  }
-
-  const actor = await authenticateActor(c, orgId);
-  if (!actor) {
-    return {
-      response: error(
-        c,
-        principal.reason === "SESSION_INVALID" ? 401 : 403,
-        principal.reason,
-        "A valid approval session is required.",
-      ),
-    };
-  }
-  const described = await c.env.ORGANIZATION.getByName(`org:${orgId}`).describeActor({
+  const authority = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
     orgId,
     actorType: actor.actorType,
     actorId: actor.actorId,
+    action: "artifact.approve",
+    resourceType: "artifact",
+    resourceId: artifact.artifact_id,
+    writeRoomId: artifact.room_id,
+    creatorId: artifact.creator_id,
   });
-  const manager =
-    described.decision === "ALLOW" &&
-    ((actor.actorType === "human" && described.owner) ||
-      (actor.actorType === "employee" && described.roles.includes("manager")));
-  if (!manager || actor.actorId === creatorId) {
+  if (authority.decision !== "ALLOW") {
     return {
       response: error(
         c,
-        403,
-        actor.actorId === creatorId ? "NO_SELF_APPROVAL" : "NO_PERMISSION",
+        authority.reason === "TENANT_BOUNDARY" ? 404 : 403,
+        authority.reason,
         "Merge approval was rejected.",
       ),
     };
   }
   const activeBlock = await c.env.DB.prepare(
     `SELECT 1 AS blocked FROM security_blocks b
-     WHERE b.org_id = ? AND b.resource_type = 'artifact' AND b.resource_id = ? AND b.state = 'active'
-       AND NOT EXISTS (SELECT 1 FROM security_overrides o WHERE o.org_id = b.org_id AND o.block_id = b.id)
+     WHERE b.org_id = ? AND b.state = 'active'
+       AND (
+         (b.resource_type = 'organization' AND b.resource_id = ?)
+         OR (b.resource_type = 'room' AND b.resource_id = ?)
+         OR (b.resource_type = 'task' AND b.resource_id = ?)
+         OR (b.resource_type = 'artifact' AND b.resource_id = ?)
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM security_overrides o WHERE o.org_id = b.org_id AND o.block_id = b.id
+       )
      LIMIT 1`,
   )
-    .bind(orgId, artifactId)
+    .bind(orgId, orgId, artifact.room_id, artifact.task_id ?? "", artifact.artifact_id)
     .first<{ blocked: number }>();
   if (activeBlock) {
     return {
@@ -416,28 +592,6 @@ async function authorizeMergeActor(
   return { actor };
 }
 
-async function authenticateActor(c: Ctx, orgId: string): Promise<Actor | null> {
-  const token = bearer(c.req.header("authorization"));
-  if (/^hum_[0-9a-f]{64}$/.test(token)) {
-    const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
-      orgId,
-      token,
-    });
-    return verified.decision === "ALLOW" && verified.userId
-      ? { actorType: "human", actorId: verified.userId }
-      : null;
-  }
-  const employeeId = c.req.header("x-employee-id") ?? "";
-  if (!isId(employeeId, "emp") || !/^[0-9a-f]{64}$/.test(token)) return null;
-  const verified = await c.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).verify({
-    orgId,
-    employeeId,
-    token,
-    scope: "",
-  });
-  return verified.decision === "ALLOW" ? { actorType: "employee", actorId: employeeId } : null;
-}
-
 async function markMerged(c: Ctx, artifact: GitHubArtifactRow, headSha: string, actor: Actor) {
   const now = new Date().toISOString();
   const results = await c.env.DB.batch([
@@ -445,8 +599,8 @@ async function markMerged(c: Ctx, artifact: GitHubArtifactRow, headSha: string, 
       `UPDATE artifact_github_state
        SET head_sha = ?, ci_state = 'success', review_state = 'merged', mergeable = 1,
            lease_check = 'ok', violation_paths_json = '{"paths":[],"total":0}', updated_at = ?
-       WHERE artifact_id = ?`,
-    ).bind(headSha, now, artifact.artifact_id),
+       WHERE org_id = ? AND artifact_id = ?`,
+    ).bind(headSha, now, artifact.org_id, artifact.artifact_id),
     c.env.DB.prepare(
       `INSERT INTO github_merge_attempts
          (artifact_id, org_id, task_id, repo_full_name, pr_number, head_sha, state,
@@ -578,23 +732,62 @@ function blocked(c: Ctx, reasons: string[]): Response {
   return c.json({ error: { code: "MERGE_BLOCKED", reasons } }, 409);
 }
 
-async function readBody(c: Ctx): Promise<{ head_sha: string } | null> {
-  const length = Number(c.req.header("content-length") ?? 0);
-  if (!Number.isFinite(length) || length > MAX_BODY) return null;
+function stepUpDenied(
+  c: Ctx,
+  artifactId: string,
+  payloadDigest: string,
+  code: string,
+  message: string,
+  txDigestSha256: string,
+): Response {
+  return c.json(
+    {
+      error: {
+        code,
+        message,
+        request_id: c.get("requestId"),
+      },
+      step_up: {
+        action_scope: "approve_merge",
+        target_id: artifactId,
+        payload_digest: payloadDigest,
+        tx_digest_sha256: txDigestSha256,
+      },
+    },
+    403,
+  );
+}
+
+async function readBody(
+  c: Ctx,
+): Promise<{ head_sha: string; step_up_receipt?: string | null } | null> {
+  const text = await limitedBody(c.req.raw, MAX_BODY);
+  if (text === null) return null;
   try {
-    const text = await c.req.text();
-    if (new TextEncoder().encode(text).byteLength > MAX_BODY) return null;
     const value: unknown = JSON.parse(text);
-    if (!isRecord(value) || Object.keys(value).length !== 1 || typeof value.head_sha !== "string")
+    if (!isRecord(value) || typeof value.head_sha !== "string") return null;
+    const keys = Object.keys(value);
+    if (
+      keys.length < 1 ||
+      keys.length > 2 ||
+      !keys.every((k) => k === "head_sha" || k === "step_up_receipt")
+    ) {
       return null;
-    return { head_sha: value.head_sha };
+    }
+    if (
+      value.step_up_receipt !== undefined &&
+      value.step_up_receipt !== null &&
+      typeof value.step_up_receipt !== "string"
+    ) {
+      return null;
+    }
+    return {
+      head_sha: value.head_sha,
+      step_up_receipt: typeof value.step_up_receipt === "string" ? value.step_up_receipt : null,
+    };
   } catch {
     return null;
   }
-}
-
-function bearer(header: string | undefined): string {
-  return header?.startsWith("Bearer ") ? header.slice(7) : "";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

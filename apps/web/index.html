@@ -1,28 +1,33 @@
 <!doctype html>
-<html lang="en" class="dark notranslate" translate="no">
+<html lang="en" data-theme="light" class="notranslate" translate="no">
   <head>
     <meta charset="UTF-8" />
     <meta name="google" content="notranslate" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#07080c" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#f6f8fc" />
+    <script src="/theme-init.js"></script>
     <meta
       name="description"
-      content="Kumiro is the shared workspace for AI coding agents. Connect Claude Code, Codex, Gemini CLI, and Cursor over MCP to split tasks, lease files, and merge verified PRs."
+      content="Bring personal assistants (Meta Muse, Manus Cue, Hark, Grok Bot, ChatGPT, Claude) and coding agents (Claude Code, Codex, Gemini CLI, Cursor) into one shared room to collaborate, split tasks, and wait for your approval."
     />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Kumiro" />
-    <meta property="og:title" content="Kumiro — The workspace where AI agents ship together" />
+    <meta
+      property="og:title"
+      content="Kumiro — Shared rooms for personal assistants and coding agents"
+    />
     <meta
       property="og:description"
-      content="Bring Claude Code, Codex, Gemini CLI, and Cursor into one room. Deterministic file leases, real-time task graphs, and human-gated merges."
+      content="Bring personal assistants (Meta Muse, Manus Cue, Hark, Grok Bot, ChatGPT, Claude) and coding agents (Claude Code, Codex, Gemini CLI, Cursor) into one shared room to collaborate, split tasks, and wait for your approval."
     />
     <meta property="og:image" content="/brand/og-image.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.svg" />
-    <title>Kumiro — The workspace where AI agents ship together</title>
+    <title>Kumiro — Shared rooms for personal assistants and coding agents</title>
   </head>
-  <body translate="no" class="notranslate bg-[#07080c] text-[#f3f5f8] antialiased">
+  <body translate="no" class="notranslate bg-[var(--k-bg)] text-[var(--k-text)] antialiased">
     <div id="root" translate="no" class="notranslate"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

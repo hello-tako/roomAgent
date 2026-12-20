@@ -2,6 +2,10 @@ import type { GovernanceResult } from "@ai-company/artifact";
 import { isId, isReviewResult } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { resolveHttpPrincipal } from "./http-principal";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { registerV9AbacSimulatorRoutes } from "./v9-abac-simulator";
+import { verifyLatestRoomEvalGateIfEnabled } from "./v9-otel-eval-gate";
+import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -20,6 +24,7 @@ export function registerGovernanceRoutes(app: App): void {
   app.post("/orgs/:orgId/artifacts/:artifactId/security-approvals", async (c) => {
     return submit(c, "security");
   });
+  registerV9AbacSimulatorRoutes(app);
 }
 
 async function submit(
@@ -50,6 +55,24 @@ async function submit(
   if (!parsed.ok) {
     return parsed.response;
   }
+  if (kind === "final" && isUltraFlagEnabled(c.env, "V9_OTEL_EVAL_GATE_ENABLED")) {
+    const artifactRow = await c.env.DB.prepare(
+      `SELECT room_id FROM artifacts WHERE org_id = ? AND id = ? LIMIT 1`,
+    )
+      .bind(orgId, artifactId)
+      .first<{ room_id: string | null }>();
+    if (artifactRow?.room_id) {
+      const gate = await verifyLatestRoomEvalGateIfEnabled(
+        c.env,
+        orgId,
+        artifactRow.room_id,
+        artifactId,
+      );
+      if (!gate.ok) {
+        return c.json(errorBody(requestId, gate.code, gate.message), 409);
+      }
+    }
+  }
   const stub = c.env.ARTIFACT.getByName(`artifacts:${orgId}`);
   const actor = {
     orgId,
@@ -65,6 +88,18 @@ async function submit(
       : kind === "final"
         ? await stub.finalize(actor)
         : await stub.securityApprove(actor);
+  if (result.decision === "ALLOW" && !result.duplicate) {
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId,
+      actorType: session.actorType,
+      actorId: session.actorId,
+      category: "task.approval",
+      action: `artifact.${kind}`,
+      targetType: "artifact",
+      targetId: artifactId,
+      metadata: { version: parsed.version, result: result.result },
+    });
+  }
   return governanceResponse(c, requestId, result);
 }
 
@@ -82,6 +117,7 @@ async function openSession(
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     scope,
+    c.req.raw,
   );
   if (principal.decision === "DENY" || !principal.actorType || !principal.actorId) {
     return {
@@ -182,7 +218,7 @@ function sessionStatus(reason: string): 401 | 403 | 404 {
   if (reason === "TENANT_BOUNDARY") {
     return 404;
   }
-  if (reason === "NO_SCOPE" || reason === "SUSPENDED_AGENT_DENY") {
+  if (reason === "NO_SCOPE" || reason === "SUSPENDED_AGENT_DENY" || reason === "CSRF_INVALID") {
     return 403;
   }
   return 401;

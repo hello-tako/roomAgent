@@ -1,17 +1,18 @@
-import { brandUrls, type BrandEnvironment } from "../../../packages/domain/src/brand";
+declare const __KUMIRO_ORIGINS__: { API_URL: string } | undefined;
 
-const configured: unknown = import.meta.env.VITE_BRAND_ENV;
-const env: BrandEnvironment =
-  configured === "prod-kumiro" || configured === "staging" || configured === "local"
-    ? configured
-    : import.meta.env.DEV
-      ? "local"
-      : "staging";
-const apiBase = brandUrls(env).API_URL;
+const apiBase = import.meta.env.PROD
+  ? (__KUMIRO_ORIGINS__ as { API_URL: string }).API_URL
+  : typeof __KUMIRO_ORIGINS__ !== "undefined"
+    ? __KUMIRO_ORIGINS__.API_URL
+    : "http://127.0.0.1:8787";
 export type Fetcher = typeof fetch;
 
 export class ApiError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly code?: string,
+    readonly serverMessage?: string,
+  ) {
     super("Operations request failed");
   }
   get denied() {
@@ -30,7 +31,29 @@ export function adminApi(request: Fetcher = fetch) {
       referrerPolicy: "no-referrer",
       headers: { Accept: "application/json", ...init.headers },
     });
-    if (!response.ok) throw new ApiError(response.status);
+    if (!response.ok) {
+      let code: string | undefined;
+      let serverMessage: string | undefined;
+      if (typeof response.text === "function") {
+        try {
+          const text = await response.text();
+          if (text) {
+            const parsed: unknown = JSON.parse(text);
+            if (isRow(parsed) && isRow(parsed.error)) {
+              if (typeof parsed.error.code === "string" && parsed.error.code.trim()) {
+                code = parsed.error.code.trim();
+              }
+              if (typeof parsed.error.message === "string" && parsed.error.message.trim()) {
+                serverMessage = parsed.error.message.trim();
+              }
+            }
+          }
+        } catch {
+          /* Non-JSON error bodies retain undefined code/serverMessage. */
+        }
+      }
+      throw new ApiError(response.status, code, serverMessage);
+    }
     return response;
   };
   return {
@@ -41,17 +64,42 @@ export function adminApi(request: Fetcher = fetch) {
     async get(route: string, signal?: AbortSignal): Promise<unknown> {
       return (await send(route, { signal })).json();
     },
-    async change(route: string, body: Record<string, unknown>, key: string) {
+    async change(route: string, body: Record<string, unknown>, key: string): Promise<unknown> {
       const r = await send(route, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-idempotency-key": key },
         body: JSON.stringify(body),
       });
-      if (
-        r.status !== 204 &&
-        !(r.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")
-      )
+      if (r.status === 204) return undefined;
+      if (!(r.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json"))
         throw new Error("Change not confirmed");
+      const text = await r.text();
+      return text ? (JSON.parse(text) as unknown) : undefined;
+    },
+    async patch(route: string, body: Record<string, unknown>, key?: string): Promise<unknown> {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (key) headers["x-idempotency-key"] = key;
+      const r = await send(route, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify(body),
+      });
+      if (r.status === 204) return undefined;
+      if (!(r.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json"))
+        throw new Error("Change not confirmed");
+      const text = await r.text();
+      return text ? (JSON.parse(text) as unknown) : undefined;
+    },
+    async remove(route: string, key: string): Promise<unknown> {
+      const r = await send(route, {
+        method: "DELETE",
+        headers: { "x-idempotency-key": key },
+      });
+      if (r.status === 204) return undefined;
+      if (!(r.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json"))
+        throw new Error("Change not confirmed");
+      const text = await r.text();
+      return text ? (JSON.parse(text) as unknown) : undefined;
     },
     async csv() {
       const response = await send("waitlist.csv", { headers: { Accept: "text/csv" } });

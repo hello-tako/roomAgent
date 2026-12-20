@@ -1,0 +1,44 @@
+{
+  "wave": "w2",
+  "viewports": [375, 390, 430, 768, 1280],
+  "a11y": {
+    "serious_or_critical": 0
+  },
+  "screenshots": [
+    {
+      "filename": "w2-runtime-375.png",
+      "viewport": 375,
+      "route": "/app/runtime",
+      "size_bytes": 98356,
+      "sha256": "76ad18eb4ef3e688b0295587871e4e263386118cad8c87d928a8e99c72fa057f"
+    },
+    {
+      "filename": "w2-runtime-390.png",
+      "viewport": 390,
+      "route": "/app/runtime",
+      "size_bytes": 98927,
+      "sha256": "ba32e39681560a32b0b405788b93115b30eeac30f739969aa1fbcee612c0f9bb"
+    },
+    {
+      "filename": "w2-runtime-430.png",
+      "viewport": 430,
+      "route": "/app/runtime",
+      "size_bytes": 99816,
+      "sha256": "935d730d84222962509198a19bce880c7b0af19083eb19c7b717565afa7edaa1"
+    },
+    {
+      "filename": "w2-runtime-768.png",
+      "viewport": 768,
+      "route": "/app/runtime",
+      "size_bytes": 92294,
+      "sha256": "76d001d18fa7b3396e882d78916428e536ab6d54c1dca2f541a4088c705b48d0"
+    },
+    {
+      "filename": "w2-runtime-1280.png",
+      "viewport": 1280,
+      "route": "/app/runtime",
+      "size_bytes": 121443,
+      "sha256": "f93ab48e64095e895e2d37366c2b8b241a70f6622d65ef39b1c9f7e13627867a"
+    }
+  ]
+}

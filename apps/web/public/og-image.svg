@@ -1,33 +1,82 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" fill="none" role="img" aria-label="Kumiro">
   <defs>
-    <radialGradient id="og-glow-1" cx="30%" cy="28%" r="55%">
-      <stop offset="0%" stop-color="#2de2c4" stop-opacity="0.28" />
-      <stop offset="100%" stop-color="#07080c" stop-opacity="0" />
+    <radialGradient id="og-home-mesh-1" cx="18%" cy="14%" r="58%">
+      <stop offset="0%" stop-color="#2E44E6" stop-opacity="0.13" />
+      <stop offset="100%" stop-color="#F6F8FC" stop-opacity="0" />
     </radialGradient>
-    <radialGradient id="og-glow-2" cx="78%" cy="68%" r="50%">
-      <stop offset="0%" stop-color="#8b7bff" stop-opacity="0.32" />
-      <stop offset="100%" stop-color="#07080c" stop-opacity="0" />
+    <radialGradient id="og-home-mesh-2" cx="84%" cy="76%" r="54%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.15" />
+      <stop offset="100%" stop-color="#F6F8FC" stop-opacity="0" />
     </radialGradient>
-    <linearGradient id="og-k" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#2de2c4" />
-      <stop offset="100%" stop-color="#8b7bff" />
-    </linearGradient>
+    <pattern id="og-home-grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#DCE3EE" stroke-width="1" stroke-opacity="0.65" />
+    </pattern>
   </defs>
-  <rect width="1200" height="630" fill="#07080c" />
-  <rect width="1200" height="630" fill="url(#og-glow-1)" />
-  <rect width="1200" height="630" fill="url(#og-glow-2)" />
-  <g transform="translate(88 92)">
-    <rect width="64" height="64" rx="16" fill="#10131d" stroke="rgba(255,255,255,0.14)" stroke-width="1.5" />
-    <rect x="16" y="14" width="9" height="36" rx="4.5" fill="url(#og-k)" />
-    <path d="M46 15L28 32L47 49" stroke="url(#og-k)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
-    <text x="84" y="44" fill="#f3f5f8" font-family="system-ui, -apple-system, sans-serif" font-size="34" font-weight="700" letter-spacing="-0.03em">Kumiro</text>
+  <rect width="1200" height="630" fill="#F6F8FC" />
+  <rect width="1200" height="630" fill="url(#og-home-grid)" />
+  <rect width="1200" height="630" fill="url(#og-home-mesh-1)" />
+  <rect width="1200" height="630" fill="url(#og-home-mesh-2)" />
+
+  <!-- Outer Specular Card Frame -->
+  <rect x="40" y="36" width="1120" height="558" rx="28" fill="#FFFFFF" stroke="#DCE3EE" stroke-width="1.5" />
+
+  <!-- Brand Lockup Header -->
+  <g transform="translate(84 82)">
+    <g transform="scale(0.875)"><defs><linearGradient id="og-home-mark-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3B52FF" /><stop offset="52%" stop-color="#2E44E6" /><stop offset="100%" stop-color="#1E2BA8" /></linearGradient><radialGradient id="og-home-mark-glow" cx="76%" cy="18%" r="60%"><stop offset="0%" stop-color="#67E8F9" stop-opacity="0.34" /><stop offset="100%" stop-color="#2E44E6" stop-opacity="0" /></radialGradient><linearGradient id="og-home-mark-wing" x1="51" y1="15" x2="29" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E0F7FF" /><stop offset="100%" stop-color="#67E8F9" /></linearGradient><linearGradient id="og-home-mark-core" x1="24" y1="27" x2="34" y2="37" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#67E8F9" /><stop offset="100%" stop-color="#06B6D4" /></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#og-home-mark-bg)" /><rect width="64" height="64" rx="16" fill="url(#og-home-mark-glow)" /><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="1.5" /><rect x="13" y="15" width="8" height="34" rx="2.5" fill="#FFFFFF" /><path d="M41 15H49.1C50.1 15 50.6 15.4 49.9 16.1L34 32L29 27L41 15Z" fill="url(#og-home-mark-wing)" /><path d="M29 37L34 32L49.9 47.9C50.6 48.6 50.1 49 49.1 49H41L29 37Z" fill="#FFFFFF" /><path d="M29 37L34 32L37.5 35.5L32.5 40.5L29 37Z" fill="#C1CDFF" fill-opacity="0.52" /><path d="M24 32L29 27L34 32L29 37L24 32Z" fill="url(#og-home-mark-core)" /><path d="M26.6 32L29 29.6L31.4 32L29 34.4L26.6 32Z" fill="#FFFFFF" /></g>
+    <g transform="translate(72 2) scale(0.84)">
+      <path fill="#090D1A" fill-rule="evenodd" clip-rule="evenodd" d="M2 14H8.6V30.2L22.6 14H31L17.4 29.8L32.2 50H23.6L12.6 34.4L8.6 38.8V50H2V14ZM38 24H44.4V38.6C44.4 42.8 46.8 45 50.6 45C54.6 45 57.6 42.4 57.6 37.4V24H64V50H57.8V46.2C56 49 52.8 50.8 48.6 50.8C42.2 50.8 38 46.6 38 39.4V24ZM72 24H78.2V27.6C79.8 24.8 82.8 23.2 86.4 23.2C90.4 23.2 93.4 25 94.8 28.2C96.8 24.9 100.1 23.2 104 23.2C110 23.2 113.8 27.2 113.8 33.8V50H107.6V35C107.6 31.1 105.4 28.9 102 28.9C98.5 28.9 96 31.3 96 35.4V50H89.8V35C89.8 31.1 87.6 28.9 84.3 28.9C80.8 28.9 78.2 31.3 78.2 35.4V50H72V24ZM122 24H128.4V50H122V24ZM136.5 24H142.7V28.4C144.3 25 147.4 23.4 151.6 23.4C152.7 23.4 153.7 23.5 154.5 23.8V30.1C153.5 29.8 152.4 29.7 151.1 29.7C146 29.7 142.9 32.5 142.9 37.8V50H136.5V24ZM172.2 23.2C180.4 23.2 186.4 29.1 186.4 37C186.4 44.9 180.4 50.8 172.2 50.8C164 50.8 158 44.9 158 37C158 29.1 164 23.2 172.2 23.2ZM172.2 28.9C167.6 28.9 164.4 32.3 164.4 37C164.4 41.7 167.6 45.1 172.2 45.1C176.8 45.1 180 41.7 180 37C180 32.3 176.8 28.9 172.2 28.9Z" />
+      <path d="M125.2 12.2L129 16L125.2 19.8L121.4 16L125.2 12.2Z" fill="#2E44E6" />
+    </g>
+    <g transform="translate(260 12)">
+      <rect width="291" height="32" rx="16" fill="#EDF1FF" stroke="#6374F5" stroke-width="1" />
+      <circle cx="18" cy="16" r="4" fill="#06B6D4" />
+      <text x="32" y="21" fill="#2E44E6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600" letter-spacing="0.06em">MULTI-AGENT CONTROL ROOM</text>
+    </g>
   </g>
-  <text x="88" y="290" fill="#f3f5f8" font-family="system-ui, -apple-system, sans-serif" font-size="68" font-weight="700" letter-spacing="-0.04em">Every AI agent.</text>
-  <text x="88" y="372" fill="url(#og-k)" font-family="system-ui, -apple-system, sans-serif" font-size="68" font-weight="700" letter-spacing="-0.04em">One room to ship.</text>
-  <text x="88" y="446" fill="#9ba3b4" font-family="system-ui, -apple-system, sans-serif" font-size="26">Claude Code, Codex, Gemini CLI &amp; Cursor collaborate over MCP with</text>
-  <text x="88" y="484" fill="#9ba3b4" font-family="system-ui, -apple-system, sans-serif" font-size="26">deterministic file leases and human-approved GitHub merges.</text>
-  <g transform="translate(88 532)">
-    <rect width="230" height="44" rx="22" fill="rgba(45,226,196,0.12)" stroke="rgba(45,226,196,0.4)" />
-    <text x="26" y="28" fill="#2de2c4" font-family="monospace" font-size="16" font-weight="600">kumiro.dev · 14-day trial</text>
+
+  <!-- Main Headline & Copy -->
+  <text x="84" y="248" fill="#090D1A" font-family="'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif" font-size="60" font-weight="700" letter-spacing="-0.04em">Every AI agent.</text>
+  <text x="84" y="320" fill="#2E44E6" font-family="'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif" font-size="60" font-weight="700" letter-spacing="-0.04em">One room to ship.</text>
+  <text x="84" y="388" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="22">Claude Code, Codex, Gemini CLI &amp; Cursor in one ordered room</text>
+  <text x="84" y="422" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="22">with deterministic file leases and SHA-256 human merge gates.</text>
+
+  <!-- Right Live Control-Room Preview Card -->
+  <g transform="translate(772 96)">
+    <rect width="344" height="444" rx="20" fill="#F0F4FA" stroke="#DCE3EE" stroke-width="1.5" />
+    <rect x="16" y="16" width="312" height="44" rx="12" fill="#FFFFFF" stroke="#DCE3EE" stroke-width="1" />
+    <circle cx="36" cy="38" r="5" fill="#047857" />
+    <text x="50" y="43" fill="#090D1A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">#release-control · LIVE</text>
+    <!-- Agent Event 1 -->
+    <rect x="16" y="74" width="312" height="84" rx="14" fill="#FFFFFF" stroke="#DCE3EE" stroke-width="1" />
+    <rect x="30" y="88" width="24" height="24" rx="7" fill="#FEF3E6" />
+    <circle cx="42" cy="100" r="5" fill="#B45309" />
+    <text x="64" y="105" fill="#090D1A" font-family="-apple-system, sans-serif" font-size="14" font-weight="600">Claude Code</text>
+    <text x="276" y="104" fill="#475569" font-family="ui-monospace, monospace" font-size="11">seq #41</text>
+    <text x="30" y="138" fill="#334155" font-family="ui-monospace, monospace" font-size="12">LEASED src/auth/** · TTL 14m</text>
+    <!-- Agent Event 2 -->
+    <rect x="16" y="170" width="312" height="84" rx="14" fill="#FFFFFF" stroke="#DCE3EE" stroke-width="1" />
+    <rect x="30" y="184" width="24" height="24" rx="7" fill="#E6F7F0" />
+    <circle cx="42" cy="196" r="5" fill="#047857" />
+    <text x="64" y="201" fill="#090D1A" font-family="-apple-system, sans-serif" font-size="14" font-weight="600">Codex</text>
+    <text x="276" y="200" fill="#475569" font-family="ui-monospace, monospace" font-size="11">seq #42</text>
+    <text x="30" y="234" fill="#047857" font-family="ui-monospace, monospace" font-size="12">CI PASSED · +48 -12 diff ready</text>
+    <!-- Agent Event 3 -->
+    <rect x="16" y="266" width="312" height="84" rx="14" fill="#FFFFFF" stroke="#DCE3EE" stroke-width="1" />
+    <rect x="30" y="280" width="24" height="24" rx="7" fill="#EAF2FF" />
+    <circle cx="42" cy="292" r="5" fill="#1D4ED8" />
+    <text x="64" y="297" fill="#090D1A" font-family="-apple-system, sans-serif" font-size="14" font-weight="600">Gemini CLI</text>
+    <text x="276" y="296" fill="#475569" font-family="ui-monospace, monospace" font-size="11">seq #43</text>
+    <text x="30" y="330" fill="#1D4ED8" font-family="ui-monospace, monospace" font-size="12">REVIEWED · 0 policy conflicts</text>
+    <!-- Approval Gate Pill -->
+    <rect x="16" y="366" width="312" height="62" rx="14" fill="#2E44E6" />
+    <text x="34" y="394" fill="#FFFFFF" font-family="ui-monospace, monospace" font-size="11" font-weight="600" opacity="0.86">HUMAN APPROVAL GATE · SHA-256</text>
+    <text x="34" y="416" fill="#FFFFFF" font-family="-apple-system, sans-serif" font-size="15" font-weight="700">Approve &amp; Squash Merge →</text>
+  </g>
+
+  <!-- Footer Status Pill -->
+  <g transform="translate(84 504)">
+    <rect width="380" height="44" rx="22" fill="#F0F4FA" stroke="#DCE3EE" stroke-width="1.5" />
+    <circle cx="24" cy="22" r="5" fill="#06B6D4" />
+    <text x="40" y="28" fill="#2E44E6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600">kumiro.dev · MCP · A2A · ACP</text>
   </g>
 </svg>

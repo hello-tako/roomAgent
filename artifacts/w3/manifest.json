@@ -1,0 +1,44 @@
+{
+  "wave": "w3",
+  "viewports": [375, 390, 430, 768, 1280],
+  "a11y": {
+    "serious_or_critical": 0
+  },
+  "screenshots": [
+    {
+      "filename": "w3-collab-375.png",
+      "viewport": 375,
+      "route": "/app/collab",
+      "size_bytes": 97190,
+      "sha256": "2663fc808f2b7d54196070d9fdcc14819941a779ed58f2348d59b6a21b7acaae"
+    },
+    {
+      "filename": "w3-collab-390.png",
+      "viewport": 390,
+      "route": "/app/collab",
+      "size_bytes": 92879,
+      "sha256": "2f0d1c728661f53cafaa2e4c618f4849b6f2310dcbf2b9b34699432f50619773"
+    },
+    {
+      "filename": "w3-collab-430.png",
+      "viewport": 430,
+      "route": "/app/collab",
+      "size_bytes": 93342,
+      "sha256": "aa31eebcacd6f2edcc25e0fae1eafa24594891784b0f7467da038931da079ab8"
+    },
+    {
+      "filename": "w3-collab-768.png",
+      "viewport": 768,
+      "route": "/app/collab",
+      "size_bytes": 96031,
+      "sha256": "bc93154d0ad1674f3147a6252b4de47b6ff55b627a2201c236ec6f4685a212d3"
+    },
+    {
+      "filename": "w3-collab-1280.png",
+      "viewport": 1280,
+      "route": "/app/collab",
+      "size_bytes": 133431,
+      "sha256": "2e03f0fec1659129c256a02685dff68403e781f22e7bc827c043214903699a15"
+    }
+  ]
+}

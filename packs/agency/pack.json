@@ -1,0 +1,78 @@
+{
+  "id": "agency",
+  "version": "1.0.0",
+  "name": "Client Agency Workspace",
+  "category": "agency",
+  "flag": "W4_PACK_AGENCY_ENABLED",
+  "summary": "Run multi-client creative campaigns with strict workspace isolation, shared content calendars, scoped client share links, and human-approved status reports.",
+  "room_template": {
+    "slug": "client-agency-workspace",
+    "default_name": "Agency Client Delivery",
+    "brief": "Keep each client's briefs, deliverables, and content calendar isolated per workspace. Generate read-only client share links for previews and require human sign-off before sending client reports.",
+    "default_view": "clients"
+  },
+  "suggested_roles": [
+    {
+      "role_id": "account_director",
+      "label": "Account & Scope Director",
+      "instructions": "Enforce strict tenant and client workspace boundaries, track deliverable milestones, and assemble weekly status summaries.",
+      "recommended_clients": ["claude-code", "browser"]
+    },
+    {
+      "role_id": "campaign_planner",
+      "label": "Content Calendar Planner",
+      "instructions": "Schedule campaign posts, channel deliverables, and asset deadlines inside the client content calendar without cross-client leakage.",
+      "recommended_clients": ["gemini-cli", "cursor"]
+    },
+    {
+      "role_id": "creative_reviewer",
+      "label": "Brand & Share-Link Reviewer",
+      "instructions": "Verify brand tone, scope exclusions, and read-only share-link permissions before submitting send_client_report for human approval.",
+      "recommended_clients": ["claude-code", "browser"]
+    }
+  ],
+  "tools": ["client_vault", "content_calendar", "share_link_gate", "asset_brief"],
+  "approval_gates": [
+    {
+      "step_id": "send_client_report",
+      "action_kind": "share_external",
+      "requires_human_approval": true
+    }
+  ],
+  "workflow_steps": [
+    {
+      "id": "verify_workspace_isolation",
+      "title": "Confirm Client Workspace Isolation & Brief",
+      "owner_role": "account_director",
+      "output_kind": "isolation_check",
+      "sample_output": "Workspace 'client-northwind-q3' isolated: 0 cross-client references, brand kit v2.1 attached."
+    },
+    {
+      "id": "schedule_content_calendar",
+      "title": "Populate Monthly Content Calendar",
+      "owner_role": "campaign_planner",
+      "output_kind": "calendar_schedule",
+      "sample_output": "Scheduled 12 campaign slots across blog, newsletter, and social with asset due dates."
+    },
+    {
+      "id": "prepare_share_link",
+      "title": "Generate Scoped Client Preview Link",
+      "owner_role": "creative_reviewer",
+      "output_kind": "share_preview",
+      "sample_output": "Created read-only preview bundle expiring in 7 days covering Q3 launch deliverables."
+    },
+    {
+      "id": "send_client_report",
+      "title": "Human Account Sign-Off to Send Client Report",
+      "owner_role": "account_director",
+      "output_kind": "approval_gate",
+      "sample_output": "Weekly report and scoped share link verified. Awaiting human approval on send_client_report."
+    }
+  ],
+  "docs_md": "# Client Agency Workspace\n\nStructured for agencies managing multiple client retainers concurrently.\n\n## Isolation & Delivery\n- **Workspace isolation**: `client_vault` ensures assets, prompts, and reports remain scoped to one client.\n- **Content calendar**: Track campaign cadence and review dates in the `clients` view.\n- **Client share gate**: `send_client_report` requires human sign-off before releasing external preview links or reports.",
+  "starter_prompts": [
+    "Set up an isolated client campaign brief and two-week content calendar for the upcoming product launch.",
+    "Audit all draft deliverables in this client workspace for brand compliance before generating a share link.",
+    "Compile this week's client progress report and queue send_client_report for human approval."
+  ]
+}

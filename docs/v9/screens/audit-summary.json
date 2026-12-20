@@ -1,0 +1,2124 @@
+{
+  "generatedAt": "2026-12-16T12:49:00.018Z",
+  "viewports": [375, 390, 430, 768, 1280, 1440],
+  "totalAudits": 162,
+  "totalScreenshots": 49,
+  "totalOverflowFailures": 0,
+  "totalDarkBgFailures": 0,
+  "totalAxeSeriousOrCritical": 0,
+  "failures": [],
+  "screenshots": [
+    {
+      "section": "Landing",
+      "slug": "landing-home",
+      "viewport": 375,
+      "filename": "landing-home-375.png",
+      "bytes": 155562,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Studio",
+      "slug": "console-room-studio",
+      "viewport": 375,
+      "filename": "console-room-studio-375.png",
+      "bytes": 79110,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-home",
+      "viewport": 390,
+      "filename": "landing-home-390.png",
+      "bytes": 162043,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-pricing",
+      "viewport": 390,
+      "filename": "landing-pricing-390.png",
+      "bytes": 92676,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-security",
+      "viewport": 390,
+      "filename": "landing-security-390.png",
+      "bytes": 128141,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-docs",
+      "viewport": 390,
+      "filename": "landing-docs-390.png",
+      "bytes": 116106,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Auth",
+      "slug": "console-login",
+      "viewport": 390,
+      "filename": "console-login-390.png",
+      "bytes": 99792,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Auth",
+      "slug": "console-onboarding",
+      "viewport": 390,
+      "filename": "console-onboarding-390.png",
+      "bytes": 63629,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Auth",
+      "slug": "console-mcp-consent",
+      "viewport": 390,
+      "filename": "console-mcp-consent-390.png",
+      "bytes": 106062,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Studio",
+      "slug": "console-room-studio",
+      "viewport": 390,
+      "filename": "console-room-studio-390.png",
+      "bytes": 82654,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-hub",
+      "viewport": 390,
+      "filename": "console-hub-390.png",
+      "bytes": 79739,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-packs",
+      "viewport": 390,
+      "filename": "console-packs-390.png",
+      "bytes": 71829,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-commercial",
+      "viewport": 390,
+      "filename": "console-commercial-390.png",
+      "bytes": 64531,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "System",
+      "slug": "system-offline",
+      "viewport": 390,
+      "filename": "system-offline-390.png",
+      "bytes": 89018,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Studio",
+      "slug": "console-v7-room",
+      "viewport": 390,
+      "filename": "console-v7-room-390.png",
+      "bytes": 92541,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Admin",
+      "slug": "admin-overview",
+      "viewport": 390,
+      "filename": "admin-overview-390.png",
+      "bytes": 97308,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-home",
+      "viewport": 430,
+      "filename": "landing-home-430.png",
+      "bytes": 174068,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Studio",
+      "slug": "console-room-studio",
+      "viewport": 430,
+      "filename": "console-room-studio-430.png",
+      "bytes": 88499,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-home",
+      "viewport": 768,
+      "filename": "landing-home-768.png",
+      "bytes": 266376,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Studio",
+      "slug": "console-room-studio",
+      "viewport": 768,
+      "filename": "console-room-studio-768.png",
+      "bytes": 106945,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-home",
+      "viewport": 1280,
+      "filename": "landing-home-1280.png",
+      "bytes": 283312,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Studio",
+      "slug": "console-room-studio",
+      "viewport": 1280,
+      "filename": "console-room-studio-1280.png",
+      "bytes": 179956,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-home",
+      "viewport": 1440,
+      "filename": "landing-home-1440.png",
+      "bytes": 346733,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-pricing",
+      "viewport": 1440,
+      "filename": "landing-pricing-1440.png",
+      "bytes": 216475,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-security",
+      "viewport": 1440,
+      "filename": "landing-security-1440.png",
+      "bytes": 288118,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-docs",
+      "viewport": 1440,
+      "filename": "landing-docs-1440.png",
+      "bytes": 201791,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-status",
+      "viewport": 1440,
+      "filename": "landing-status-1440.png",
+      "bytes": 225164,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-changelog",
+      "viewport": 1440,
+      "filename": "landing-changelog-1440.png",
+      "bytes": 208302,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-for-dev",
+      "viewport": 1440,
+      "filename": "landing-for-dev-1440.png",
+      "bytes": 234005,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-support",
+      "viewport": 1440,
+      "filename": "landing-support-1440.png",
+      "bytes": 96669,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Landing",
+      "slug": "landing-privacy",
+      "viewport": 1440,
+      "filename": "landing-privacy-1440.png",
+      "bytes": 199270,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "System",
+      "slug": "system-w8-email",
+      "viewport": 1440,
+      "filename": "system-w8-email-1440.png",
+      "bytes": 49404,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Auth",
+      "slug": "console-login",
+      "viewport": 1440,
+      "filename": "console-login-1440.png",
+      "bytes": 261788,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Auth",
+      "slug": "console-onboarding",
+      "viewport": 1440,
+      "filename": "console-onboarding-1440.png",
+      "bytes": 110945,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Auth",
+      "slug": "console-mcp-consent",
+      "viewport": 1440,
+      "filename": "console-mcp-consent-1440.png",
+      "bytes": 270809,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Studio",
+      "slug": "console-room-studio",
+      "viewport": 1440,
+      "filename": "console-room-studio-1440.png",
+      "bytes": 186674,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-hub",
+      "viewport": 1440,
+      "filename": "console-hub-1440.png",
+      "bytes": 176452,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-agents",
+      "viewport": 1440,
+      "filename": "console-agents-1440.png",
+      "bytes": 124453,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-integrations",
+      "viewport": 1440,
+      "filename": "console-integrations-1440.png",
+      "bytes": 145690,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-packs",
+      "viewport": 1440,
+      "filename": "console-packs-1440.png",
+      "bytes": 206319,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-marketplace",
+      "viewport": 1440,
+      "filename": "console-marketplace-1440.png",
+      "bytes": 128281,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-collab",
+      "viewport": 1440,
+      "filename": "console-collab-1440.png",
+      "bytes": 162004,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-commercial",
+      "viewport": 1440,
+      "filename": "console-commercial-1440.png",
+      "bytes": 170101,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-design-system",
+      "viewport": 1440,
+      "filename": "console-design-system-1440.png",
+      "bytes": 214018,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Console",
+      "slug": "console-cmdk",
+      "viewport": 1440,
+      "filename": "console-cmdk-1440.png",
+      "bytes": 204917,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "System",
+      "slug": "system-offline",
+      "viewport": 1440,
+      "filename": "system-offline-1440.png",
+      "bytes": 217236,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Studio",
+      "slug": "console-v7-room",
+      "viewport": 1440,
+      "filename": "console-v7-room-1440.png",
+      "bytes": 204625,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Admin",
+      "slug": "admin-overview",
+      "viewport": 1440,
+      "filename": "admin-overview-1440.png",
+      "bytes": 194596,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    },
+    {
+      "section": "Admin",
+      "slug": "admin-orgs",
+      "viewport": 1440,
+      "filename": "admin-orgs-1440.png",
+      "bytes": 113985,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "axeCount": 0
+    }
+  ],
+  "auditRows": [
+    {
+      "slug": "landing-home",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-pricing",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-security",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-docs",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-status",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-changelog",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-for-dev",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-support",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-privacy",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-w8-email",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-login",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-onboarding",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-mcp-consent",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-room-studio",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-hub",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-agents",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-integrations",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-packs",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-marketplace",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-collab",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-commercial",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-design-system",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-cmdk",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-offline",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-v7-room",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-overview",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-orgs",
+      "viewportWidth": 375,
+      "overflow": false,
+      "scrollWidth": 375,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-home",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-pricing",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-security",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-docs",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-status",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-changelog",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-for-dev",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-support",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-privacy",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-w8-email",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-login",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-onboarding",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-mcp-consent",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-room-studio",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-hub",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-agents",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-integrations",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-packs",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-marketplace",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-collab",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-commercial",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-design-system",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-cmdk",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-offline",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-v7-room",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-overview",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-orgs",
+      "viewportWidth": 390,
+      "overflow": false,
+      "scrollWidth": 390,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-home",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-pricing",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-security",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-docs",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-status",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-changelog",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-for-dev",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-support",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-privacy",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-w8-email",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-login",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-onboarding",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-mcp-consent",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-room-studio",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-hub",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-agents",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-integrations",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-packs",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-marketplace",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-collab",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-commercial",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-design-system",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-cmdk",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-offline",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-v7-room",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-overview",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-orgs",
+      "viewportWidth": 430,
+      "overflow": false,
+      "scrollWidth": 430,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-home",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-pricing",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-security",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-docs",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-status",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-changelog",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-for-dev",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-support",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-privacy",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-w8-email",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-login",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-onboarding",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-mcp-consent",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-room-studio",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-hub",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-agents",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-integrations",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-packs",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-marketplace",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-collab",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-commercial",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-design-system",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-cmdk",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-offline",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-v7-room",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-overview",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-orgs",
+      "viewportWidth": 768,
+      "overflow": false,
+      "scrollWidth": 768,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-home",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-pricing",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-security",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-docs",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-status",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-changelog",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-for-dev",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-support",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-privacy",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-w8-email",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-login",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-onboarding",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-mcp-consent",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-room-studio",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-hub",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-agents",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-integrations",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-packs",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-marketplace",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-collab",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-commercial",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-design-system",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-cmdk",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-offline",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-v7-room",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-overview",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-orgs",
+      "viewportWidth": 1280,
+      "overflow": false,
+      "scrollWidth": 1280,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-home",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-pricing",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-security",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-docs",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-status",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-changelog",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-for-dev",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-support",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "landing-privacy",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-w8-email",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-login",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-onboarding",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-mcp-consent",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-room-studio",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-hub",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-agents",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-integrations",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-packs",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-marketplace",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-collab",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-commercial",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-design-system",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-cmdk",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "system-offline",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "console-v7-room",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-overview",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    },
+    {
+      "slug": "admin-orgs",
+      "viewportWidth": 1440,
+      "overflow": false,
+      "scrollWidth": 1440,
+      "rgbAvg": 248.67,
+      "darkBg": false,
+      "offenders": [],
+      "axeSeriousOrCritical": []
+    }
+  ]
+}

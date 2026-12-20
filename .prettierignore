@@ -7,3 +7,6 @@ worker-configuration.d.ts
 .context/pr-review-loop/
 handoff/**/private/
 c1-operator/private/
+apps/web/test-results/
+apps/admin/test-results/
+artifacts/

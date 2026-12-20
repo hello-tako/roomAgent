@@ -1,1 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Kumiro"><rect width="64" height="64" rx="16" fill="#12112A"/><path d="M19 46V18m25 0L27 32l17 14" fill="none" stroke="#FFF4E6" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="49" cy="15" r="5" fill="#FFF4E6"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Kumiro">
+  <rect width="64" height="64" rx="16" fill="#090D1A" />
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5" />
+  <rect x="13" y="15" width="8" height="34" rx="2.5" fill="#FFFFFF" />
+  <path d="M41 15H49.1C50.1 15 50.6 15.4 49.9 16.1L34 32L29 27L41 15Z" fill="#FFFFFF" fill-opacity="0.78" />
+  <path d="M29 37L34 32L49.9 47.9C50.6 48.6 50.1 49 49.1 49H41L29 37Z" fill="#FFFFFF" />
+  <path d="M24 32L29 27L34 32L29 37L24 32Z" fill="#FFFFFF" />
+</svg>

@@ -1,7 +1,13 @@
+import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "./App";
-import ConsoleRoutes from "./console/ConsoleRoutes";
+import ConsoleRoutes, { StandaloneJoinPage } from "./console/ConsoleRoutes";
 import { CONSOLE_BASE } from "./shared/constants";
+import { preloadInitialLocale } from "./shared/i18n";
+
+export { preloadInitialLocale };
+
+const PublicReplayRoute = lazy(() => import("./replay/RoomReplayPage"));
 
 /**
  * Paths used before the console moved under /app (the billing provider's return URL is
@@ -33,6 +39,15 @@ export default function ConsoleApp() {
     <AppShell>
       <Routes>
         <Route path={`${CONSOLE_BASE}/*`} element={<ConsoleRoutes />} />
+        <Route path="/join" element={<StandaloneJoinPage />} />
+        <Route
+          path="/replay/:slug"
+          element={
+            <Suspense fallback={null}>
+              <PublicReplayRoute />
+            </Suspense>
+          }
+        />
         {LEGACY.map((p) => (
           <Route key={p} path={"/" + p} element={<Legacy />} />
         ))}

@@ -62,7 +62,7 @@ export function tokenizeCommandTemplate(template: string): string[] {
 export function buildAgentArgv(
   template: string | readonly string[],
   promptFilePath: string,
-): { command: string; args: string[] } {
+): { command: string; args: string[]; useStdin: boolean } {
   const rawTokens =
     typeof template === "string" ? tokenizeCommandTemplate(template) : [...template];
   if (rawTokens.length === 0) {
@@ -78,10 +78,6 @@ export function buildAgentArgv(
     return token;
   });
 
-  if (!replaced) {
-    resolved.push(promptFilePath);
-  }
-
   const command = resolved[0];
   if (!command) {
     throw new Error("Agent command executable cannot be empty.");
@@ -90,6 +86,7 @@ export function buildAgentArgv(
   return {
     command,
     args: resolved.slice(1),
+    useStdin: !replaced,
   };
 }
 
@@ -157,6 +154,9 @@ export interface RunAgentOptions {
   cwd: string;
   timeoutMs: number;
   logFilePath: string;
+  stdinContent?: string;
+  /** Optionally retain a bounded prefix of redacted stdout separately from the local log. */
+  stdoutLimit?: number;
   extraSecrets?: readonly string[];
   renewIntervalMs?: number;
   onRenewLease?: () => Promise<void>;
@@ -173,6 +173,8 @@ export interface RunAgentResult {
   timedOut: boolean;
   aborted: boolean;
   logFilePath: string;
+  stdout?: string;
+  hasStderr?: boolean;
 }
 
 export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgentResult> {
@@ -190,15 +192,34 @@ export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgen
     ...(options.envAllowlist ? { allowlist: options.envAllowlist } : {}),
   });
 
+  const hasStdin = options.stdinContent !== undefined;
   const child = spawn(options.command, [...options.args], {
     cwd: options.cwd,
     shell: false,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
     env: childEnv,
   });
+  if (hasStdin && child.stdin) {
+    child.stdin.end(options.stdinContent);
+  }
 
   const stdoutRedactor = createRedactingTransform(secrets);
   const stderrRedactor = createRedactingTransform(secrets);
+  const stdoutLimit = options.stdoutLimit ?? 0;
+  let stdout = "";
+  let hasStderr = false;
+  if (stdoutLimit > 0) {
+    // Keep the streams distinct for chat. Only the local log receives both streams.
+    child.stdout?.setEncoding("utf8");
+    stdoutRedactor.on("data", (chunk: Buffer) => {
+      if (stdout.length < stdoutLimit) {
+        stdout += chunk.toString("utf8").slice(0, stdoutLimit - stdout.length);
+      }
+    });
+    stderrRedactor.on("data", (chunk: Buffer) => {
+      if (!hasStderr && chunk.toString("utf8").trim()) hasStderr = true;
+    });
+  }
   child.stdout?.pipe(stdoutRedactor).pipe(logStream, { end: false });
   child.stderr?.pipe(stderrRedactor).pipe(logStream, { end: false });
 
@@ -279,6 +300,7 @@ export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgen
           timedOut,
           aborted,
           logFilePath: options.logFilePath,
+          ...(stdoutLimit > 0 ? { stdout, hasStderr } : {}),
         });
       });
     });

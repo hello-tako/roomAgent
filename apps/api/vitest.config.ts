@@ -22,6 +22,8 @@ export default defineConfig(async () => {
             // Enabled exclusively in this disposable Worker to test audited one-use RPC.
             PLATFORM_BREAK_GLASS: "enabled",
             LOCAL_PRODUCT_FIXTURE: "enabled",
+            // Enable V7 gateway routes in vitest; dedicated tests also verify V7_GATEWAY_ENABLED=0.
+            V7_GATEWAY_ENABLED: "1",
           },
         },
       }),
@@ -30,6 +32,15 @@ export default defineConfig(async () => {
       setupFiles: ["./test/apply-migrations.ts"],
       testTimeout: 30_000,
       hookTimeout: 30_000,
+      // Cloudflare's Miniflare test environment shares the Workflow engine
+      // across files. Running workflow-heavy files in parallel can reuse an
+      // instance id while another file is still tearing down, producing
+      // `instance.already_exists`, `Engine was never started`, and request
+      // cancellation errors. Keep the API suite deterministic and let each
+      // file finish its runtime teardown before the next file starts.
+      fileParallelism: false,
+      maxWorkers: 1,
+      minWorkers: 1,
     },
   };
 });

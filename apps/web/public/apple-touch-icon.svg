@@ -1,16 +1,3 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" fill="none">
-  <defs>
-    <linearGradient id="k-apple-bg" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#14192a" />
-      <stop offset="100%" stop-color="#07080c" />
-    </linearGradient>
-    <linearGradient id="k-apple-stroke" x1="36" y1="32" x2="148" y2="148" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2de2c4" />
-      <stop offset="100%" stop-color="#8b7bff" />
-    </linearGradient>
-  </defs>
-  <rect width="180" height="180" rx="40" fill="url(#k-apple-bg)" />
-  <rect x="44" y="38" width="24" height="104" rx="12" fill="url(#k-apple-stroke)" />
-  <path d="M128 40L76 90L132 140" stroke="url(#k-apple-stroke)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" />
-  <circle cx="132" cy="48" r="10" fill="#2de2c4" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" fill="none" role="img" aria-label="Kumiro">
+<g transform="scale(2.8125)"><defs><linearGradient id="km-apple-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3B52FF" /><stop offset="52%" stop-color="#2E44E6" /><stop offset="100%" stop-color="#1E2BA8" /></linearGradient><radialGradient id="km-apple-glow" cx="76%" cy="18%" r="60%"><stop offset="0%" stop-color="#67E8F9" stop-opacity="0.34" /><stop offset="100%" stop-color="#2E44E6" stop-opacity="0" /></radialGradient><linearGradient id="km-apple-wing" x1="51" y1="15" x2="29" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E0F7FF" /><stop offset="100%" stop-color="#67E8F9" /></linearGradient><linearGradient id="km-apple-core" x1="24" y1="27" x2="34" y2="37" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#67E8F9" /><stop offset="100%" stop-color="#06B6D4" /></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#km-apple-bg)" /><rect width="64" height="64" rx="16" fill="url(#km-apple-glow)" /><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="1.5" /><rect x="13" y="15" width="8" height="34" rx="2.5" fill="#FFFFFF" /><path d="M41 15H49.1C50.1 15 50.6 15.4 49.9 16.1L34 32L29 27L41 15Z" fill="url(#km-apple-wing)" /><path d="M29 37L34 32L49.9 47.9C50.6 48.6 50.1 49 49.1 49H41L29 37Z" fill="#FFFFFF" /><path d="M29 37L34 32L37.5 35.5L32.5 40.5L29 37Z" fill="#C1CDFF" fill-opacity="0.52" /><path d="M24 32L29 27L34 32L29 37L24 32Z" fill="url(#km-apple-core)" /><path d="M26.6 32L29 29.6L31.4 32L29 34.4L26.6 32Z" fill="#FFFFFF" /></g>
 </svg>

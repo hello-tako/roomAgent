@@ -1,254 +1,248 @@
-import {
-  Check,
-  Copy,
-  GitBranch,
-  Hash,
-  Lock,
-  Pause,
-  Play,
-  Plus,
-  Send,
-  Terminal,
-  UserPlus,
-  Workflow,
-} from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import {
-  applyRoomControl,
-  createTask,
-  getGraph,
-  getRoom,
-  issueAgentJoinCode,
-  listLeases,
-  listRoomEvents,
-  listTasks,
-  postRoomMessage,
-  type LeaseItem,
-  type RoomDetailResponse,
-  type RoomEvent,
-  type TaskListItem,
-} from "../api/kumiro";
-import {
-  AGENT_BRAND_LIST,
-  AGENT_BRANDS,
-  AgentBadgeAvatar,
-  AgentLogo,
-  resolveAgentBrandId,
-  type AgentBrandId,
-} from "../shared/agent-logos";
+import { ConfirmDialog } from "@ai-company/ui/ConfirmDialog";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { isFeatureDisabledError } from "../api/errors";
+import { applyRoomControl, errorText, postRoomMessage, type RoomEvent } from "../api/kumiro";
 import { CONSOLE_URL } from "../shared/constants";
-import { useI18n } from "../shared/i18n";
-import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
+import { EmptyState, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
+import { AgentManagementDrawer } from "./agents/AgentManagementDrawer";
+import { UniversalConnectAgentModal } from "./agents/UniversalConnectAgentModal";
+import { useRoomMode } from "./room-mode";
+import { RoomComposer, type RoomComposerProps } from "./room/RoomComposer";
+import { RoomHeader } from "./room/RoomHeader";
+import { RoomMessageList } from "./room/RoomMessageList";
+import { RoomRightStage } from "./room/RoomRightStage";
+import { CreateNoteModal, CreateTaskModal, RoomTaskDetailModal } from "./room/RoomTaskDetailModal";
+import { RoomThreadPanel } from "./room/RoomThreadPanel";
+import {
+  archiveRoom,
+  decidePendingMessage,
+  exportRoomData,
+  respondElicitation,
+  uploadInlineAttachment,
+} from "./room/room-api";
+import { useRoomCopy } from "./room/room-i18n";
+import { isAbortError, type RoomBoardTask } from "./room/room-utils";
+import { useRoomData } from "./room/useRoomData";
+import { useRoomLayout } from "./room/useRoomLayout";
 
-function formatTtl(expiresAt: string, nowMs: number): { label: string; urgent: boolean } {
-  const sec = Math.max(0, Math.floor((Date.parse(expiresAt) - nowMs) / 1000));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return {
-    label: `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`,
-    urgent: sec > 0 && sec < 180,
-  };
-}
-
-function eventTone(
-  type: string,
-): "accent" | "success" | "warning" | "danger" | "violet" | "neutral" {
-  if (type.includes("breaker") || type.includes("pause")) return "danger";
-  if (type.includes("ci.passed") || type.includes("merged")) return "success";
-  if (type.includes("lease")) return "accent";
-  if (type.includes("task")) return "violet";
-  return "neutral";
-}
+export { escapeTomlString } from "./room/room-utils";
 
 export function RoomPage() {
   const { roomId: paramRoomId } = useParams();
-  const { orgId, rooms, openNewRoomModal } = useConsole();
-  const { t } = useI18n();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { orgId, user, activeWorkspace, rooms, refreshRooms, openNewRoomModal } = useConsole();
   const { pushToast } = useToast();
+  const { t } = useRoomCopy();
   const navigate = useNavigate();
+  const { operatorMode, toggleRoomMode } = useRoomMode();
 
+  const currentUserId = user?.id ?? "";
+  const currentUserName = user?.display_name ?? "";
+  const role = (activeWorkspace?.role ?? "").toLowerCase();
   const activeRoomId = paramRoomId ?? rooms[0]?.id ?? "";
+  const data = useRoomData(orgId, activeRoomId, currentUserId, currentUserName);
+  const canModerate =
+    data.detail?.can_moderate === true ||
+    data.detail?.my_room_role === "owner" ||
+    data.detail?.my_room_role === "approver" ||
+    role === "owner" ||
+    role === "admin" ||
+    role === "manager";
 
-  const [detail, setDetail] = useState<RoomDetailResponse | null>(null);
-  const [events, setEvents] = useState<RoomEvent[]>([]);
-  const [tasks, setTasks] = useState<TaskListItem[]>([]);
-  const [leases, setLeases] = useState<LeaseItem[]>([]);
-  const [graph, setGraph] = useState<{
-    nodes: Array<{ id: string; key: string; title: string; state: string }>;
-    edges: Array<{ from: string; to: string }>;
-  }>({ nodes: [], edges: [] });
-
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [message, setMessage] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchFocusNonce, setSearchFocusNonce] = useState(0);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [activeThreadRoot, setActiveThreadRoot] = useState<RoomEvent | null>(null);
+  const [selectedTask, setSelectedTask] = useState<RoomBoardTask | null>(null);
+  const [createTaskState, setCreateTaskState] = useState({ open: false, title: "" });
+  const [createNoteState, setCreateNoteState] = useState({ open: false, body: "" });
+  const [confirmKind, setConfirmKind] = useState<"emergency" | "archive" | null>(null);
   const [sending, setSending] = useState(false);
-  const [rightTab, setRightTab] = useState<"tasks" | "dag" | "leases">("tasks");
-  const [mobileTab, setMobileTab] = useState<"timeline" | "agents" | "panel">("timeline");
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [artifactsVersion, setArtifactsVersion] = useState(0);
+  const activeRoomIdRef = useRef(activeRoomId);
+  activeRoomIdRef.current = activeRoomId;
+  const sendSeqRef = useRef(0);
 
-  const [inviteOpen, setInviteOpen] = useState(false);
-  const [inviteAgent, setInviteAgent] = useState<AgentBrandId>("claude");
-  const [joinCode, setJoinCode] = useState("");
-  const [joinError, setJoinError] = useState<string | null>(null);
-  const [copiedInvite, setCopiedInvite] = useState(false);
-
-  const timelineEndRef = useRef<HTMLDivElement>(null);
-
-  // Redirect /app/rooms to first room when available
-  useEffect(() => {
-    if (!paramRoomId && rooms[0]) {
-      void navigate(`${CONSOLE_URL}/rooms/${rooms[0].id}`, { replace: true });
-    }
-  }, [navigate, paramRoomId, rooms]);
-
-  // 1-second TTL ticker for leases
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+  const openSearchShortcut = useCallback(() => {
+    setSearchOpen(true);
+    setSearchFocusNonce((n) => n + 1);
   }, []);
 
-  const loadRoom = useCallback(async () => {
-    if (!orgId || !activeRoomId) return;
-    setLoading(true);
-    try {
-      const [roomRes, evRes, taskRes, leaseRes] = await Promise.all([
-        getRoom(orgId, activeRoomId),
-        listRoomEvents(orgId, activeRoomId, 0),
-        listTasks(orgId, { roomId: activeRoomId }),
-        listLeases(orgId, activeRoomId),
-      ]);
-      setDetail(roomRes);
-      setEvents(evRes.events);
-      setTasks(taskRes.items);
-      setLeases(leaseRes.leases);
-      const root = taskRes.items[0];
-      setGraph(
-        root
-          ? await getGraph(orgId, root.id).catch(() => ({ nodes: [], edges: [] }))
-          : { nodes: [], edges: [] },
-      );
-      document.title = `#${roomRes.room.name} · Kumiro Console`;
-      setLoadError(null);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : "Could not load this room.");
-    } finally {
-      setLoading(false);
+  const layout = useRoomLayout(searchParams, setSearchParams, openSearchShortcut);
+
+  useEffect(() => {
+    setActiveThreadRoot(null);
+    setSelectedTask(null);
+    setSelectedAgentId(null);
+    setConnectOpen(false);
+    sendSeqRef.current += 1;
+    setSending(false);
+  }, [activeRoomId]);
+
+  useEffect(() => {
+    if (!paramRoomId && rooms[0]) {
+      const qs = searchParams.toString();
+      void navigate(`${CONSOLE_URL}/rooms/${rooms[0].id}${qs ? `?${qs}` : ""}`, { replace: true });
     }
-  }, [activeRoomId, orgId]);
+  }, [navigate, paramRoomId, rooms, searchParams]);
 
-  useEffect(() => {
-    void loadRoom();
-  }, [loadRoom]);
-
-  // Near-real-time timeline: poll for events after the last seen sequence number.
-  const lastSeq = events.length ? (events[events.length - 1]?.seq ?? 0) : 0;
-  useEffect(() => {
-    if (!orgId || !activeRoomId || loading) return;
-    let stopped = false;
-    const id = window.setInterval(() => {
-      if (document.hidden) return;
-      void listRoomEvents(orgId, activeRoomId, lastSeq)
-        .then((res) => {
-          if (stopped || res.events.length === 0) return;
-          setEvents((prev) => {
-            const seen = new Set(prev.map((e) => e.id));
-            return [...prev, ...res.events.filter((e) => !seen.has(e.id))];
-          });
-        })
-        .catch(() => undefined);
-    }, 4000);
-    return () => {
-      stopped = true;
-      window.clearInterval(id);
-    };
-  }, [activeRoomId, orgId, lastSeq, loading]);
-
-  useEffect(() => {
-    timelineEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [events.length]);
-
-  const presenceMap = useMemo(() => {
-    const map = new Map<string, "online" | "working" | "idle" | "tripped">();
-    for (const p of detail?.presence ?? []) {
-      const st =
-        p.state === "working" || p.state === "online" || p.state === "tripped" ? p.state : "idle";
-      map.set(p.employee_id, st);
-    }
-    return map;
-  }, [detail]);
-
-  const handleSend = async (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = message.trim();
-    if (!trimmed || !orgId || !activeRoomId) return;
-    setSending(true);
-    try {
-      if (trimmed.startsWith("/task ")) {
-        const title = trimmed.slice(6).trim();
-        if (title) {
-          await createTask(orgId, {
-            title,
-            objective: title,
-            roomId: activeRoomId,
-            assigneeId: detail?.members[0]?.employee_id ?? null,
-          });
-          const refreshedTasks = await listTasks(orgId, { roomId: activeRoomId });
-          setTasks(refreshedTasks.items);
-          pushToast({ tone: "success", title: "Task created from slash command" });
+  const handleSend: RoomComposerProps["onSend"] = useCallback(
+    async (body, attachments, { signal, onAttachmentUploaded, onAttachmentFailed }) => {
+      if (!orgId || !activeRoomId || sending) return { ok: false };
+      const targetRoomId = activeRoomId;
+      const seq = ++sendSeqRef.current;
+      setSending(true);
+      let currentFile: string | null = null;
+      let currentAttId: string | null = null;
+      let uploadedAny = false;
+      try {
+        const refs: string[] = [];
+        for (const att of attachments) {
+          if (signal.aborted) return { ok: false, aborted: true };
+          if (att.uploadedReference) {
+            refs.push(att.uploadedReference);
+            continue;
+          }
+          currentFile = att.file.name;
+          currentAttId = att.id;
+          const uploaded = await uploadInlineAttachment(orgId, targetRoomId, att.file, signal);
+          onAttachmentUploaded(att.id, uploaded.referenceText);
+          refs.push(uploaded.referenceText);
+          uploadedAny = true;
+          currentFile = null;
+          currentAttId = null;
         }
+        if (signal.aborted || activeRoomIdRef.current !== targetRoomId) {
+          return { ok: false, aborted: true };
+        }
+        if (uploadedAny) setArtifactsVersion((v) => v + 1);
+        const finalBody = [body, ...refs].filter(Boolean).join("\n\n").trim();
+        if (!finalBody) return { ok: false };
+        const posted = await postRoomMessage(orgId, targetRoomId, finalBody);
+        if (activeRoomIdRef.current === targetRoomId) {
+          data.mergeIncomingEvents([posted.event]);
+        }
+        return { ok: true };
+      } catch (err: unknown) {
+        if (uploadedAny) setArtifactsVersion((v) => v + 1);
+        if (signal.aborted || isAbortError(err)) return { ok: false, aborted: true };
+        if (currentAttId) onAttachmentFailed(currentAttId);
+        const disabled = isFeatureDisabledError(err);
+        const msg = disabled
+          ? t("uploadUnavailable")
+          : currentFile
+            ? `${t("uploadFileFailedPrefix")} ${currentFile}: ${errorText(err, t("sendFailed"))}`
+            : errorText(err, t("sendFailed"));
+        pushToast({ tone: disabled ? "info" : "error", title: msg });
+        return { ok: false, error: msg };
+      } finally {
+        if (sendSeqRef.current === seq) setSending(false);
       }
-      await postRoomMessage(orgId, activeRoomId, trimmed);
-      const evRes = await listRoomEvents(orgId, activeRoomId, 0);
-      setEvents(evRes.events);
-      setMessage("");
-    } finally {
-      setSending(false);
-    }
-  };
+    },
+    [activeRoomId, data.mergeIncomingEvents, orgId, pushToast, sending, t],
+  );
 
-  const handleTogglePause = async () => {
-    if (!detail || !orgId) return;
-    const isPaused = detail.room.status === "paused";
-    await applyRoomControl(orgId, detail.room.id, isPaused ? "resume" : "pause");
-    pushToast({
-      tone: isPaused ? "success" : "warning",
-      title: isPaused ? "Room resumed" : "Room paused — agents halted",
-    });
-    await loadRoom();
-  };
-
-  const openInviteModal = async () => {
-    setInviteOpen(true);
-    setJoinCode("");
-    setJoinError(null);
-    if (!orgId || !detail?.members[0]) {
-      setJoinError("Add an agent to this room first (Agents → Issue join code).");
-      return;
-    }
+  const handleRoomControl = async (action: "pause" | "resume"): Promise<boolean> => {
+    if (!orgId || !activeRoomId || pauseBusy) return false;
+    setPauseBusy(true);
     try {
-      const res = await issueAgentJoinCode(orgId, detail.members[0].employee_id);
-      setJoinCode(res.code);
-    } catch {
-      setJoinError("Could not issue a join code. Check your role and try again.");
+      await applyRoomControl(orgId, activeRoomId, action);
+      pushToast({
+        tone: action === "resume" ? "success" : "warning",
+        title: action === "resume" ? t("roomResumedToast") : t("roomPausedToast"),
+      });
+      await data.refreshSidePanels();
+      return true;
+    } catch (err: unknown) {
+      pushToast({ tone: "error", title: errorText(err, t("sendFailed")) });
+      return false;
+    } finally {
+      setPauseBusy(false);
     }
   };
+
+  const handleArchive = async (): Promise<boolean> => {
+    if (!orgId || !activeRoomId || archiveBusy) return false;
+    setArchiveBusy(true);
+    try {
+      await archiveRoom(orgId, activeRoomId);
+      pushToast({ tone: "success", title: t("roomArchivedToast") });
+      await refreshRooms();
+      void navigate(`${CONSOLE_URL}/rooms`, { replace: true });
+      return true;
+    } catch (err: unknown) {
+      pushToast({ tone: "error", title: errorText(err, t("sendFailed")) });
+      return false;
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  const handleExport = async (format: "json" | "markdown") => {
+    if (!orgId || !activeRoomId || exportBusy) return;
+    setExportBusy(true);
+    try {
+      await exportRoomData(orgId, activeRoomId, format, data.detail?.room.name ?? activeRoomId);
+      pushToast({ tone: "success", title: t("roomExportedToast") });
+    } catch (err: unknown) {
+      pushToast({ tone: "error", title: errorText(err, t("sendFailed")) });
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleDecidePending = async (
+    id: string,
+    action: "approve" | "reject",
+    editedBody?: string,
+  ): Promise<boolean> => {
+    const targetRoomId = activeRoomId;
+    if (!orgId || !targetRoomId) return false;
+    try {
+      await decidePendingMessage(orgId, targetRoomId, id, action, editedBody);
+      if (activeRoomIdRef.current !== targetRoomId) return false;
+      data.removePendingApproval(id);
+      pushToast({
+        tone: "success",
+        title: action === "approve" ? t("pendingPublished") : t("pendingRejected"),
+      });
+      return true;
+    } catch (err: unknown) {
+      if (activeRoomIdRef.current !== targetRoomId) return false;
+      pushToast({ tone: "error", title: errorText(err, t("pendingActionFailed")) });
+      return false;
+    }
+  };
+
+  const roomOptions = useMemo(() => rooms.map((r) => ({ id: r.id, name: r.name })), [rooms]);
+
+  const activeThreadRecord = useMemo(
+    () =>
+      activeThreadRoot
+        ? (data.threads.find((tr) => tr.root_event_seq === activeThreadRoot.seq) ?? null)
+        : null,
+    [activeThreadRoot, data.threads],
+  );
 
   if (!activeRoomId) {
     return (
-      <div className="p-6">
+      <div className="flex h-full items-center justify-center p-6">
         <EmptyState
-          title="No rooms yet"
-          description="Create your first room to connect MCP agents and coordinate file leases."
+          title={t("noRoomsTitle")}
+          description={t("noRoomsDesc")}
           action={
             <button
               type="button"
               onClick={openNewRoomModal}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+              className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)]"
             >
-              <Plus className="h-4 w-4" />
-              New room
+              {t("createFirstRoom")}
             </button>
           }
         />
@@ -256,456 +250,274 @@ export function RoomPage() {
     );
   }
 
-  if (!loading && !detail && loadError) {
+  if (data.loading && !data.detail) {
     return (
-      <div className="p-6">
-        <EmptyState
-          title="This room could not be loaded"
-          description={loadError}
-          action={
-            <button
-              type="button"
-              onClick={() => void loadRoom()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
-            >
-              Retry
-            </button>
-          }
-        />
-      </div>
-    );
-  }
-
-  if (loading || !detail) {
-    return (
-      <div className="p-6">
+      <div className="p-6" aria-label={t("loadingRoom")}>
         <SkeletonRows rows={6} />
       </div>
     );
   }
 
-  const isPaused = detail.room.status === "paused";
-  const inviteSnippet = joinCode
-    ? AGENT_BRANDS[inviteAgent].mcpSnippet(joinCode, detail.room.name)
-    : (joinError ?? "Issuing a one-time join code…");
+  if (data.loadError || !data.detail) {
+    return (
+      <div className="flex h-full items-center justify-center p-6">
+        <EmptyState
+          title={t("roomLoadErrorTitle")}
+          description={data.loadError ?? ""}
+          action={
+            <button
+              type="button"
+              onClick={() => void data.loadRoom()}
+              className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+            >
+              {t("retry")}
+            </button>
+          }
+        />
+      </div>
+    );
+  }
+
+  const isPaused = data.detail.room.status === "paused";
+  const selectedAgentSummary = data.orgEmployees.find((e) => e.id === selectedAgentId);
 
   return (
-    <div className="flex h-[calc(100vh-3.5rem)] flex-col overflow-hidden">
-      {/* Room Sub-header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-2.5">
-        <div className="flex items-center gap-2.5">
-          <Hash className="h-4 w-4 text-[var(--k-accent)]" />
-          <h1 className="text-[15px] font-semibold text-[var(--k-text)]">{detail.room.name}</h1>
-          <Badge tone={isPaused ? "danger" : "success"}>
-            {isPaused ? "PAUSED" : "LIVE STREAM"}
-          </Badge>
-        </div>
+    <div className="flex h-[calc(100dvh-7rem-env(safe-area-inset-bottom))] flex-col overflow-hidden bg-[var(--k-bg)] md:h-[calc(100dvh-3.5rem)]">
+      <RoomHeader
+        roomName={data.detail.room.name}
+        isPaused={isPaused}
+        pauseBusy={pauseBusy}
+        exportBusy={exportBusy}
+        connectionStatus={layout.browserOffline ? "offline" : data.wsStatus}
+        members={data.detail.members}
+        presenceMap={data.presenceMap}
+        stageOpen={layout.stageOpen}
+        onReconnect={data.reconnectNow}
+        onSelectAgent={setSelectedAgentId}
+        onOpenMembers={() => layout.openStageTab("members")}
+        onAddAgent={() => setConnectOpen(true)}
+        onToggleDetails={layout.toggleDetails}
+        onExport={(fmt) => void handleExport(fmt)}
+        onRequestArchive={() => setConfirmKind("archive")}
+        onRequestEmergencyStop={() => setConfirmKind("emergency")}
+        onResumeRoom={() => void handleRoomControl("resume")}
+      />
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleTogglePause()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
-          >
-            {isPaused ? (
-              <Play className="h-3.5 w-3.5 text-[var(--k-success)]" />
-            ) : (
-              <Pause className="h-3.5 w-3.5 text-[var(--k-warning)]" />
-            )}
-            {isPaused ? "Resume room" : "Pause room"}
-          </button>
-          <button
-            type="button"
-            onClick={() => void openInviteModal()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
-          >
-            <UserPlus className="h-3.5 w-3.5" />
-            Invite agent
-          </button>
-        </div>
-      </div>
-
-      {/* Mobile Tab Bar (< lg) */}
-      <div className="grid grid-cols-3 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[12.5px] font-medium lg:hidden">
-        {(
-          [
-            ["timeline", "Timeline"],
-            ["agents", `${t.console.roomAgents} (${detail.members.length})`],
-            ["panel", `Tasks / Leases`],
-          ] as const
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => setMobileTab(key)}
-            className={`py-2.5 ${
-              mobileTab === key
-                ? "border-b-2 border-[var(--k-accent)] text-[var(--k-accent)]"
-                : "text-[var(--k-text-muted)]"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-
-      {/* 3-Column Desktop Layout */}
-      <div className="grid min-h-0 flex-1 lg:grid-cols-12">
-        {/* Left: Agents in Room */}
-        <aside
-          className={`min-h-0 overflow-y-auto border-r border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 p-3.5 lg:col-span-3 lg:block ${
-            mobileTab === "agents" ? "block" : "hidden"
-          }`}
-        >
-          <div className="mb-3 flex items-center justify-between">
-            <span className="font-mono text-[11px] tracking-wider text-[var(--k-text-muted)] uppercase">
-              {t.console.roomAgents}
-            </span>
-            <Badge tone="neutral">{detail.members.length}</Badge>
-          </div>
-          <div className="space-y-2">
-            {detail.members.map((m) => {
-              const brandId = resolveAgentBrandId(m.display_name);
-              const status = presenceMap.get(m.employee_id) ?? "idle";
-              return (
-                <div
-                  key={m.employee_id}
-                  onClick={() => setMessage((prev) => `${prev}@${m.display_name} `)}
-                  className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5 transition-colors hover:border-[var(--k-accent-border)]"
-                >
-                  <AgentBadgeAvatar brandId={brandId} size={32} status={status} />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium text-[var(--k-text)]">
-                      {m.display_name}
-                    </div>
-                    <div className="font-mono text-[10.5px] text-[var(--k-text-muted)] uppercase">
-                      {status}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </aside>
-
-        {/* Center: Live Timeline + Composer */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
         <section
-          className={`flex min-h-0 flex-col lg:col-span-5 lg:flex ${
-            mobileTab === "timeline" ? "flex" : "hidden"
-          }`}
+          aria-label={t("activityStreamLabel")}
+          className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--k-bg)]"
         >
-          <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-4">
-            {events.map((ev) => {
-              const isAgent = ev.actor_type === "agent";
-              const isSystem = ev.actor_type === "system";
-              const brandId = resolveAgentBrandId(ev.actor_name ?? ev.actor_id);
-              return (
-                <div
-                  key={ev.id}
-                  className={`rounded-2xl border p-3.5 ${
-                    isSystem
-                      ? "border-[var(--k-border)] bg-[var(--k-bg-elevated)]"
-                      : "border-[var(--k-border)] bg-[var(--k-surface)]"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                      {isAgent ? (
-                        <AgentBadgeAvatar brandId={brandId} size={22} />
-                      ) : (
-                        <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--k-violet-soft)] font-mono text-[10px] font-semibold text-[var(--k-violet)]">
-                          {isSystem ? "SY" : "WO"}
-                        </span>
-                      )}
-                      <span className="min-w-0 text-[13px] font-semibold break-all text-[var(--k-text)]">
-                        {ev.actor_name ?? ev.actor_id}
-                      </span>
-                      <Badge tone={eventTone(ev.type)}>{ev.type}</Badge>
-                    </div>
-                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                      {ev.created_at && !Number.isNaN(Date.parse(ev.created_at))
-                        ? new Date(ev.created_at).toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })
-                        : `#${ev.seq}`}
-                    </span>
-                  </div>
-                  {ev.body && (
-                    <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
-                      {ev.body}
-                    </p>
-                  )}
-                </div>
-              );
-            })}
-            <div ref={timelineEndRef} />
-          </div>
-
-          {/* Composer */}
-          <form
-            onSubmit={(e) => void handleSend(e)}
-            className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3"
-          >
-            <div className="mb-2 flex flex-wrap gap-1.5">
-              {detail.members.slice(0, 3).map((m) => (
-                <button
-                  key={m.employee_id}
-                  type="button"
-                  onClick={() => setMessage((prev) => `${prev}@${m.display_name} `)}
-                  className="rounded-md border border-[var(--k-border)] bg-[var(--k-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--k-text-muted)] hover:text-[var(--k-accent)]"
-                >
-                  @{m.display_name.split(" · ")[0]}
-                </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => setMessage("/task ")}
-                className="rounded-md border border-[var(--k-border)] bg-[var(--k-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--k-violet)]"
-              >
-                /task
-              </button>
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                placeholder={t.console.composerPlaceholder}
-                className="min-w-0 flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-              />
-              <button
-                type="submit"
-                disabled={sending || !message.trim()}
-                className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{t.console.send}</span>
-              </button>
-            </div>
-          </form>
+          <RoomMessageList
+            key={`list-${activeRoomId}`}
+            orgId={orgId}
+            roomId={activeRoomId}
+            events={data.events}
+            liveActivities={data.liveActivities}
+            pendingApprovals={data.pendingApprovals}
+            canModerate={canModerate}
+            currentUserId={currentUserId}
+            memberNames={data.memberNames}
+            operatorMode={operatorMode}
+            onToggleRoomMode={toggleRoomMode}
+            hasMore={data.hasMore}
+            loadingMore={data.loadingMore}
+            onLoadMore={data.handleLoadMore}
+            reactionsBySeq={data.reactionsBySeq}
+            onToggleReaction={data.handleToggleReaction}
+            threadCountBySeq={data.threadCountBySeq}
+            onOpenThread={setActiveThreadRoot}
+            readReceipts={data.readReceipts}
+            onReadToBottom={data.handleReadToBottom}
+            typingActors={data.typingActors}
+            elicitationAnswers={data.elicitationAnswers}
+            onRespondElicitation={async (input) => {
+              await respondElicitation(orgId, activeRoomId, input);
+            }}
+            onDecidePending={handleDecidePending}
+            onInspectTasks={() => layout.openStageTab("tasks")}
+            onInspectCode={() => layout.openStageTab(data.fourthTab === "code" ? "code" : "tasks")}
+            onClearActivities={data.clearLiveActivities}
+            searchOpen={searchOpen}
+            onSearchOpenChange={setSearchOpen}
+            searchFocusNonce={searchFocusNonce}
+          />
+          <RoomComposer
+            key={activeRoomId}
+            isPaused={isPaused}
+            sending={sending}
+            operatorMode={operatorMode}
+            roomAgentCount={data.detail.members.length}
+            onlineAgentCount={data.onlineAgentCount}
+            mentionRoster={data.mentionRoster}
+            onSend={handleSend}
+            onOpenCreateTask={(title = "") => setCreateTaskState({ open: true, title })}
+            onOpenCreateNote={(body = "") => setCreateNoteState({ open: true, body })}
+            onTyping={(isTyping) => data.sendTyping?.(isTyping)}
+            onValidationError={(msg) => pushToast({ tone: "warning", title: msg })}
+          />
         </section>
 
-        {/* Right: Tasks Kanban / DAG / Leases */}
-        <aside
-          className={`flex min-h-0 flex-col border-l border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 lg:col-span-4 lg:flex ${
-            mobileTab === "panel" ? "flex" : "hidden"
-          }`}
-        >
-          <div className="flex items-center gap-1 border-b border-[var(--k-border)] p-2">
-            {(
-              [
-                ["tasks", `${t.console.roomTasks} (${tasks.length})`],
-                ["dag", "DAG"],
-                ["leases", `${t.console.roomLeases} (${leases.length})`],
-              ] as const
-            ).map(([tabKey, label]) => (
-              <button
-                key={tabKey}
-                type="button"
-                onClick={() => setRightTab(tabKey)}
-                className={`flex-1 rounded-lg py-1.5 text-[12px] font-medium ${
-                  rightTab === tabKey
-                    ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                    : "text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
-            {rightTab === "tasks" && (
-              <div className="space-y-2.5">
-                {tasks.length === 0 ? (
-                  <EmptyState
-                    title="No tasks in this room"
-                    description="Type /task in the composer or create a task in the Tasks tab."
-                  />
-                ) : (
-                  tasks.map((task) => (
-                    <div
-                      key={task.id}
-                      onClick={() => void navigate(`${CONSOLE_URL}/tasks`)}
-                      className="cursor-pointer rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 hover:border-[var(--k-accent-border)]"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
-                          {task.id}
-                        </span>
-                        <Badge
-                          tone={
-                            task.state === "COMPLETED"
-                              ? "success"
-                              : task.state === "AWAITING_APPROVAL"
-                                ? "warning"
-                                : task.state === "IN_PROGRESS"
-                                  ? "accent"
-                                  : "neutral"
-                          }
-                        >
-                          {task.state}
-                        </Badge>
-                      </div>
-                      <div className="mt-1.5 text-[13px] font-medium text-[var(--k-text)]">
-                        {task.title}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
-
-            {rightTab === "dag" && (
-              <div className="space-y-3">
-                <div className="flex items-center gap-2 text-[12px] text-[var(--k-text-muted)]">
-                  <Workflow className="h-4 w-4 text-[var(--k-violet)]" />
-                  Live dependency graph ({graph.nodes.length} nodes · {graph.edges.length} edges)
-                </div>
-                <div className="space-y-2">
-                  {graph.nodes.map((node) => {
-                    const deps = graph.edges.filter((e) => e.to === node.id).map((e) => e.from);
-                    return (
-                      <div
-                        key={node.id}
-                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3"
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="font-mono text-[11.5px] font-semibold text-[var(--k-accent)]">
-                            {node.key}
-                          </span>
-                          <Badge tone={node.state === "COMPLETED" ? "success" : "violet"}>
-                            {node.state}
-                          </Badge>
-                        </div>
-                        <div className="mt-1 text-[12.5px] text-[var(--k-text)]">{node.title}</div>
-                        {deps.length > 0 && (
-                          <div className="mt-2 font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                            Depends on: {deps.join(", ")}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {rightTab === "leases" && (
-              <div className="space-y-2.5">
-                {leases.length === 0 ? (
-                  <EmptyState
-                    title="No active file leases"
-                    description="When an agent locks files for editing, TTL leases appear here in real time."
-                  />
-                ) : (
-                  leases.map((lease) => {
-                    const ttl = formatTtl(lease.expires_at, nowMs);
-                    const brand = resolveAgentBrandId(lease.employee_name);
-                    return (
-                      <div
-                        key={lease.lease_id}
-                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <AgentBadgeAvatar brandId={brand} size={24} status="working" />
-                            <span className="text-[12.5px] font-semibold text-[var(--k-text)]">
-                              {lease.employee_name}
-                            </span>
-                          </div>
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                              ttl.urgent
-                                ? "bg-[var(--k-warning-soft)] text-[var(--k-warning)]"
-                                : "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                            }`}
-                          >
-                            <Lock className="h-3 w-3" />
-                            {ttl.label}
-                          </span>
-                        </div>
-                        <div className="mt-2 flex items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
-                          <GitBranch className="h-3 w-3" />
-                          {lease.repo} · {lease.task_id}
-                        </div>
-                        <div className="mt-2 space-y-1">
-                          {lease.paths.map((p) => (
-                            <div
-                              key={p}
-                              className="truncate rounded-lg bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)]"
-                            >
-                              {p}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
-          </div>
-        </aside>
+        <RoomRightStage
+          orgId={orgId}
+          roomId={activeRoomId}
+          open={layout.stageOpen}
+          tier={layout.tier}
+          width={layout.stageWidth}
+          activeTab={layout.stageTab}
+          fourthTab={data.fourthTab}
+          tasks={data.tasks}
+          leases={data.leases}
+          events={data.events}
+          memoryNotes={data.memoryNotes}
+          memoryDisabled={data.memoryDisabled}
+          detail={data.detail}
+          orgEmployees={data.orgEmployees}
+          presenceMap={data.presenceMap}
+          memberNames={data.memberNames}
+          currentUser={{ id: currentUserId, displayName: currentUserName }}
+          artifactsVersion={artifactsVersion}
+          onSelectTab={layout.openStageTab}
+          onClose={layout.closeDetails}
+          onStartResize={layout.startStageResize}
+          onResizeKeyDown={layout.handleResizeKeyDown}
+          onSelectTask={setSelectedTask}
+          onNewTask={() => setCreateTaskState({ open: true, title: "" })}
+          onAddNote={() => setCreateNoteState({ open: true, body: "" })}
+          onSelectAgent={setSelectedAgentId}
+          onAddAgent={() => setConnectOpen(true)}
+          onRefreshMembers={() => void data.refreshSidePanels()}
+        />
       </div>
 
-      {/* Invite Agent Modal */}
-      <Modal
-        open={inviteOpen}
-        onClose={() => setInviteOpen(false)}
-        title={`Invite an agent to #${detail.room.name}`}
-        subtitle="Pick your MCP tool and run this short-lived join command."
-        maxWidth="max-w-xl"
-      >
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {AGENT_BRAND_LIST.slice(0, 4).map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              onClick={() => setInviteAgent(a.id)}
-              className={`flex flex-col items-center gap-1.5 rounded-xl border p-3 text-center ${
-                inviteAgent === a.id
-                  ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
-                  : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
-              }`}
-            >
-              <span style={{ color: a.accent }}>
-                <AgentLogo id={a.id} size={20} />
-              </span>
-              <span className="text-[12px] font-medium">{a.name}</span>
-            </button>
-          ))}
-        </div>
+      <RoomThreadPanel
+        orgId={orgId}
+        roomId={activeRoomId}
+        rootEvent={activeThreadRoot}
+        existingThread={activeThreadRecord}
+        compact={layout.tier === "compact"}
+        isPaused={isPaused}
+        memberNames={data.memberNames}
+        incomingReply={data.incomingThreadReply}
+        onClose={() => setActiveThreadRoot(null)}
+        onThreadUpdated={(updated) =>
+          data.setThreads((prev) =>
+            prev.some((tr) => tr.id === updated.id)
+              ? prev.map((tr) =>
+                  tr.id === updated.id
+                    ? {
+                        ...updated,
+                        message_count: Math.max(tr.message_count, updated.message_count),
+                      }
+                    : tr,
+                )
+              : [...prev, updated],
+          )
+        }
+      />
 
-        <div className="mt-4 rounded-xl border border-[var(--k-border-strong)] bg-[#05060a] p-4">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="flex items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
-              <Terminal className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-              Code: <strong className="text-[var(--k-accent)]">{joinCode}</strong>
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(inviteSnippet);
-                setCopiedInvite(true);
-                window.setTimeout(() => setCopiedInvite(false), 1500);
-              }}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)]"
-            >
-              {copiedInvite ? (
-                <Check className="h-3 w-3 text-[var(--k-success)]" />
-              ) : (
-                <Copy className="h-3 w-3" />
-              )}
-              {copiedInvite ? "Copied" : "Copy"}
-            </button>
-          </div>
-          <pre className="m-0 overflow-x-auto font-mono text-[12px] leading-relaxed text-[var(--k-accent)]">
-            <code>{inviteSnippet}</code>
-          </pre>
-        </div>
-      </Modal>
+      <RoomTaskDetailModal
+        orgId={orgId}
+        task={selectedTask}
+        currentUserId={currentUserId}
+        memberNames={data.memberNames}
+        incomingComment={data.incomingTaskComment}
+        onClose={() => setSelectedTask(null)}
+        onTaskUpdated={() => void data.refreshSidePanels()}
+      />
+
+      <CreateTaskModal
+        open={createTaskState.open}
+        orgId={orgId}
+        roomId={activeRoomId}
+        initialTitle={createTaskState.title}
+        members={data.detail.members}
+        onClose={() => setCreateTaskState({ open: false, title: "" })}
+        onCreated={() => void data.refreshSidePanels()}
+      />
+
+      <CreateNoteModal
+        open={createNoteState.open}
+        orgId={orgId}
+        roomId={activeRoomId}
+        initialBody={createNoteState.body}
+        onClose={() => setCreateNoteState({ open: false, body: "" })}
+        onSaved={() => void data.refreshSidePanels()}
+      />
+
+      <UniversalConnectAgentModal
+        key={activeRoomId}
+        open={connectOpen}
+        orgId={orgId}
+        roomId={activeRoomId}
+        roomName={data.detail.room.name}
+        rooms={roomOptions}
+        onClose={() => {
+          setConnectOpen(false);
+          void data.refreshSidePanels();
+        }}
+        onAgentConnected={() => void data.loadRoom()}
+      />
+
+      <AgentManagementDrawer
+        open={selectedAgentId !== null}
+        orgId={orgId}
+        employeeId={selectedAgentId}
+        rooms={roomOptions}
+        currentRoomId={activeRoomId}
+        initialSummary={selectedAgentSummary}
+        hasActiveSession={Boolean(
+          selectedAgentId && data.presenceMap.get(selectedAgentId)?.state === "online",
+        )}
+        onClose={() => setSelectedAgentId(null)}
+        onUpdated={() => void data.loadRoom()}
+        onDeleted={() => {
+          setSelectedAgentId(null);
+          void data.loadRoom();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "emergency"}
+        tone="danger"
+        title={t("emergencyStopTitle")}
+        description={t("emergencyStopDesc")}
+        confirmLabel={t("emergencyStopConfirm")}
+        cancelLabel={t("cancel")}
+        busy={pauseBusy}
+        onCancel={() => {
+          if (!pauseBusy) setConfirmKind(null);
+        }}
+        onConfirm={async () => {
+          try {
+            const ok = await handleRoomControl("pause");
+            if (ok) setConfirmKind(null);
+          } catch {
+            // Keep dialog open on error.
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "archive"}
+        tone="danger"
+        title={t("archiveTitle")}
+        description={t("archiveDesc")}
+        confirmLabel={t("archiveConfirm")}
+        cancelLabel={t("cancel")}
+        busy={archiveBusy}
+        onCancel={() => {
+          if (!archiveBusy) setConfirmKind(null);
+        }}
+        onConfirm={async () => {
+          try {
+            const ok = await handleArchive();
+            if (ok) setConfirmKind(null);
+          } catch {
+            // Keep dialog open on error.
+          }
+        }}
+      />
     </div>
   );
 }

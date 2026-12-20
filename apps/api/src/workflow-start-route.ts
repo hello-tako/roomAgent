@@ -87,6 +87,7 @@ async function start(c: StartContext): Promise<Response> {
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     START_SCOPE,
+    c.req.raw,
   );
   if (principal.decision === "DENY" || !principal.actorType || !principal.actorId) {
     return fail(c, { status: sessionStatus(principal.reason), code: principal.reason });
@@ -465,6 +466,7 @@ async function resolve(c: StartContext): Promise<Response> {
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     "workflow.approve",
+    c.req.raw,
   );
   if (principal.decision === "DENY" || !principal.actorType || !principal.actorId) {
     return fail(c, { status: sessionStatus(principal.reason), code: principal.reason });
@@ -719,7 +721,8 @@ async function readBody(c: StartContext): Promise<{ artifactId: string; version:
 
 function sessionStatus(reason: string): 401 | 403 | 404 {
   if (reason === "TENANT_BOUNDARY") return 404;
-  if (reason === "NO_SCOPE" || reason === "SUSPENDED_AGENT_DENY") return 403;
+  if (reason === "NO_SCOPE" || reason === "SUSPENDED_AGENT_DENY" || reason === "CSRF_INVALID")
+    return 403;
   return 401;
 }
 

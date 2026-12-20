@@ -116,6 +116,83 @@ class MigrationTests(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE name = 'human_sessions'"
             ).fetchone())
 
+    def test_0049_normalizes_only_unfinished_dependencies_on_a_copy(self):
+        with database() as source, database() as copy:
+            apply(source, [m for m in MIGRATIONS if m.name[:4] <= '0010'])
+            populate_0010(source)
+            apply(source, [m for m in MIGRATIONS if '0010' < m.name[:4] < '0049'])
+            def add(name, state, parent=TASK_ID):
+                source.execute("""INSERT INTO tasks
+                    (id,org_id,title,objective,state,creator_type,creator_id,assignee_id,room_id,
+                     handoff_count,human_review_required,pause_reason,version,created_at,updated_at)
+                    SELECT ?,org_id,title,objective,?,creator_type,creator_id,'emp_existing',room_id,
+                           0,0,NULL,3,created_at,updated_at FROM tasks WHERE id=?""", (name, state, TASK_ID))
+                if parent:
+                    source.execute("INSERT INTO task_dependencies VALUES ('org_existing',?,?)", (name, parent))
+            add('placeholder-failed', 'FAILED', None)
+            add('placeholder-done', 'COMPLETED', None)
+            add('placeholder-waived', 'QUEUED', 'placeholder-failed')
+            source.execute("""INSERT INTO task_dependency_waivers VALUES
+                ('org_existing','placeholder-waived','placeholder-failed')""")
+            add('placeholder-ready', 'QUEUED', 'placeholder-done')
+            add('placeholder-failure', 'CREATED', 'placeholder-failed')
+            for state in ('CREATED', 'QUEUED', 'DELIVERED', 'ACKNOWLEDGED', 'PAUSED', 'CANCELLED', 'COMPLETED'):
+                add('placeholder-' + state, state)
+            source.commit()
+            source.backup(copy)
+            upgrade = [m for m in MIGRATIONS if m.name[:4] == '0049']
+            self.assertEqual(len(upgrade), 1)
+            apply(copy, upgrade)
+            apply(copy, upgrade)
+            def rows(db):
+                return {r[0]: r[1:] for r in db.execute('SELECT id,state,pause_reason,assignee_id,version FROM tasks')}
+            original = rows(source)
+            expected = dict(original)
+            for state in ('CREATED', 'QUEUED', 'DELIVERED', 'ACKNOWLEDGED'):
+                expected['placeholder-' + state] = ('BLOCKED', 'DEPENDENCY_PENDING', 'emp_existing', 3)
+            expected['placeholder-failure'] = ('BLOCKED', 'UPSTREAM_FAILED', 'emp_existing', 3)
+            self.assertEqual(rows(copy), expected)
+            self.assertEqual(rows(source), original)
+            for table in ('task_dependencies', 'task_dependency_waivers'):
+                self.assertEqual(source.execute(f'SELECT * FROM {table}').fetchall(),
+                                 copy.execute(f'SELECT * FROM {table}').fetchall())
+            self.assertEqual(copy.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_0048_imports_only_explicit_policy_settings_and_real_role_history(self):
+        with database() as db:
+            apply(db, [m for m in MIGRATIONS if m.name[:4] <= '0010'])
+            populate_0010(db)
+            apply(db, [m for m in MIGRATIONS if '0010' < m.name[:4] < '0048'])
+            for room in ('placeholder-member', 'placeholder-removed', 'placeholder-outbound'):
+                db.execute("""INSERT INTO rooms(id,org_id,name,status,created_at)
+                    VALUES (?,'org_existing',?,'active','2026-10-08')""", (room, room))
+            db.execute("""INSERT INTO room_roles VALUES
+                ('org_existing','placeholder-member','human','placeholder-user','member')""")
+            self.assertEqual(db.execute('SELECT room_id FROM room_approval_policy').fetchall(),
+                             [('placeholder-member',)])
+            db.executemany("""INSERT INTO room_activity(org_id,room_id,actor_id,action,subject)
+                VALUES ('org_existing',?,'placeholder-owner',?,?)""", [
+                ('placeholder-member', 'approval.policy.outbound', 'true'),
+                ('placeholder-member', 'approval.policy.outbound', 'false'),
+                ('placeholder-outbound', 'approval.policy.outbound', 'false'),
+                ('placeholder-outbound', 'approval.policy.outbound', 'true'),
+                ('placeholder-removed', 'approval.policy.enabled', 'placeholder-removed'),
+                ('placeholder-removed', 'role.member', 'placeholder-user'),
+                ('placeholder-removed', 'role.removed', 'placeholder-user'),
+                ('room_existing', 'approval.policy.enabled', 'room_existing'),
+                ('room_existing', 'role.removed', 'placeholder-absent'),
+            ])
+            apply(db, [m for m in MIGRATIONS if m.name[:4] == '0048'])
+            db.execute('DELETE FROM room_activity')
+            self.assertEqual(db.execute("""SELECT room_id,enabled,had_roles,require_outbound_approval
+                FROM room_approval_policy ORDER BY room_id""").fetchall(), [
+                ('placeholder-member', 0, 1, 0),
+                ('placeholder-outbound', 0, 0, 1),
+                ('placeholder-removed', 1, 1, 0),
+                ('room_existing', 1, 0, 0),
+            ])
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
     def test_upgrade_preserves_existing_data(self):
         with database() as db:
             historical = [m for m in MIGRATIONS if int(m.name[:4]) <= 10]
@@ -460,6 +537,1841 @@ class WorkflowHoldPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.IntegrityError, "IDENTITY_IMMUTABLE"):
             self.db.execute("UPDATE human_identities SET subject = 'sub-b'")
         self.db.execute("UPDATE human_identities SET status = 'disabled'")
+
+
+class W1PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w1_migrations_preserve_tasks_rooms_billing_and_immutable_audit(self):
+        with database() as db:
+            pre_w1 = [m for m in MIGRATIONS if int(m.name[:4]) <= 49]
+            w1 = [m for m in MIGRATIONS if 50 <= int(m.name[:4]) <= 59]
+            self.assertEqual(len(w1), 10)
+            historical = [m for m in pre_w1 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w1 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_1', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w1)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO org_immutable_audit_logs VALUES "
+                "('aud_1', 'org_existing', 1, '0000', '1111', 'human', 'usr_existing', 'auth.login', 'login', NULL, NULL, '{}', NULL, '2026-12-16T00:00:00Z')"
+            )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "IMMUTABLE_AUDIT_LOG"):
+                db.execute("UPDATE org_immutable_audit_logs SET action = 'tamper' WHERE id = 'aud_1'")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "IMMUTABLE_AUDIT_LOG"):
+                db.execute("DELETE FROM org_immutable_audit_logs WHERE id = 'aud_1'")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class W2PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w2_migrations_preserve_tasks_rooms_billing_and_enforce_w2_constraints(self):
+        with database() as db:
+            pre_w2 = [m for m in MIGRATIONS if int(m.name[:4]) <= 59]
+            w2 = [m for m in MIGRATIONS if 60 <= int(m.name[:4]) <= 69]
+            self.assertEqual(len(w2), 10)
+            historical = [m for m in pre_w2 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w2 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w2', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO room_memory "
+                "(id, org_id, room_id, kind, body, created_by, created_at, command_key) "
+                "VALUES ('mem_w2_1', 'org_existing', 'room_existing', 'fact', 'API target v2', 'usr_existing', 'now', 'k1')"
+            )
+            apply(db, w2)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO agent_directory_profiles VALUES "
+                "('adp_1', 'org_existing', 'claude-architect', 'Claude Architect', 'anthropic', 'claude', 'mcp_oauth', '[\"code\"]', '[\"mcp\"]', 3, 'active', NULL, 'usr_existing', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO room_memory_tags VALUES ('org_existing', 'room_existing', 'mem_w2_1', 'architecture', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO risky_action_approvals "
+                    "(id, org_id, room_id, action_kind, target, requested_by_type, requested_by_id, expires_at, created_at) "
+                    "VALUES ('raa_bad', 'org_existing', 'room_existing', 'invalid_kind', 'pr/1', 'human', 'usr_existing', 'later', 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class W3PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w3_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w3 = [m for m in MIGRATIONS if int(m.name[:4]) <= 69]
+            w3 = [m for m in MIGRATIONS if 70 <= int(m.name[:4]) <= 79]
+            self.assertEqual(len(w3), 10)
+            historical = [m for m in pre_w3 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w3 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w3', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w3)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO w3_collab_documents VALUES "
+                "('doc_w3_1', 'org_existing', 'room_existing', 'Spec', 'AQ==', 'AA==', 'hello', 1, 'human', 'usr_existing', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO w3_rich_artifacts VALUES "
+                "('art_w3_1', 'org_existing', 'room_existing', 'doc', 'Launch Spec', 'doc_w3_1', '{}', NULL, NULL, NULL, NULL, NULL, 'draft', 1, 'human', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w3_rich_artifacts VALUES "
+                    "('art_w3_bad', 'org_existing', 'room_existing', 'invalid_kind', 'Bad', NULL, '{}', NULL, NULL, NULL, NULL, NULL, 'draft', 1, 'human', 'usr_existing', 'now', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w3_artifact_reviews VALUES "
+                    "('rev_bad', 'art_w3_1', 'org_existing', 'room_existing', 0, 'approve', 'in_review', 'approved', 'human', 'usr_existing', NULL, 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class W4PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w4_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w4 = [m for m in MIGRATIONS if int(m.name[:4]) <= 79]
+            w4 = [m for m in MIGRATIONS if 80 <= int(m.name[:4]) <= 89]
+            self.assertEqual(len(w4), 10)
+            historical = [m for m in pre_w4 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w4 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w4', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w4)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO w4_pack_installations VALUES "
+                "('pin_w4_1', 'org_existing', 'room_existing', 'dev', '1.0.0', 'builtin', '{}', 'usr_existing', 'active', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO w4_commerce_products VALUES "
+                "('prd_w4_1', 'org_existing', 'room_existing', 'SKU-1', 'Widget', 'en', 'Desc', 1200, 'USD', NULL, 'shopify', 'pending_approval', NULL, NULL, NULL, 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w4_commerce_products VALUES "
+                    "('prd_w4_bad', 'org_existing', 'room_existing', 'SKU-2', 'Bad', 'fr', 'Desc', 100, 'USD', NULL, 'shopify', 'draft', NULL, NULL, NULL, 'now', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w4_research_sources VALUES "
+                    "('src_bad', 'org_existing', 'room_existing', 'claim_1', 'Bad URL', 'javascript:alert(1)', 'x', 'unverified', NULL, NULL, 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class W5PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w5_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w5 = [m for m in MIGRATIONS if int(m.name[:4]) <= 89]
+            w5 = [m for m in MIGRATIONS if 90 <= int(m.name[:4]) <= 99]
+            self.assertEqual(len(w5), 10)
+            historical = [m for m in pre_w5 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w5 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w5', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w5)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO w5_chat_connectors VALUES "
+                "('cc_w5_1', 'org_existing', 'room_existing', 'emp_existing', 'slack', 'C12345', 'enc:v1:mock', '****', 'allowlist', '[\"U999\"]', 'active', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w5_tool_connectors VALUES "
+                    "('tc_w5_bad', 'org_existing', 'room_existing', 'figma', 'read_write', 'fig-1', 'enc:v1:mock', '****', '{}', 'active', 'usr_existing', 'now', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w5_marketplace_listings VALUES "
+                    "('ml_w5_1', 'org_existing', 'usr_existing', 'slug-w5', 'pack', 'Pack', 'Summary', '1.0.0', '{}', 'pending', NULL, NULL, 0, 0, 0, 0, 0, 'now', 'now')"
+                )
+                db.execute(
+                    "INSERT INTO w5_marketplace_reviews VALUES "
+                    "('mr_bad', 'ml_w5_1', 'org_existing', 'usr_existing', 6, 'too high', 'now', 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class W7PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w7_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w7 = [m for m in MIGRATIONS if int(m.name[:4]) <= 99]
+            w7 = [m for m in MIGRATIONS if 100 <= int(m.name[:4]) <= 109]
+            self.assertEqual(len(w7), 10)
+            historical = [m for m in pre_w7 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w7 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w7', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w7)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO w7_usage_meters VALUES "
+                "('org_existing', '2026-12', 42, 7, 12.5, 4096, 2, 1, 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w7_org_role_bindings VALUES "
+                    "('rb_bad', 'org_existing', 'usr_existing', 'superadmin', '[]', 'usr_existing', 'active', 'now', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w7_referral_codes VALUES ('REFW7', 'org_existing', 'usr_existing', 'referral', 'active', 'now')"
+                )
+                db.execute(
+                    "INSERT INTO w7_referral_attributions VALUES ('att_bad', 'REFW7', 'org_existing', 'paid', 'note', 'auto_paid', 'now', 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class W8PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w8_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w8 = [m for m in MIGRATIONS if int(m.name[:4]) <= 109]
+            w8 = [m for m in MIGRATIONS if 110 <= int(m.name[:4]) <= 115]
+            self.assertEqual(len(w8), 6)
+            historical = [m for m in pre_w8 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w8 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w8', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO human_cookie_sessions "
+                "(session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at) "
+                "VALUES ('cses_legacy_plain_1234', 'org_existing', 'usr_existing', 'csrf_h', NULL, '2026-12-01T00:00:00.000Z', NULL)"
+            )
+            hashed_cookie = "a" * 64
+            db.execute(
+                "INSERT INTO human_cookie_sessions "
+                "(session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at) "
+                "VALUES (?, 'org_existing', 'usr_existing', 'csrf_h', NULL, '2026-12-01T00:00:00.000Z', NULL)",
+                (hashed_cookie,),
+            )
+            db.execute(
+                "INSERT INTO w7_billing_invoices VALUES "
+                "('inv_legacy_fake', 'org_existing', 'dinv_fabricated_01', 'pro', 'monthly', 1, 800, 'USD', 'paid', 'activate', NULL, NULL, 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')"
+            )
+            db.execute(
+                "INSERT INTO w7_billing_invoices VALUES "
+                "('inv_real_pay', 'org_existing', 'pay_real_dodo_01', 'pro', 'monthly', 1, 800, 'USD', 'paid', 'activate', NULL, NULL, 0, '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z')"
+            )
+            apply(db, w8)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            self.assertEqual(
+                db.execute("SELECT session_id FROM human_cookie_sessions").fetchall(),
+                [(hashed_cookie,)],
+            )
+            self.assertEqual(
+                db.execute("SELECT dodo_invoice_id FROM w7_billing_invoices WHERE id = 'inv_legacy_fake'").fetchone(),
+                (None,),
+            )
+            self.assertEqual(
+                db.execute("SELECT dodo_invoice_id FROM w7_billing_invoices WHERE id = 'inv_real_pay'").fetchone(),
+                ("pay_real_dodo_01",),
+            )
+            db.execute(
+                "INSERT INTO w7_billing_invoices VALUES "
+                "('inv_null_2', 'org_existing', NULL, 'pro', 'monthly', 1, 800, 'USD', 'paid', 'renew', NULL, NULL, 0, '2026-12-03T00:00:00.000Z', '2026-12-03T00:00:00.000Z')"
+            )
+            db.execute(
+                "INSERT INTO org_privacy_policies "
+                "(org_id, message_retention_days, audit_retention_days, updated_at) "
+                "VALUES ('org_existing', 365, 30, '2026-12-16T00:00:00.000Z')"
+            )
+            db.execute(
+                "INSERT INTO org_immutable_audit_logs VALUES "
+                "('aud_old', 'org_existing', 1, 'GENESIS', 'h1', 'human', 'usr_existing', 'auth.login', 'login', NULL, NULL, '{}', NULL, '2020-01-01T00:00:00.000Z')"
+            )
+            db.execute(
+                "INSERT INTO org_immutable_audit_logs VALUES "
+                "('aud_recent', 'org_existing', 2, 'h1', 'h2', 'human', 'usr_existing', 'auth.login', 'login', NULL, NULL, '{}', NULL, '2099-01-01T00:00:00.000Z')"
+            )
+            db.execute("DELETE FROM org_immutable_audit_logs WHERE id = 'aud_old'")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "IMMUTABLE_AUDIT_LOG"):
+                db.execute("DELETE FROM org_immutable_audit_logs WHERE id = 'aud_recent'")
+            db.execute(
+                "INSERT INTO w8_status_components VALUES ('cmp_api', 'api-gateway', 'API Gateway', 'Cổng API', 'API ゲートウェイ', 'operational', 1, 'now')"
+            )
+            db.execute(
+                "INSERT INTO w8_changelog_entries VALUES ('chg_1', 'w8-launch', 'v8.0.0', 'docs', 'Docs Hub', 'Tài liệu', 'ドキュメント', 'Summary EN', 'Summary VI', 'Summary JA', 86, '2026-12-16T00:00:00Z', 'now')"
+            )
+            db.execute(
+                "INSERT INTO w8_system_email_outbox VALUES ('eml_1', 'org_existing', 'welcome', 'vi', 'hash_abc', 'dry_run', 'webhook_bridge', 'mail.kumiro.example', 'Welcome', 'Text', '<p>HTML</p>', 'idem_w8_1', NULL, 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w8_system_email_outbox VALUES ('eml_bad', 'org_existing', 'unknown_tpl', 'vi', 'hash_abc', 'dry_run', 'webhook_bridge', 'mail.kumiro.example', 'Subj', 'Text', '<p>HTML</p>', 'idem_w8_2', NULL, 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class V9PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_v9_migrations_preserve_prior_data_and_enforce_constraints(self):
+        v9 = [m for m in MIGRATIONS if 116 <= int(m.name[:4]) <= 120]
+        self.assertEqual(len(v9), 5)
+        for migration in v9:
+            first_line = migration.read_text().splitlines()[0].strip()
+            self.assertTrue(
+                first_line.startswith("-- Rollback:"),
+                f"{migration.name} must begin with a '-- Rollback:' header",
+            )
+
+        with database() as db:
+            pre_v9 = [m for m in MIGRATIONS if int(m.name[:4]) <= 115]
+            historical = [m for m in pre_v9 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_v9 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+
+            db.execute(
+                "INSERT INTO organizations VALUES "
+                "('org_second', 'Second organization', 'active', 'usr_existing', '2026-10-08', '2026-10-08')"
+            )
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_v9', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO w3_collab_documents VALUES "
+                "('doc_v9_pre', 'org_existing', 'room_existing', 'Pre-V9 Spec', 'AQ==', 'AA==', 'hello', 1, 'human', 'usr_existing', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO mcp_oauth_clients "
+                "(client_id, client_name, client_type, redirect_uris_json, grant_types_json, is_dcr, created_at) "
+                "VALUES ('cli_v9_1', 'IDE Client', 'public', '[\"cursor://callback\"]', '[\"authorization_code\"]', 0, 'now')"
+            )
+            db.execute(
+                "INSERT INTO mcp_oauth_grants "
+                "(id, grant_kind, client_id, org_id, actor_type, actor_id, code_hash, scopes_json, status, expires_at, created_at) "
+                "VALUES ('grt_v9_1', 'auth_code', 'cli_v9_1', 'org_existing', 'human', 'usr_existing', 'hash_code_v9_1', '[\"room.read\"]', 'pending', '2027-01-01T00:00:00Z', 'now')"
+            )
+            db.execute(
+                "INSERT INTO risky_action_approvals "
+                "(id, org_id, room_id, action_kind, target, requested_by_type, requested_by_id, status, expires_at, created_at) "
+                "VALUES ('rap_v9_1', 'org_existing', 'room_existing', 'external_send', 'webhook/1', 'employee', 'emp_existing', 'approved', '2027-01-01T00:00:00Z', 'now')"
+            )
+
+            apply(db, v9)
+
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            self.assertEqual(
+                db.execute(
+                    "SELECT r2_snapshot_key, yjs_byte_length, yjs_sha256 FROM w3_collab_documents WHERE id = 'doc_v9_pre'"
+                ).fetchone(),
+                (None, 0, None),
+            )
+
+            # 0118: mcp_oauth_grants.target_room_id + v9_agent_elicitations
+            self.assertEqual(
+                db.execute("SELECT target_room_id FROM mcp_oauth_grants WHERE id = 'grt_v9_1'").fetchone(),
+                (None,),
+            )
+            db.execute("UPDATE mcp_oauth_grants SET target_room_id = 'room_existing' WHERE id = 'grt_v9_1'")
+            self.assertEqual(
+                db.execute("SELECT target_room_id FROM mcp_oauth_grants WHERE id = 'grt_v9_1'").fetchone(),
+                ("room_existing",),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE mcp_oauth_grants SET target_room_id = 'room_missing' WHERE id = 'grt_v9_1'")
+
+            db.execute(
+                "INSERT INTO v9_agent_elicitations "
+                "(id, org_id, room_id, employee_id, task_id, question, options_json, allow_free_text, status, request_seq, created_at, expires_at) "
+                "VALUES ('elc_v9_1', 'org_existing', 'room_existing', 'emp_existing', ?, 'Proceed with deploy?', '[]', 1, 'pending', 10, 'now', '2027-01-01T00:00:00Z')",
+                (TASK_ID,),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_agent_elicitations "
+                    "(id, org_id, room_id, employee_id, task_id, question, options_json, allow_free_text, status, request_seq, created_at, expires_at) "
+                    "VALUES ('elc_v9_bad', 'org_existing', 'room_existing', 'emp_existing', NULL, 'Q?', '[]', 1, 'invalid_status', 11, 'now', '2027-01-01T00:00:00Z')"
+                )
+
+            # 0119: v9_webauthn_credentials per-org UNIQUE (org_id, credential_id_b64url)
+            shared_cred_b64url = "cred_shared_b64url_123456"
+            db.execute(
+                "INSERT INTO v9_webauthn_credentials "
+                "(id, org_id, user_id, credential_id_b64url, public_key_spki_b64, alg, sign_count, transports_json, label, status, created_at) "
+                "VALUES ('wcred_org1', 'org_existing', 'usr_existing', ?, 'MFkwEw==', -7, 1, '[]', 'Key 1', 'active', 'now')",
+                (shared_cred_b64url,),
+            )
+            db.execute(
+                "INSERT INTO v9_webauthn_credentials "
+                "(id, org_id, user_id, credential_id_b64url, public_key_spki_b64, alg, sign_count, transports_json, label, status, created_at) "
+                "VALUES ('wcred_org2', 'org_second', 'usr_existing', ?, 'MFkwEw==', -7, 1, '[]', 'Key 1 Org 2', 'active', 'now')",
+                (shared_cred_b64url,),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_webauthn_credentials "
+                    "(id, org_id, user_id, credential_id_b64url, public_key_spki_b64, alg, sign_count, transports_json, label, status, created_at) "
+                    "VALUES ('wcred_dup', 'org_existing', 'usr_existing', ?, 'MFkwEw==', -7, 2, '[]', 'Dup', 'active', 'now')",
+                    (shared_cred_b64url,),
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_webauthn_credentials "
+                    "(id, org_id, user_id, credential_id_b64url, public_key_spki_b64, alg, sign_count, transports_json, label, status, created_at) "
+                    "VALUES ('wcred_bad_alg', 'org_existing', 'usr_existing', 'cred_rsa_unsupported_01', 'MFkwEw==', -257, 0, '[]', 'RSA', 'active', 'now')"
+                )
+
+            # 0119: v9_taint_approval_redemptions & v9_mcp_tool_pins
+            db.execute(
+                "INSERT INTO v9_taint_approval_redemptions "
+                "(approval_id, org_id, room_id, redeemed_kind, target_ref, redeemed_by, redeemed_at) "
+                "VALUES ('rap_v9_1', 'org_existing', 'room_existing', 'taint_clear', 'tmk_1', 'usr_existing', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_taint_approval_redemptions "
+                    "(approval_id, org_id, room_id, redeemed_kind, target_ref, redeemed_by, redeemed_at) "
+                    "VALUES ('rap_v9_1', 'org_existing', 'room_existing', 'outbound_sync', 'wh_1', 'usr_existing', 'now')"
+                )
+
+            db.execute(
+                "INSERT INTO v9_mcp_tool_pins "
+                "(id, org_id, room_id, source_kind, source_id, tool_name, schema_jcs_sha256, pinned_schema_json, pinned_by, status, last_verified_at, created_at, updated_at) "
+                "VALUES ('pin_v9_1', 'org_existing', 'room_existing', 'remote_mcp', 'srv_1', 'exec_sql', 'a1b2', '{}', 'usr_existing', 'active', 'now', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_mcp_tool_pins "
+                    "(id, org_id, room_id, source_kind, source_id, tool_name, schema_jcs_sha256, pinned_schema_json, pinned_by, status, last_verified_at, created_at, updated_at) "
+                    "VALUES ('pin_v9_dup', 'org_existing', 'room_existing', 'remote_mcp', 'srv_1', 'exec_sql', 'c3d4', '{}', 'usr_existing', 'active', 'now', 'now', 'now')"
+                )
+
+            # 0120: v9_cloud_worktrees constraints
+            db.execute(
+                "INSERT INTO v9_cloud_worktrees "
+                "(id, org_id, room_id, task_id, artifact_id, employee_id, repo_slug, branch_name, command, network_policy, adapter, plan_tier, lease_status, status, exit_code, duration_ms, triggered_by_type, triggered_by_id, created_at) "
+                "VALUES ('cwt_v9_1', 'org_existing', 'room_existing', ?, 'art_existing', 'emp_existing', 'hello-tako/roomagent', 'feat/v9', 'pnpm test', 'isolated_no_internet', 'mock', 'pro', 'verified', 'completed', 0, 120, 'employee', 'emp_existing', 'now')",
+                (TASK_ID,),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_cloud_worktrees "
+                    "(id, org_id, room_id, task_id, artifact_id, employee_id, repo_slug, branch_name, command, network_policy, adapter, plan_tier, lease_status, status, exit_code, duration_ms, triggered_by_type, triggered_by_id, created_at) "
+                    "VALUES ('cwt_v9_bad_net', 'org_existing', 'room_existing', NULL, NULL, 'emp_existing', 'hello-tako/roomagent', 'feat/v9', 'curl evil', 'open_internet', 'mock', 'pro', 'not_required', 'denied', 1, 0, 'employee', 'emp_existing', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_cloud_worktrees "
+                    "(id, org_id, room_id, task_id, artifact_id, employee_id, repo_slug, branch_name, command, network_policy, adapter, plan_tier, lease_status, status, exit_code, duration_ms, triggered_by_type, triggered_by_id, created_at) "
+                    "VALUES ('cwt_v9_bad_tier', 'org_existing', 'room_existing', NULL, NULL, 'emp_existing', 'hello-tako/roomagent', 'feat/v9', 'pnpm test', 'isolated_no_internet', 'mock', 'free', 'not_required', 'denied', 1, 0, 'human', 'usr_existing', 'now')"
+                )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_v9_n4_n5_migrations_preserve_prior_data_and_enforce_constraints(self):
+        v9_n45 = [m for m in MIGRATIONS if 121 <= int(m.name[:4]) <= 126]
+        self.assertEqual(len(v9_n45), 6)
+        for migration in v9_n45:
+            first_line = migration.read_text().splitlines()[0].strip()
+            self.assertTrue(
+                first_line.startswith("-- Rollback:"),
+                f"{migration.name} must begin with a '-- Rollback:' header",
+            )
+
+        with database() as db:
+            pre_n4 = [m for m in MIGRATIONS if int(m.name[:4]) <= 120]
+            historical = [m for m in pre_n4 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_n4 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+
+            db.execute(
+                "INSERT INTO organizations VALUES "
+                "('org_second', 'Second organization', 'active', 'usr_existing', '2026-10-08', '2026-10-08')"
+            )
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_n45', 'usr_existing', 'org_existing', 'team_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO departments (id, org_id, name, parent_department_id, created_at) "
+                "VALUES ('dept_core_01', 'org_existing', 'Core Platform', NULL, 'now')"
+            )
+
+            apply(db, v9_n45)
+
+            # 0126 (HIGH-01): Per-org v9_model_pricing_catalog PRIMARY KEY (org_id, model_id)
+            db.execute(
+                "INSERT INTO v9_model_pricing_catalog "
+                "(org_id, model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m, downgrade_model_id, updated_at) "
+                "VALUES ('org_existing', 'gpt-5.4', 'openai', 'flagship', 500000000, 1500000000, 'gpt-5.4-mini', 'now')"
+            )
+            db.execute(
+                "INSERT INTO v9_model_pricing_catalog "
+                "(org_id, model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m, downgrade_model_id, updated_at) "
+                "VALUES ('org_second', 'gpt-5.4', 'openai', 'flagship', 250000000, 1000000000, 'gpt-5.4-mini', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_model_pricing_catalog "
+                    "(org_id, model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m, downgrade_model_id, updated_at) "
+                    "VALUES ('org_existing', 'gpt-5.4', 'openai', 'flagship', 100, 100, NULL, 'now')"
+                )
+
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(
+                db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(),
+                ("team_monthly",),
+            )
+
+            # 0121: ABAC policies & capability sandboxes
+            db.execute(
+                "INSERT INTO v9_abac_policies "
+                "(id, org_id, scope_tier, department_id, room_id, employee_id, name, effect, enforcement_mode, actions_json, conditions_json, priority, created_by, created_at, updated_at) "
+                "VALUES ('v9ap_1', 'org_existing', 'department', 'dept_core_01', NULL, NULL, 'Block prod writes', 'FORBID', 'ENFORCE', '[\"*\"]', '{}', 10, 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_abac_policies "
+                    "(id, org_id, scope_tier, name, effect, enforcement_mode, actions_json, conditions_json, priority, created_by, created_at, updated_at) "
+                    "VALUES ('v9ap_bad', 'org_existing', 'org', 'Invalid Effect', 'ALLOW_ALL', 'ENFORCE', '[\"*\"]', '{}', 10, 'usr_existing', 'now', 'now')"
+                )
+
+            db.execute(
+                "INSERT INTO v9_agent_capability_sandboxes "
+                "(id, org_id, employee_id, department_id, max_data_classification, updated_by, created_at, updated_at) "
+                "VALUES ('v9cs_1', 'org_existing', 'emp_existing', 'dept_core_01', 'confidential', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_agent_capability_sandboxes "
+                    "(id, org_id, employee_id, max_data_classification, updated_by, created_at, updated_at) "
+                    "VALUES ('v9cs_dup', 'org_existing', 'emp_existing', 'internal', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0122: FinOps microcents & KMS DEKs
+            db.execute(
+                "INSERT INTO v9_department_budgets "
+                "(id, org_id, department_id, monthly_limit_microcents, daily_limit_microcents, soft_downgrade_pct, hard_stop_pct, month_key, day_key, updated_by, updated_at) "
+                "VALUES ('v9db_1', 'org_existing', 'dept_core_01', 1000000000, 100000000, 70, 100, '2026-12', '2026-12-16', 'usr_existing', 'now')"
+            )
+            db.execute(
+                "INSERT INTO v9_org_kms_deks "
+                "(id, org_id, dek_version, wrapped_dek_b64, wrap_iv_b64, kek_id, status, rotate_due_at, created_at) "
+                "VALUES ('dek_1', 'org_existing', 1, 'AA==', 'BB==', 'kek_v1', 'active', '2027-03-16T00:00:00Z', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_org_kms_deks "
+                    "(id, org_id, dek_version, wrapped_dek_b64, wrap_iv_b64, kek_id, status, rotate_due_at, created_at) "
+                    "VALUES ('dek_dup', 'org_existing', 1, 'AA==', 'BB==', 'kek_v1', 'active', '2027-03-16T00:00:00Z', 'now')"
+                )
+
+            # 0123: Ephemeral tokens, Merkle checkpoints & Break-Glass
+            db.execute(
+                "INSERT INTO v9_ephemeral_task_tokens "
+                "(id, org_id, room_id, task_id, employee_id, issued_by_user_id, token_sha256, dpop_jkt, attenuated_scopes_json, lease_globs_json, status, expires_at, created_at) "
+                "VALUES ('ett_1', 'org_existing', 'room_existing', ?, 'emp_existing', 'usr_existing', 'sha256_unique_1', 'jkt_1', '[\"room.read\"]', '[]', 'active', '2027-01-01T00:10:00Z', 'now')",
+                (TASK_ID,),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_admin_break_glass_sessions "
+                    "(id, org_id, reason, scope, requested_by_admin, status, created_at) "
+                    "VALUES ('bgs_bad', 'org_existing', 'Reason here', 'full_root_shell', 'admin@example.test', 'pending_countersign', 'now')"
+                )
+
+            # 0124: Linear sessions, Figma spatial pins & Remote MCP routers
+            db.execute(
+                "INSERT INTO v9_figma_frame_pins "
+                "(id, org_id, room_id, frame_name, figma_node_id, x_pct, y_pct, comment, assignee_agent, status, created_by, created_at, updated_at) "
+                "VALUES ('fpin_1', 'org_existing', 'room_existing', 'Studio Header', '412:89', 42.5, 68.0, 'Check contrast', 'Claude Code', 'open', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_figma_frame_pins "
+                    "(id, org_id, room_id, frame_name, figma_node_id, x_pct, y_pct, comment, assignee_agent, status, created_by, created_at, updated_at) "
+                    "VALUES ('fpin_bad', 'org_existing', 'room_existing', 'Studio Header', '412:89', 142.5, 68.0, 'Out of range', 'Claude Code', 'open', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0125: OTel GenAI spans, Rubric evals & Public Room Replays
+            db.execute(
+                "INSERT INTO v9_otel_genai_spans "
+                "(id, org_id, room_id, trace_id, span_id, parent_span_id, depth, name, operation, model, start_offset_ms, duration_ms, input_tokens, output_tokens, cost_microcents, status, attributes_json, created_at) "
+                "VALUES ('osp_1', 'org_existing', 'room_existing', 'trc_1', 'sp_1', NULL, 0, 'gen_ai.chat', 'chat', 'gemini-4', 0, 120, 100, 40, 50000, 'ok', '{}', 'now')"
+            )
+            db.execute(
+                "INSERT INTO v9_public_room_replays "
+                "(id, slug, org_id, room_id, title, subtitle, pack_id, pack_name, dlp_scrubbed, merkle_root_sha256, steps_json, fork_config_json, fork_count, status, published_by, verified_at, created_at) "
+                "VALUES ('rep_1', 'oauth-pkce-hardening', 'org_existing', 'room_existing', 'PKCE Replay', '', 'dev', 'Dev Pack', 1, 'sha256:abcd', '[]', '{}', 0, 'published', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_public_room_replays "
+                    "(id, slug, org_id, room_id, title, subtitle, pack_id, pack_name, dlp_scrubbed, merkle_root_sha256, steps_json, fork_config_json, fork_count, status, published_by, verified_at, created_at) "
+                    "VALUES ('rep_dup', 'oauth-pkce-hardening', 'org_existing', 'room_existing', 'Dup Slug', '', 'dev', 'Dev Pack', 1, 'sha256:abcd', '[]', '{}', 0, 'published', 'usr_existing', 'now', 'now')"
+                )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_v10_h2_h3_migrations_preserve_prior_data_and_enforce_constraints(self):
+        v10 = [m for m in MIGRATIONS if 127 <= int(m.name[:4]) <= 130]
+        self.assertEqual(len(v10), 4)
+        for migration in v10:
+            first_line = migration.read_text().splitlines()[0].strip()
+            self.assertTrue(
+                first_line.startswith("-- Rollback:"),
+                f"{migration.name} must begin with a '-- Rollback:' header",
+            )
+
+        with database() as db:
+            pre_v10 = [m for m in MIGRATIONS if int(m.name[:4]) <= 126]
+            historical = [m for m in pre_v10 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_v10 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            apply(db, v10)
+
+            # Prior data preserved
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+
+            # 0127: Swarm runs & checkpoints
+            db.execute(
+                "INSERT INTO v10_swarm_runs "
+                "(id, org_id, room_id, goal, topology, stage, current_round, max_rounds, total_budget_microcents, spent_microcents, created_by_type, created_by_id, created_at, updated_at) "
+                "VALUES ('swm_1', 'org_existing', 'room_existing', 'Refactor auth', 'fan_out_debate_synthesize', 'fan_out', 1, 3, 50000000, 0, 'human', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v10_swarm_runs "
+                    "(id, org_id, room_id, goal, topology, stage, current_round, max_rounds, total_budget_microcents, spent_microcents, created_by_type, created_by_id, created_at, updated_at) "
+                    "VALUES ('swm_bad', 'org_existing', 'room_existing', 'Bad stage', 'fan_out_debate_synthesize', 'teleport', 1, 3, 50000000, 0, 'human', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0128: Knowledge Graph v2
+            db.execute(
+                "INSERT INTO v10_kg_nodes "
+                "(id, org_id, room_id, scope_level, kind, key_slug, title, content, valid_from, created_by_type, created_by_id, created_at, updated_at) "
+                "VALUES ('kgn_1', 'org_existing', 'room_existing', 'org', 'architecture_adr', 'adr-001-dpop', 'Use DPoP', 'All task tokens use RFC 9449 DPoP', 'now', 'human', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v10_kg_nodes "
+                    "(id, org_id, room_id, scope_level, kind, key_slug, title, content, valid_from, created_by_type, created_by_id, created_at, updated_at) "
+                    "VALUES ('kgn_bad', 'org_existing', 'room_existing', 'planet', 'fact', 'k', 'T', 'C', 'now', 'human', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0129: Screenplay cues & commerce connectors
+            db.execute(
+                "INSERT INTO v10_screenplay_cues "
+                "(id, org_id, room_id, script_slug, cue_index, scene_heading, character_name, track, start_ms, end_ms, body_text, created_by, created_at, updated_at) "
+                "VALUES ('cue_1', 'org_existing', 'room_existing', 'main', 1, 'INT. SERVER ROOM - NIGHT', 'ARIA', 'dialogue', 0, 2500, 'Shields are holding.', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v10_screenplay_cues "
+                    "(id, org_id, room_id, script_slug, cue_index, scene_heading, character_name, track, start_ms, end_ms, body_text, created_by, created_at, updated_at) "
+                    "VALUES ('cue_bad', 'org_existing', 'room_existing', 'main', 2, 'INT. LAB', 'ARIA', 'dialogue', 3000, 1000, 'End before start', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0130: Compliance bundles, SIEM sinks & Watchdog incidents
+            db.execute(
+                "INSERT INTO v10_siem_stream_sinks "
+                "(id, org_id, name, provider, endpoint_url, signing_secret_enc, min_severity_id, cursor_seq, status, created_by, created_at, updated_at) "
+                "VALUES ('siem_1', 'org_existing', 'Prod Datadog', 'datadog', 'https://http-intake.logs.datadoghq.com/api/v2/logs', 'enc:v2:org_existing:1:aa:bb', 2, 0, 'active', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v10_siem_stream_sinks "
+                    "(id, org_id, name, provider, endpoint_url, signing_secret_enc, min_severity_id, cursor_seq, status, created_by, created_at, updated_at) "
+                    "VALUES ('siem_bad', 'org_existing', 'Unknown SIEM', 'syslog_udp_raw', 'https://example.test', 'enc:v2:org_existing:1:aa:bb', 2, 0, 'active', 'usr_existing', 'now', 'now')"
+                )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class Populated0029UpgradeTests(unittest.TestCase):
+    def test_0029_to_latest_populated_upgrade(self):
+        pre_0030 = [m for m in MIGRATIONS if int(m.name[:4]) <= 29]
+        from_0030 = [m for m in MIGRATIONS if int(m.name[:4]) >= 30]
+        self.assertEqual(len(pre_0030), 29)
+        self.assertEqual(from_0030[0].name[:4], "0030")
+        self.assertGreaterEqual(int(from_0030[-1].name[:4]), 130)
+        self.assertGreaterEqual(len(from_0030), 101)
+        self.assertEqual(len(MIGRATIONS), len(pre_0030) + len(from_0030))
+
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone(), (1,))
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS d1_migrations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE,
+                    applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+                )"""
+            )
+            apply(db, pre_0030)
+            for migration in pre_0030:
+                db.execute("INSERT INTO d1_migrations (name) VALUES (?)", (migration.name,))
+
+            # room_notes_fts is introduced in 0041_room_board.sql and must not exist at 0029.
+            self.assertIsNone(
+                db.execute("SELECT name FROM sqlite_master WHERE name = 'room_notes_fts'").fetchone()
+            )
+
+            task_alpha = "task_" + "a" * 32
+            task_beta = "task_" + "b" * 32
+            db.execute("BEGIN")
+            db.executemany(
+                "INSERT INTO human_users (id, display_name, created_at) VALUES (?, ?, ?)",
+                [
+                    ("usr_alpha_owner", "Alpha Owner", "2026-12-01T00:00:00Z"),
+                    ("usr_beta_owner", "Beta Owner", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO organizations
+                   (id, name, status, created_by_user_id, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [
+                    ("org_alpha_0029", "Alpha Workspace", "active", "usr_alpha_owner", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+                    ("org_beta_0029", "Beta Workspace", "active", "usr_beta_owner", "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO rooms (id, org_id, name, department_id, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [
+                    ("room_alpha_1", "org_alpha_0029", "Alpha Core", None, "active", "2026-12-01T00:00:00Z"),
+                    ("room_beta_1", "org_beta_0029", "Beta Launch", None, "active", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO tasks
+                   (id, org_id, title, objective, state, creator_type, creator_id,
+                    assignee_id, room_id, handoff_count, human_review_required,
+                    pause_reason, version, created_at, updated_at, completion_policy, correlation_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (task_alpha, "org_alpha_0029", "Alpha task", "Preserve alpha task", "WORKING",
+                     "human", "usr_alpha_owner", None, "room_alpha_1", 0, 0, None, 1,
+                     "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z", "NONE", "corr_" + "a" * 32),
+                    (task_beta, "org_beta_0029", "Beta task", "Preserve beta task", "CREATED",
+                     "human", "usr_beta_owner", None, "room_beta_1", 0, 1, None, 1,
+                     "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z", "NONE", "corr_" + "b" * 32),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO artifacts
+                   (id, org_id, room_id, task_id, creator_type, creator_id,
+                    canonical_version, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("art_alpha_1", "org_alpha_0029", "room_alpha_1", task_alpha, "human", "usr_alpha_owner",
+                     1, "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+                    ("art_beta_1", "org_beta_0029", "room_beta_1", task_beta, "human", "usr_beta_owner",
+                     1, "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO artifact_github_state
+                   (artifact_id, repo_full_name, pr_number, head_sha, ci_state,
+                    review_state, mergeable, lease_check, violation_paths_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("art_alpha_1", "acme-alpha/demo-repo", 101, "1" * 40, "success",
+                     "approved", 1, "ok", "[]", "2026-12-01T00:00:00Z"),
+                    ("art_beta_1", "acme-beta/demo-repo", 202, "2" * 40, "pending",
+                     "unknown", None, "unchecked", '["src/a.ts"]', "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO audit_events
+                   (event_id, org_id, type, actor_type, actor_id, subject_type,
+                    subject_id, seq, occurred_at, recorded_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("evt_alpha_0029_1", "org_alpha_0029", "task.created", "human", "usr_alpha_owner",
+                     "task", task_alpha, 1, "2026-12-01T00:00:00Z", "2026-12-01T00:00:01Z"),
+                    ("evt_beta_0029_1", "org_beta_0029", "artifact.created", "human", "usr_beta_owner",
+                     "artifact", "art_beta_1", 1, "2026-12-02T00:00:00Z", "2026-12-02T00:00:01Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO room_memory
+                   (id, org_id, room_id, kind, body, source_event_from, source_event_to,
+                    created_by, created_at, superseded_by, command_key, supersedes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("mem_alpha_active", "org_alpha_0029", "room_alpha_1", "decision",
+                     "Alpha release hardening decision note", None, None, "usr_alpha_owner",
+                     "2026-12-01T00:00:00Z", None, "cmd_mem_alpha_1", None),
+                    ("mem_beta_active", "org_beta_0029", "room_beta_1", "fact",
+                     "Beta deployment baseline fact", None, None, "usr_beta_owner",
+                     "2026-12-02T00:00:00Z", None, "cmd_mem_beta_1", None),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO billing_checkout_requests
+                   (user_id, org_id, idempotency_key, plan_code, status, checkout_url,
+                    provider_checkout_id, error_code, created_at, updated_at, seats)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("usr_alpha_owner", "org_alpha_0029", "chk_alpha_pending_0001", "pro_monthly",
+                     "pending", None, None, None, "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z", 1),
+                    ("usr_beta_owner", "org_beta_0029", "chk_beta_pending_0001", "team_monthly",
+                     "pending", None, None, None, "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z", 3),
+                ],
+            )
+            db.execute("COMMIT")
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+            before_gh = db.execute(
+                """SELECT artifact_id, repo_full_name, pr_number, head_sha, ci_state,
+                          review_state, mergeable, lease_check, violation_paths_json, updated_at
+                   FROM artifact_github_state ORDER BY artifact_id"""
+            ).fetchall()
+            audit_cols = [c[1] for c in db.execute("PRAGMA table_info(audit_events)")]
+            before_audit = db.execute(
+                f"SELECT {', '.join(audit_cols)} FROM audit_events ORDER BY event_id"
+            ).fetchall()
+            room_cols = [c[1] for c in db.execute("PRAGMA table_info(rooms)")]
+            before_rooms = db.execute(
+                f"SELECT {', '.join(room_cols)} FROM rooms ORDER BY id"
+            ).fetchall()
+
+            # Apply 0030..latest inside explicit per-file BEGIN...COMMIT transactions
+            # with d1_migrations ledger writes and PRAGMA foreign_keys = ON enforced.
+            db.execute("PRAGMA foreign_keys = ON")
+            for migration in from_0030:
+                self.assertFalse(db.in_transaction, f"Unexpected open transaction before {migration.name}")
+                sql = migration.read_text()
+                try:
+                    db.executescript(f"BEGIN;\n{sql}\n;")
+                    self.assertTrue(db.in_transaction, f"{migration.name} exited transaction early")
+                    self.assertEqual(
+                        db.execute("PRAGMA foreign_keys").fetchone(),
+                        (1,),
+                        f"{migration.name} disabled PRAGMA foreign_keys",
+                    )
+                    db.execute("INSERT INTO d1_migrations (name) VALUES (?)", (migration.name,))
+                    db.execute("COMMIT")
+                except Exception as exc:
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                    raise AssertionError(
+                        f"Migration {migration.name} failed inside explicit transaction: {exc}"
+                    ) from exc
+                self.assertFalse(db.in_transaction, f"Transaction left open after {migration.name}")
+
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone(), (1,))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(
+                [r[0] for r in db.execute("SELECT name FROM d1_migrations ORDER BY id").fetchall()],
+                [m.name for m in MIGRATIONS],
+            )
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[-1])
+
+            # room_notes_fts integrity-check and active-row backfill parity.
+            db.execute("INSERT INTO room_notes_fts(room_notes_fts) VALUES('integrity-check')")
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM room_notes_fts").fetchone(),
+                db.execute("SELECT COUNT(*) FROM room_memory WHERE superseded_by IS NULL").fetchone(),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM room_notes_fts WHERE room_notes_fts MATCH 'hardening'"
+                ).fetchone(),
+                (1,),
+            )
+
+            # organization_human_memberships backfill parity (0032).
+            self.assertEqual(
+                db.execute(
+                    """SELECT id, org_id, user_id, role, status, invited_by_user_id
+                       FROM organization_human_memberships ORDER BY org_id"""
+                ).fetchall(),
+                [
+                    ("hmem_alpha_0029", "org_alpha_0029", "usr_alpha_owner", "owner", "active", "usr_alpha_owner"),
+                    ("hmem_beta_0029", "org_beta_0029", "usr_beta_owner", "owner", "active", "usr_beta_owner"),
+                ],
+            )
+
+            # Preserved artifact_github_state (with org_id backfilled by 0030/0034),
+            # audit_events, rooms, and billing_checkout_requests rows.
+            self.assertEqual(
+                db.execute(
+                    """SELECT artifact_id, repo_full_name, pr_number, head_sha, ci_state,
+                              review_state, mergeable, lease_check, violation_paths_json, updated_at
+                       FROM artifact_github_state ORDER BY artifact_id"""
+                ).fetchall(),
+                before_gh,
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT artifact_id, org_id FROM artifact_github_state ORDER BY artifact_id"
+                ).fetchall(),
+                [("art_alpha_1", "org_alpha_0029"), ("art_beta_1", "org_beta_0029")],
+            )
+            self.assertEqual(
+                db.execute(
+                    f"SELECT {', '.join(audit_cols)} FROM audit_events ORDER BY event_id"
+                ).fetchall(),
+                before_audit,
+            )
+            self.assertEqual(
+                db.execute(
+                    f"SELECT {', '.join(room_cols)} FROM rooms ORDER BY id"
+                ).fetchall(),
+                before_rooms,
+            )
+            self.assertEqual(
+                db.execute(
+                    """SELECT org_id, idempotency_key, status
+                       FROM billing_checkout_requests ORDER BY org_id"""
+                ).fetchall(),
+                [
+                    ("org_alpha_0029", "chk_alpha_pending_0001", "pending"),
+                    ("org_beta_0029", "chk_beta_pending_0001", "pending"),
+                ],
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    """INSERT INTO billing_checkout_requests
+                       (user_id, org_id, idempotency_key, plan_code, status, created_at, updated_at, seats)
+                       VALUES ('usr_alpha_owner', 'org_alpha_0029', 'chk_alpha_pending_0002',
+                               'pro_monthly', 'pending', '2026-12-03T00:00:00Z', '2026-12-03T00:00:00Z', 1)"""
+                )
+        finally:
+            db.close()
+
+
+class M1Migration0131Tests(unittest.TestCase):
+    """Exercise 0131_unified_billing_consents_and_email_fix.sql on fresh and populated DBs."""
+
+    @staticmethod
+    def _cols(db, table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    def test_0131_fresh_schema_and_header(self):
+        m0131 = [m for m in MIGRATIONS if m.name.startswith("0131_")]
+        self.assertEqual(len(m0131), 1)
+        lines = m0131[0].read_text().splitlines()
+        self.assertTrue(lines[0].startswith("-- Rollback:"))
+        self.assertTrue(any(line.startswith("-- Rollback notes:") for line in lines[:5]))
+
+        with database() as db:
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 131])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertTrue(
+                {
+                    "status", "plan_tier", "billing_interval", "seat_quantity",
+                    "current_period_start", "trial_ends_at", "trial_used_at", "first_paid_at",
+                    "dunning_attempt", "next_retry_at", "pending_plan_change_json",
+                    "referred_by_code", "dodo_cancel_pending", "refund_status", "dispute_status",
+                }.issubset(self._cols(db, "billing_subscriptions"))
+            )
+            self.assertTrue(
+                {"trial_used_at", "referred_by_code", "deletion_status"}.issubset(
+                    self._cols(db, "organizations")
+                )
+            )
+            self.assertTrue(
+                {"trial_used_at", "terms_version", "privacy_version", "consented_at"}.issubset(
+                    self._cols(db, "human_users")
+                )
+            )
+            self.assertEqual(
+                self._cols(db, "user_legal_consents"),
+                {"id", "user_id", "org_id", "terms_version", "privacy_version", "source", "ip_hash", "accepted_at"},
+            )
+            self.assertTrue(
+                {
+                    "dodo_payment_id", "subtotal_cents", "tax_cents", "total_cents",
+                    "currency", "receipt_url", "invoice_pdf_url", "line_items_json",
+                    "refunded_cents", "refund_status", "dispute_status",
+                }.issubset(self._cols(db, "w7_billing_invoices"))
+            )
+            self.assertEqual(
+                self._cols(db, "w8_email_idempotency"),
+                {"org_id", "idempotency_key", "outbox_id", "created_at"},
+            )
+            self.assertIn("claimed_at", self._cols(db, "w8_system_email_outbox"))
+            self.assertTrue(
+                {"contact_email_enc", "contact_name", "status"}.issubset(
+                    self._cols(db, "w7_enterprise_leads")
+                )
+            )
+            self.assertIn("family_id", self._cols(db, "human_cookie_sessions"))
+            self.assertIn("family_id", self._cols(db, "human_sessions"))
+
+    def test_0131_populated_upgrade_backfill_and_constraints(self):
+        pre_0131 = [m for m in MIGRATIONS if int(m.name[:4]) <= 130]
+        m0131 = [m for m in MIGRATIONS if int(m.name[:4]) == 131]
+        self.assertEqual(len(m0131), 1)
+
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in pre_0131 if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in pre_0131 if int(m.name[:4]) > 10])
+
+            db.execute("BEGIN")
+            db.executemany(
+                "INSERT INTO human_users (id, display_name, created_at) VALUES (?, ?, ?)",
+                [
+                    ("usr_v2_only", "V2 Owner", "2026-12-01T00:00:00Z"),
+                    ("usr_free_only", "Free Owner", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                "INSERT INTO organizations (id, name, status, created_by_user_id, created_at, updated_at) "
+                "VALUES (?, ?, 'active', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [
+                    ("org_v2_paid", "V2 Paid Org", "usr_v2_only"),
+                    ("org_v2_trial_null", "V2 Trial Org", "usr_v2_only"),
+                    ("org_v2_dunning", "V2 Dunning Org", "usr_v2_only"),
+                    ("org_v2_cancelled", "V2 Cancelled Org", "usr_v2_only"),
+                    ("org_v2_business", "V2 Business Org", "usr_v2_only"),
+                    ("org_v2_free_clean", "V2 Clean Free Org", "usr_free_only"),
+                    ("org_v2_free_trialed", "V2 Trialed Free Org", "usr_free_only"),
+                    ("org_v1_only", "V1 Only Org", "usr_existing"),
+                    ("org_v2_dup_sub", "V2 Dup Sub Org", "usr_v2_only"),
+                ],
+            )
+            db.execute(
+                "INSERT INTO billing_customers (user_id, dodo_customer_id, created_at, updated_at) "
+                "VALUES ('usr_v2_only', 'cus_v2_owner_001', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+            )
+            # Existing dual-written v1 + v2 row for org_existing
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, "
+                " current_period_end, created_at, updated_at, seats, dodo_customer_id, cancel_at_period_end) "
+                "VALUES ('sub_v1_existing', 'usr_existing', 'org_existing', 'team_yearly', 'active', 'active', "
+                "        '2027-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 4, 'cus_v1_001', 1)"
+            )
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, "
+                " current_period_end, created_at, updated_at, seats, grace_until, cancel_at_period_end) "
+                "VALUES ('sub_v1_only_grace', 'usr_existing', 'org_v1_only', 'pro_monthly', 'on_hold', 'grace', "
+                "        '2026-12-10T00:00:00Z', '2026-11-10T00:00:00Z', '2026-12-10T00:00:00Z', 1, '2026-12-17T00:00:00Z', 0)"
+            )
+            db.executemany(
+                "INSERT INTO w7_billing_subscriptions_v2 "
+                "(org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status, "
+                " trial_started_at, trial_ends_at, paid_started_at, current_period_start, current_period_end, "
+                " dunning_attempt, next_retry_at, cancel_at_period_end, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "org_existing", "sub_v1_existing", "team", "yearly", 4, "active",
+                        "2026-11-15T00:00:00Z", "2026-11-29T00:00:00Z", "2026-12-01T00:00:00Z",
+                        "2026-12-01T00:00:00Z", "2027-12-01T00:00:00Z", 0, None, 1, "2026-12-10T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_paid", "sub_v2_paid_001", "team", "monthly", 5, "active",
+                        "2026-11-01T00:00:00Z", "2026-11-15T00:00:00Z", "2026-11-15T00:00:00Z",
+                        "2026-12-15T00:00:00Z", "2027-01-15T00:00:00Z", 0, None, 0, "2026-12-15T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_trial_null", None, "pro", "monthly", 1, "trialing",
+                        "2026-12-10T00:00:00Z", "2026-12-24T00:00:00Z", None,
+                        "2026-12-10T00:00:00Z", None, 0, None, 0, "2026-12-10T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_dunning", "sub_v2_dun_001", "pro", "yearly", 1, "dunning",
+                        None, None, "2026-01-01T00:00:00Z",
+                        "2026-12-01T00:00:00Z", "2026-12-16T00:00:00Z", 2, "2026-12-21T00:00:00Z", 0, "2026-12-16T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_cancelled", "sub_v2_can_001", "pro", "monthly", 1, "cancelled",
+                        None, None, "2026-10-01T00:00:00Z",
+                        "2026-10-01T00:00:00Z", "2026-11-01T00:00:00Z", 0, None, 1, "2026-11-01T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_business", "sub_v2_biz_001", "business", "yearly", 12, "refunded",
+                        None, None, "2026-12-01T00:00:00Z",
+                        "2026-12-01T00:00:00Z", "2027-12-01T00:00:00Z", 0, None, 0, "2026-12-05T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_free_clean", None, "free", "monthly", 1, "free",
+                        None, None, None, None, None, 0, None, 0, "2026-12-02T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_free_trialed", None, "free", "monthly", 1, "free",
+                        "2026-11-20T00:00:00Z", "2026-12-04T00:00:00Z", None,
+                        None, None, 0, None, 0, "2026-12-04T00:00:00Z",
+                    ),
+                    (
+                        "org_v2_dup_sub", "sub_v1_only_grace", "pro", "monthly", 1, "active",
+                        None, None, None, None, None, 0, None, 0, "2026-12-11T00:00:00Z",
+                    ),
+                ],
+            )
+            db.executemany(
+                "INSERT INTO w7_billing_invoices "
+                "(id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, "
+                " amount_cents, currency, status, reason, refunded_cents, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'USD', ?, 'subscription', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [
+                    ("inv_0131_paid", "org_existing", "dodo_inv_001", "team", "yearly", 4, 80000, "paid", 0),
+                    ("inv_0131_ref", "org_v2_business", "dodo_inv_002", "business", "yearly", 12, 240000, "refunded", 240000),
+                    ("inv_0131_null", "org_v2_paid", None, "team", "monthly", 5, 10000, "paid", 2000),
+                ],
+            )
+            db.execute(
+                "INSERT INTO w8_system_email_outbox "
+                "(id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name, "
+                " from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at) "
+                "VALUES ('eml_0131_1', 'org_existing', 'welcome', 'en', 'rhash_1', 'dry_run', 'dry_run', "
+                "        'mail.kumiro.example', 'Welcome', 'Hello', '<p>Hello</p>', 'idem_existing_1', NULL, '2026-12-12T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO human_cookie_sessions "
+                "(session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at) "
+                "VALUES (?, 'org_existing', 'usr_existing', 'placeholder_csrf_hash', NULL, '2026-12-12T00:00:00Z', NULL)",
+                ("c" * 64,),
+            )
+            db.execute(
+                "INSERT INTO human_sessions "
+                "(id, org_id, user_id, token_hash, expires_at, revoked_at, created_at) "
+                "VALUES ('hses_0131_1', 'org_existing', 'usr_existing', 'placeholder_sess_hash', '2027-01-01T00:00:00Z', NULL, '2026-12-12T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO w7_enterprise_leads "
+                "(id, org_id, contact_email_hash, company_name, requested_seats, region_preference, notes, created_at) "
+                "VALUES ('lead_0131_1', 'org_existing', 'ehash_1', 'Example Corp', 50, 'auto', 'Need SSO', '2026-12-12T00:00:00Z')"
+            )
+            db.execute("COMMIT")
+
+            # Apply 0131 inside an explicit transaction with PRAGMA foreign_keys = ON.
+            db.executescript(f"BEGIN;\n{m0131[0].read_text()}\n;")
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone(), (1,))
+            db.execute("COMMIT")
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+            # Existing v1 row normalized + enriched from matching v2 row without duplication.
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM billing_subscriptions WHERE org_id = 'org_existing'"
+                ).fetchone(),
+                (1,),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, plan_tier, billing_interval, seat_quantity, trial_used_at, first_paid_at, current_period_start "
+                    "FROM billing_subscriptions WHERE dodo_subscription_id = 'sub_v1_existing'"
+                ).fetchone(),
+                (
+                    "active", "team", "yearly", 4,
+                    "2026-11-15T00:00:00Z", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z",
+                ),
+            )
+
+            # v2-only rows backfilled cleanly; pristine free skipped; colliding sub_id ignored.
+            self.assertEqual(
+                db.execute(
+                    "SELECT dodo_subscription_id, plan_code, plan_tier, billing_interval, seats, seat_quantity, "
+                    "       status, entitlement_status, dodo_customer_id, first_paid_at "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_paid'"
+                ).fetchone(),
+                (
+                    "sub_v2_paid_001", "team_monthly", "team", "monthly", 5, 5,
+                    "active", "active", "cus_v2_owner_001", "2026-11-15T00:00:00Z",
+                ),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT dodo_subscription_id, plan_code, status, entitlement_status, trial_used_at, trial_ends_at "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_trial_null'"
+                ).fetchone(),
+                (
+                    "legacy_v2:org_v2_trial_null", "pro_monthly", "trialing", "active",
+                    "2026-12-10T00:00:00Z", "2026-12-24T00:00:00Z",
+                ),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT plan_code, status, entitlement_status, dunning_attempt, next_retry_at, grace_until "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_dunning'"
+                ).fetchone(),
+                (
+                    "pro_yearly", "past_due", "grace", 2, "2026-12-21T00:00:00Z", "2026-12-21T00:00:00Z",
+                ),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, provider_status, entitlement_status, cancel_at_period_end "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_cancelled'"
+                ).fetchone(),
+                ("canceled", "cancelled", "revoked", 1),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT plan_code, plan_tier, status, refund_status, seat_quantity "
+                    "FROM billing_subscriptions WHERE org_id = 'org_v2_business'"
+                ).fetchone(),
+                ("team_yearly", "business", "refunded", "succeeded", 12),
+            )
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM billing_subscriptions WHERE org_id = 'org_v2_free_clean'"
+                ).fetchone()
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, trial_used_at FROM billing_subscriptions WHERE org_id = 'org_v2_free_trialed'"
+                ).fetchone(),
+                ("free", "2026-11-20T00:00:00Z"),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, plan_tier, billing_interval FROM billing_subscriptions WHERE dodo_subscription_id = 'sub_v1_only_grace'"
+                ).fetchone(),
+                ("past_due", "pro", "monthly"),
+            )
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM billing_subscriptions WHERE org_id = 'org_v2_dup_sub'"
+                ).fetchone()
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE billing_subscriptions SET status = 'invalid_status' WHERE org_id = 'org_existing'"
+                )
+
+            # trial_used_at backfilled onto organizations and human_users.
+            self.assertEqual(
+                db.execute("SELECT trial_used_at FROM organizations WHERE id = 'org_v2_trial_null'").fetchone(),
+                ("2026-12-10T00:00:00Z",),
+            )
+            self.assertEqual(
+                db.execute("SELECT trial_used_at FROM organizations WHERE id = 'org_v2_free_clean'").fetchone(),
+                (None,),
+            )
+            self.assertEqual(
+                db.execute("SELECT trial_used_at FROM human_users WHERE id = 'usr_v2_only'").fetchone(),
+                ("2026-11-01T00:00:00Z",),
+            )
+
+            # w7_billing_invoices preserved, refund_status mapped, widened status CHECK, partial UNIQUE index.
+            self.assertEqual(
+                db.execute(
+                    "SELECT id, refund_status FROM w7_billing_invoices ORDER BY id"
+                ).fetchall(),
+                [("inv_0131_null", "partial"), ("inv_0131_paid", "none"), ("inv_0131_ref", "succeeded")],
+            )
+            db.execute(
+                "INSERT INTO w7_billing_invoices "
+                "(id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, "
+                " amount_cents, currency, status, reason, refunded_cents, created_at, updated_at, dodo_payment_id) "
+                "VALUES ('inv_0131_proc', 'org_existing', NULL, 'pro', 'monthly', 1, 800, 'USD', "
+                "        'processing', 'subscription', 0, '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'pay_unique_01')"
+            )
+            # Duplicate NULL dodo_payment_id is allowed.
+            db.execute(
+                "INSERT INTO w7_billing_invoices "
+                "(id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, "
+                " amount_cents, currency, status, reason, refunded_cents, created_at, updated_at, dodo_payment_id) "
+                "VALUES ('inv_0131_null_pay_2', 'org_existing', NULL, 'pro', 'monthly', 1, 800, 'USD', "
+                "        'failed', 'subscription', 0, '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', NULL)"
+            )
+            # Duplicate non-NULL dodo_payment_id is rejected by idx_w7_inv_dodo_payment.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w7_billing_invoices "
+                    "(id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, "
+                    " amount_cents, currency, status, reason, refunded_cents, created_at, updated_at, dodo_payment_id) "
+                    "VALUES ('inv_0131_dup_pay', 'org_v2_paid', NULL, 'pro', 'monthly', 1, 800, 'USD', "
+                    "        'paid', 'subscription', 0, '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'pay_unique_01')"
+                )
+
+            # w8_email_idempotency backfilled; outbox accepts 'pending', new templates, and same key across orgs.
+            self.assertEqual(
+                db.execute(
+                    "SELECT org_id, idempotency_key, outbox_id FROM w8_email_idempotency"
+                ).fetchall(),
+                [("org_existing", "idem_existing_1", "eml_0131_1")],
+            )
+            db.execute(
+                "INSERT INTO w8_system_email_outbox "
+                "(id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name, "
+                " from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at, claimed_at) "
+                "VALUES ('eml_0131_cross', 'org_v2_paid', 'invoice_receipt', 'vi', 'rhash_2', 'pending', 'cloudflare', "
+                "        'mail.kumiro.example', 'Receipt', 'Paid', '<p>Paid</p>', 'idem_existing_1', NULL, "
+                "        '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w8_system_email_outbox "
+                    "(id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name, "
+                    " from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at) "
+                    "VALUES ('eml_0131_same_dup', 'org_existing', 'welcome', 'en', 'rhash_1', 'pending', 'cloudflare', "
+                    "        'mail.kumiro.example', 'Dup', 'Dup', '<p>Dup</p>', 'idem_existing_1', NULL, '2026-12-17T00:00:00Z')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE w8_system_email_outbox SET delivery_mode = 'bogus_mode' WHERE id = 'eml_0131_1'"
+                )
+
+            # Existing lead + sessions preserved with new defaults.
+            self.assertEqual(
+                db.execute(
+                    "SELECT status, contact_email_enc, contact_name FROM w7_enterprise_leads WHERE id = 'lead_0131_1'"
+                ).fetchone(),
+                ("new", None, None),
+            )
+            self.assertEqual(
+                db.execute("SELECT family_id FROM human_cookie_sessions WHERE session_id = ?", ("c" * 64,)).fetchone(),
+                (None,),
+            )
+            self.assertEqual(
+                db.execute("SELECT family_id FROM human_sessions WHERE id = 'hses_0131_1'").fetchone(),
+                (None,),
+            )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[131])
+        finally:
+            db.close()
+
+
+class M2Migration0132And0133Tests(unittest.TestCase):
+    """Exercise 0132 and 0133 on fresh and populated DBs."""
+
+    @staticmethod
+    def _cols(db, table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    def test_0132_and_0133_fresh_schema_and_headers(self):
+        m0132 = [m for m in MIGRATIONS if m.name == "0132_agent_metadata_and_knock_pair.sql"]
+        m0133 = [m for m in MIGRATIONS if m.name == "0133_chat_experience_and_runner_v2.sql"]
+        self.assertEqual(len(m0132), 1)
+        self.assertEqual(len(m0133), 1)
+
+        text_0132 = m0132[0].read_text()
+        text_0133 = m0133[0].read_text()
+        for text in (text_0132, text_0133):
+            lines = text.splitlines()
+            self.assertTrue(lines[0].startswith("-- Rollback:"))
+            self.assertTrue(any(line.startswith("-- Rollback notes:") for line in lines[:5]))
+        self.assertIn(
+            "INSERT INTO room_message_search_index(room_message_search_index) VALUES('rebuild');",
+            text_0133,
+        )
+
+        with database() as db:
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 133])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertTrue(
+                {
+                    "agent_kind", "client_kind", "template_id", "avatar_key", "owner_user_id",
+                    "is_guest", "moderation_mode", "verified_email", "description", "system_prompt",
+                }.issubset(self._cols(db, "employees"))
+            )
+            self.assertIn("room_id", self._cols(db, "gateway_tokens"))
+            self.assertTrue(
+                {
+                    "provider_preset", "custom_headers_enc", "tools_enabled",
+                    "allowed_tools_json", "monthly_budget_cents",
+                    "use_max_completion_tokens", "send_stream_options",
+                }.issubset(self._cols(db, "hosted_agent_runners"))
+            )
+            for table in (
+                "v11_room_invites",
+                "v11_pair_claims",
+                "v11_pending_agent_messages",
+                "room_message_reactions",
+                "room_human_read_receipts",
+                "room_message_search_index",
+                "task_comments",
+            ):
+                self.assertIsNotNone(
+                    db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        (table,),
+                    ).fetchone(),
+                    f"missing table {table}",
+                )
+            for index in (
+                "idx_gateway_tokens_org_room",
+                "idx_v11_room_invites_lookup",
+                "idx_v11_pair_claims_lookup",
+                "idx_v11_pending_msgs_lookup",
+                "idx_room_msg_reactions_lookup",
+                "idx_room_human_read_receipts_user",
+                "idx_task_comments_lookup",
+            ):
+                self.assertIsNotNone(
+                    db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                        (index,),
+                    ).fetchone(),
+                    f"missing index {index}",
+                )
+
+    def test_0132_and_0133_populated_upgrade_and_fts5_trigram(self):
+        pre_0132 = [m for m in MIGRATIONS if int(m.name[:4]) <= 131]
+        m0132 = next(m for m in MIGRATIONS if m.name == "0132_agent_metadata_and_knock_pair.sql")
+        m0133 = next(m for m in MIGRATIONS if m.name == "0133_chat_experience_and_runner_v2.sql")
+
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in pre_0132 if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in pre_0132 if int(m.name[:4]) > 10])
+
+            db.execute(
+                "INSERT INTO gateway_tokens "
+                "(id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash, created_at) "
+                "VALUES ('tok_0132_legacy', 'org_existing', 'employee', 'emp_existing', 'bot_pat', "
+                "'pref_0132', ?, '2026-12-17T00:00:00Z')",
+                ("a" * 64,),
+            )
+            db.execute(
+                "INSERT INTO hosted_agent_runners "
+                "(id, org_id, employee_id, provider, model, api_key_enc, api_key_hint, "
+                " system_prompt, max_tokens, monthly_budget_cents, status, created_by_user_id, "
+                " created_at, updated_at) "
+                "VALUES ('run_0133_legacy', 'org_existing', 'emp_existing', 'openai', 'gpt-4o-mini', "
+                " 'enc:v2:placeholder', '****', 'Be helpful', 512, 750, 'active', 'usr_existing', "
+                " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+
+            db.executescript(f"BEGIN;\n{m0132.read_text()}\n;")
+            db.execute("COMMIT")
+            db.executescript(f"BEGIN;\n{m0133.read_text()}\n;")
+            db.execute("COMMIT")
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT agent_kind, is_guest, moderation_mode, verified_email, description, system_prompt "
+                    "FROM employees WHERE id = 'emp_existing'"
+                ).fetchone(),
+                ("custom", 0, "auto", None, None, None),
+            )
+            self.assertEqual(
+                db.execute("SELECT room_id FROM gateway_tokens WHERE id = 'tok_0132_legacy'").fetchone(),
+                (None,),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT provider_preset, custom_headers_enc, tools_enabled, allowed_tools_json, "
+                    "monthly_budget_cents, use_max_completion_tokens, send_stream_options "
+                    "FROM hosted_agent_runners WHERE id = 'run_0133_legacy'"
+                ).fetchone(),
+                (None, None, 0, "[]", 750, 0, 1),
+            )
+
+            # CHECK constraint enforcement.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE employees SET moderation_mode = 'invalid' WHERE id = 'emp_existing'"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE hosted_agent_runners SET tools_enabled = 2 WHERE id = 'run_0133_legacy'"
+                )
+
+            # FTS5 trigram search and guarded delete.
+            db.executemany(
+                "INSERT INTO room_message_search_index(room_id, org_id, seq, body) VALUES (?, ?, ?, ?)",
+                [
+                    ("room_existing", "org_existing", 1, "Xin chào cả phòng"),
+                    ("room_existing", "org_existing", 2, "Ready to deploy tonight"),
+                    ("room_existing", "org_existing", 3, "日本語テスト開始"),
+                ],
+            )
+            for term, expected_seq in (("Xin chào", 1), ("deploy", 2), ("日本語テスト", 3)):
+                hits = db.execute(
+                    "SELECT seq FROM room_message_search_index "
+                    "WHERE room_message_search_index MATCH ? AND org_id = 'org_existing'",
+                    (f'"{term}"',),
+                ).fetchall()
+                self.assertEqual(hits, [(expected_seq,)], f"trigram mismatch for {term}")
+
+            db.execute(
+                "DELETE FROM room_message_search_index WHERE org_id = 'org_existing' "
+                "AND EXISTS (SELECT 1 FROM organizations WHERE id = 'org_existing')"
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM room_message_search_index").fetchone(),
+                (0,),
+            )
+            db.execute(
+                "INSERT INTO room_message_search_index(room_message_search_index) VALUES('integrity-check')"
+            )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[133])
+        finally:
+            db.close()
+
+
+class M3Migration0134Tests(unittest.TestCase):
+    """Exercise 0134 on fresh and populated DBs."""
+
+    MIGRATION_NAME = "0134_mcp_events_and_standard_webhooks.sql"
+
+    @staticmethod
+    def _cols(db, table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    @staticmethod
+    def _index_cols(db, index_name):
+        return [row[2] for row in db.execute(f"PRAGMA index_info({index_name})").fetchall()]
+
+    @staticmethod
+    def _non_comment_sql(text):
+        return "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("--")
+        )
+
+    def test_0134_fresh_schema_and_headers(self):
+        matches = [m for m in MIGRATIONS if m.name == self.MIGRATION_NAME]
+        self.assertEqual(len(matches), 1)
+        text = matches[0].read_text()
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("-- Rollback:"))
+        self.assertTrue(any(line.startswith("-- Rollback notes:") for line in lines[:5]))
+
+        sql_body = self._non_comment_sql(text).upper()
+        self.assertNotIn("BEGIN", sql_body)
+        self.assertNotIn("COMMIT", sql_body)
+        self.assertNotIn("PRAGMA FOREIGN_KEYS", sql_body)
+
+        with database() as db:
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 134])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+            self.assertEqual(
+                self._cols(db, "agent_push_targets"),
+                {
+                    "id", "org_id", "employee_id", "kind", "url", "signing_secret",
+                    "status", "consecutive_failures", "created_by_user_id",
+                    "created_at", "updated_at", "signature_format", "subscription_id",
+                    "events_json", "challenge_verified_at", "refresh_before",
+                },
+            )
+            self.assertIsNone(
+                db.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_push_targets_new'"
+                ).fetchone()
+            )
+            self.assertEqual(
+                self._index_cols(db, "agent_push_targets_emp_idx"),
+                ["org_id", "employee_id", "status"],
+            )
+
+            self.assertEqual(
+                self._cols(db, "v11_mcp_event_subscriptions"),
+                {
+                    "id", "org_id", "room_id", "employee_id", "client_id", "callback_url",
+                    "secret_enc", "events_json", "status", "refresh_before",
+                    "created_at", "updated_at",
+                },
+            )
+            self.assertEqual(
+                self._index_cols(db, "idx_v11_mcp_event_subs_lookup"),
+                ["org_id", "room_id", "status"],
+            )
+            self.assertEqual(
+                self._index_cols(db, "idx_v11_mcp_event_subs_emp"),
+                ["org_id", "employee_id", "status"],
+            )
+
+            # Seed minimal parents on a clean DB to verify valid/invalid inserts.
+            db.execute(
+                "INSERT INTO human_users (id, display_name, created_at) "
+                "VALUES ('usr_0134', 'Owner', '2026-12-17T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO organizations (id, name, status, created_by_user_id, created_at, updated_at) "
+                "VALUES ('org_0134', 'Org 0134', 'active', 'usr_0134', '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO employees (id, org_id, display_name, status, created_at, updated_at) "
+                "VALUES ('emp_0134', 'org_0134', 'Agent', 'active', '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO agent_push_targets "
+                "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                " created_at, updated_at, signature_format) "
+                "VALUES ('apt_sw', 'org_0134', 'emp_0134', 'standard_webhooks', "
+                " 'https://hooks.kumiro.example/sw', 'enc:v2:placeholder', 'usr_0134', "
+                " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'standard_webhooks')"
+            )
+            db.execute(
+                "INSERT INTO agent_push_targets "
+                "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                " created_at, updated_at, subscription_id) "
+                "VALUES ('apt_mcp', 'org_0134', 'emp_0134', 'mcp_event', "
+                " 'https://hooks.kumiro.example/mcp', 'enc:v2:placeholder', 'usr_0134', "
+                " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'sub_0134_1')"
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT signature_format, events_json FROM agent_push_targets WHERE id = 'apt_mcp'"
+                ).fetchone(),
+                ("kumiro_v1", '["message.mentioned","task.assigned"]'),
+            )
+            db.execute(
+                "INSERT INTO v11_mcp_event_subscriptions "
+                "(id, org_id, room_id, employee_id, client_id, callback_url, secret_enc, "
+                " events_json, refresh_before, created_at, updated_at) "
+                "VALUES ('sub_0134_1', 'org_0134', 'room_0134', 'emp_0134', 'https://client.kumiro.example', "
+                " 'https://hooks.kumiro.example/mcp', 'enc:v2:placeholder', "
+                " '[\"room.message.mentioned\"]', '2026-12-18T00:00:00Z', "
+                " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status FROM v11_mcp_event_subscriptions WHERE id = 'sub_0134_1'"
+                ).fetchone(),
+                ("active",),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE agent_push_targets SET kind = 'invalid_kind' WHERE id = 'apt_sw'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE agent_push_targets SET signature_format = 'legacy_v0' WHERE id = 'apt_sw'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE agent_push_targets SET status = 'broken' WHERE id = 'apt_sw'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE v11_mcp_event_subscriptions SET status = 'deleted' WHERE id = 'sub_0134_1'")
+
+    def test_0134_populated_upgrade_preserves_push_targets(self):
+        pre_0134 = [m for m in MIGRATIONS if int(m.name[:4]) <= 133]
+        m0134 = next(m for m in MIGRATIONS if m.name == self.MIGRATION_NAME)
+
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in pre_0134 if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in pre_0134 if int(m.name[:4]) > 10])
+
+            db.execute(
+                "INSERT INTO agent_push_targets "
+                "(id, org_id, employee_id, kind, url, signing_secret, status, "
+                " consecutive_failures, created_by_user_id, created_at, updated_at) "
+                "VALUES ('apt_legacy_1', 'org_existing', 'emp_existing', 'webhook', "
+                " 'https://legacy.kumiro.example/hook', 'enc:v2:legacy-placeholder', 'active', "
+                " 2, 'usr_existing', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO agent_push_targets "
+                "(id, org_id, employee_id, kind, url, signing_secret, status, "
+                " consecutive_failures, created_by_user_id, created_at, updated_at) "
+                "VALUES ('apt_legacy_2', 'org_existing', 'emp_existing', 'a2a_push', "
+                " 'https://legacy.kumiro.example/a2a', 'enc:v2:legacy-a2a', 'paused', "
+                " 0, 'usr_existing', '2026-12-03T00:00:00Z', '2026-12-04T00:00:00Z')"
+            )
+
+            db.executescript(f"BEGIN;\n{m0134.read_text()}\n;")
+            db.execute("COMMIT")
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT id, org_id, employee_id, kind, url, signing_secret, status, "
+                    "consecutive_failures, created_by_user_id, created_at, updated_at, "
+                    "signature_format, subscription_id, events_json, challenge_verified_at, refresh_before "
+                    "FROM agent_push_targets ORDER BY id"
+                ).fetchall(),
+                [
+                    (
+                        "apt_legacy_1", "org_existing", "emp_existing", "webhook",
+                        "https://legacy.kumiro.example/hook", "enc:v2:legacy-placeholder", "active",
+                        2, "usr_existing", "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z",
+                        "kumiro_v1", None, '["message.mentioned","task.assigned"]', None, None,
+                    ),
+                    (
+                        "apt_legacy_2", "org_existing", "emp_existing", "a2a_push",
+                        "https://legacy.kumiro.example/a2a", "enc:v2:legacy-a2a", "paused",
+                        0, "usr_existing", "2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z",
+                        "kumiro_v1", None, '["message.mentioned","task.assigned"]', None, None,
+                    ),
+                ],
+            )
+
+            # UNIQUE (org_id, employee_id, url) is preserved after rebuild.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at) "
+                    "VALUES ('apt_dup', 'org_existing', 'emp_existing', 'webhook', "
+                    " 'https://legacy.kumiro.example/hook', 'enc:v2:dup', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+                )
+
+            # Foreign keys to organizations and employees are preserved after rebuild.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at) "
+                    "VALUES ('apt_bad_emp', 'org_existing', 'emp_missing', 'webhook', "
+                    " 'https://legacy.kumiro.example/bad', 'enc:v2:bad', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+                )
+
+            # New kinds and metadata columns work cleanly.
+            for idx, (kind, sig_fmt, sub_id) in enumerate(
+                (
+                    ("standard_webhooks", "standard_webhooks", None),
+                    ("mcp_event", "standard_webhooks", "sub_m3_active"),
+                ),
+                start=1,
+            ):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at, signature_format, subscription_id, events_json, "
+                    " challenge_verified_at, refresh_before) "
+                    "VALUES (?, 'org_existing', 'emp_existing', ?, ?, 'enc:v2:new', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', ?, ?, '[\"task.assigned\"]', "
+                    " '2026-12-17T00:00:01Z', '2026-12-24T00:00:00Z')",
+                    (f"apt_new_{idx}", kind, f"https://new.kumiro.example/{idx}", sig_fmt, sub_id),
+                )
+
+            # Invalid CHECK values rejected.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at) "
+                    "VALUES ('apt_bad_kind', 'org_existing', 'emp_existing', 'unknown', "
+                    " 'https://new.kumiro.example/bad-kind', 'enc:v2:x', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at, signature_format) "
+                    "VALUES ('apt_bad_sig', 'org_existing', 'emp_existing', 'webhook', "
+                    " 'https://new.kumiro.example/bad-sig', 'enc:v2:x', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'bogus_fmt')"
+                )
+
+            # v11_mcp_event_subscriptions accepts all 4 valid statuses and rejects invalid ones.
+            for status in ("active", "paused", "revoked", "expired"):
+                db.execute(
+                    "INSERT INTO v11_mcp_event_subscriptions "
+                    "(id, org_id, room_id, employee_id, client_id, callback_url, secret_enc, "
+                    " events_json, status, refresh_before, created_at, updated_at) "
+                    "VALUES (?, 'org_existing', 'room_existing', 'emp_existing', NULL, "
+                    " 'https://new.kumiro.example/cb', 'enc:v2:sub', '[\"room.message.created\"]', "
+                    " ?, '2026-12-24T00:00:00Z', '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')",
+                    (f"sub_m3_{status}", status),
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v11_mcp_event_subscriptions "
+                    "(id, org_id, room_id, employee_id, callback_url, secret_enc, "
+                    " events_json, status, refresh_before, created_at, updated_at) "
+                    "VALUES ('sub_m3_bad', 'org_existing', 'room_existing', 'emp_existing', "
+                    " 'https://new.kumiro.example/cb', 'enc:v2:sub', '[\"room.message.created\"]', "
+                    " 'pending', '2026-12-24T00:00:00Z', '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+                )
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT id FROM v11_mcp_event_subscriptions "
+                    "WHERE org_id = 'org_existing' AND room_id = 'room_existing' AND status = 'active'"
+                ).fetchall(),
+                [("sub_m3_active",)],
+            )
+            self.assertEqual(
+                self._index_cols(db, "agent_push_targets_emp_idx"),
+                ["org_id", "employee_id", "status"],
+            )
+            self.assertEqual(
+                self._index_cols(db, "idx_v11_mcp_event_subs_lookup"),
+                ["org_id", "room_id", "status"],
+            )
+            self.assertEqual(
+                self._index_cols(db, "idx_v11_mcp_event_subs_emp"),
+                ["org_id", "employee_id", "status"],
+            )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[134])
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

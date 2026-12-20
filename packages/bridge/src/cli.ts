@@ -1,6 +1,8 @@
+import { resolve } from "node:path";
 import { RoomAgentBridge } from "./bridge.js";
 import { loadConfig } from "./config.js";
 import { BridgeMcpClient } from "./mcp-client.js";
+import { bridgeServiceStatus, installBridgeService, uninstallBridgeService } from "./service.js";
 import { deleteSession, loadSession, loadState, saveSession } from "./session.js";
 
 export interface CliIo {
@@ -18,12 +20,14 @@ const USAGE = `Usage: kumiro-bridge <command> [options]
 Commands:
   join --code <code> --name <name> [--url <url>] [--config <path>]
       Redeem a one-time join code and save session to ~/.config/roomagent/bridge.json (0600).
-  run [--config <path>]
+  run [--config <path>] [--allow-autonomous]
       Start the bridge loop: claim assigned tasks, run agent in isolated worktrees, open PRs.
   status [--config <path>]
       Show current session identity, rooms, active leases, and tracked tasks.
   logout [--config <path>]
       Revoke the session on the server (session_end) and delete the local session file.
+  service <install|uninstall|status> [--agent <claude|codex|gemini>] [--reply-messages] [--allow-autonomous] [--dry-run]
+      Install/manage auto-starting daemon (launchd on macOS, systemd --user on Linux).
 `;
 
 function parseFlags(args: readonly string[]): Record<string, string | boolean> {
@@ -178,8 +182,95 @@ export async function runCli(
       return 0;
     }
 
+    if (command === "service") {
+      const sub = argv[1];
+      const subFlags = parseFlags(argv.slice(2));
+      const homeDir = flagString(subFlags, "home");
+      const platArg = flagString(subFlags, "platform") as NodeJS.Platform | undefined;
+      const dryRun = subFlags["dry-run"] === true;
+      if (sub === "install") {
+        const code = flagString(subFlags, "code");
+        const name = flagString(subFlags, "name") ?? "bridge-agent";
+        const urlOverride = flagString(subFlags, "url");
+        if (code) {
+          const merged = urlOverride ? { ...env, ROOMAGENT_URL: urlOverride } : env;
+          const cfg = loadConfig({
+            configPath: flagString(subFlags, "config"),
+            env: merged,
+            homeDir,
+            requireUrl: true,
+          });
+          const joined = await new BridgeMcpClient({
+            url: cfg.url,
+            extraHeaders: cfg.extraHeaders,
+          }).roomJoin({
+            join_code: code,
+            display_name: name,
+          });
+          saveSession(cfg.sessionPath, {
+            url: cfg.url,
+            employee_id: joined.employee_id,
+            bearer: joined.bearer,
+            org_id: joined.org_id,
+            room_ids: joined.room_ids,
+            role: joined.role,
+            display_name: name,
+            joined_at: new Date().toISOString(),
+          });
+        }
+        const cliPath = resolve(process.argv[1] ?? "dist/cli.js");
+        const allowAutonomous = subFlags["allow-autonomous"] === true;
+        if (allowAutonomous) {
+          io.stderr(
+            "WARNING: Autonomous mode enabled — local CLI agent may execute commands or edit files without confirmation.",
+          );
+        }
+        const out = installBridgeService({
+          ...(platArg ? { platform: platArg } : {}),
+          ...(homeDir ? { homeDir } : {}),
+          ...(flagString(subFlags, "config")
+            ? { configPath: flagString(subFlags, "config")! }
+            : {}),
+          cliPath,
+          ...(urlOverride ? { url: urlOverride } : {}),
+          ...(flagString(subFlags, "agent") ? { agent: flagString(subFlags, "agent")! } : {}),
+          replyMessages: subFlags["reply-messages"] === true,
+          ...(allowAutonomous ? { executionMode: "autonomous" as const } : {}),
+          execute: !dryRun,
+        });
+        io.stdout(JSON.stringify({ ok: true, dry_run: dryRun, ...out }, null, 2));
+        return 0;
+      }
+      if (sub === "uninstall") {
+        const out = uninstallBridgeService({
+          ...(platArg ? { platform: platArg } : {}),
+          ...(homeDir ? { homeDir } : {}),
+          execute: !dryRun,
+        });
+        io.stdout(JSON.stringify({ ok: true, ...out }, null, 2));
+        return 0;
+      }
+      if (sub === "status") {
+        const st = bridgeServiceStatus({
+          ...(platArg ? { platform: platArg } : {}),
+          ...(homeDir ? { homeDir } : {}),
+        });
+        io.stdout(JSON.stringify(st, null, 2));
+        return 0;
+      }
+      io.stderr("Usage: kumiro-bridge service <install|uninstall|status>");
+      return 1;
+    }
+
     if (command === "run") {
       const config = loadConfig({ configPath, env, requireUrl: false });
+      const executionMode =
+        flags["allow-autonomous"] === true ? "autonomous" : (config.executionMode ?? "readonly");
+      if (executionMode === "autonomous") {
+        io.stderr(
+          "WARNING: Autonomous mode active — local CLI agent may execute commands or edit files without confirmation.",
+        );
+      }
       const session = loadSession(config.sessionPath);
       if (!session) {
         io.stderr(
@@ -187,7 +278,11 @@ export async function runCli(
         );
         return 1;
       }
-      const effectiveConfig = config.url ? config : { ...config, url: session.url };
+      const effectiveConfig = {
+        ...config,
+        url: config.url || session.url,
+        executionMode,
+      };
       const bridge = new RoomAgentBridge({ config: effectiveConfig, session });
 
       const onSignal = () => {

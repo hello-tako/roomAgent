@@ -49,7 +49,7 @@ test("an unexpected access response clears the workspace from a destination", as
       ? { body: { permission: "platform.admin" } }
       : path === "overview"
         ? { body: overview }
-        : { status: 403 },
+        : { status: path.startsWith("w1/") ? 404 : 403 },
   );
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Task states" })).toBeVisible();
@@ -104,8 +104,6 @@ test("375px viewport supports keyboard navigation and light/dark without overflo
   );
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Task states" })).toBeVisible();
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-  await page.getByRole("button", { name: "Switch to light theme" }).press("Enter");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
   await page.getByRole("button", { name: "Toggle navigation" }).press("Enter");

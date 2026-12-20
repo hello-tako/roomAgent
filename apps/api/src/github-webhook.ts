@@ -17,6 +17,12 @@ const MAX_WEBHOOK_BODY_BYTES = 1_000_000;
 const DELIVERY_ID = /^[A-Za-z0-9-]{1,100}$/;
 const INSTALLATION_ID = /^\d{1,20}$/;
 const SHA = /^[0-9a-f]{40}$/i;
+const LOCAL_DEV_ENVS = new Set(["local", "test", "development", "vitest"]);
+
+function isDeployedEnv(envValue: string | undefined): boolean {
+  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
+  return normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized);
+}
 
 interface TrackedArtifact {
   artifact_id: string;
@@ -76,15 +82,6 @@ async function handleGitHubWebhook(
   if (Number.isFinite(contentLength) && contentLength > MAX_WEBHOOK_BODY_BYTES) {
     return c.json({ error: { code: "WEBHOOK_BODY_TOO_LARGE" } }, 413);
   }
-  const env = c.env as Env & { ENV?: string; WAITLIST_RATE_SALT?: string };
-  if (env.ENV === "prod-kumiro") {
-    if (!env.WAITLIST_RATE_SALT) return c.json({ error: { code: "WEBHOOK_NOT_CONFIGURED" } }, 503);
-    const key = await digest(
-      env.WAITLIST_RATE_SALT + ":" + (c.req.header("cf-connecting-ip") ?? "unknown"),
-    );
-    if ((await bumped(env.DB, "webhook:all", 600)) || (await bumped(env.DB, "webhook:" + key, 100)))
-      return c.json({ error: { code: "RATE_LIMITED" } }, 429);
-  }
   const rawBody = await limitedBody(c.req.raw, MAX_WEBHOOK_BODY_BYTES);
   if (rawBody === null) return c.json({ error: { code: "WEBHOOK_BODY_TOO_LARGE" } }, 413);
   if (new TextEncoder().encode(rawBody).byteLength > MAX_WEBHOOK_BODY_BYTES) {
@@ -99,6 +96,15 @@ async function handleGitHubWebhook(
   ) {
     await recordHealth(c.env.DB, "signature_errors");
     return c.json({ error: { code: "WEBHOOK_SIGNATURE_INVALID" } }, 401);
+  }
+  const env = c.env as Env & { ENV?: string; WAITLIST_RATE_SALT?: string };
+  if (isDeployedEnv(env.ENV)) {
+    if (!env.WAITLIST_RATE_SALT) return c.json({ error: { code: "WEBHOOK_NOT_CONFIGURED" } }, 503);
+    const key = await digest(
+      env.WAITLIST_RATE_SALT + ":" + (c.req.header("cf-connecting-ip") ?? "unknown"),
+    );
+    if ((await bumped(env.DB, "webhook:all", 600)) || (await bumped(env.DB, "webhook:" + key, 100)))
+      return c.json({ error: { code: "RATE_LIMITED" } }, 429);
   }
 
   const deliveryId = c.req.header("x-github-delivery") ?? "";
@@ -253,16 +259,30 @@ async function processPullRequest(
         paths: violationPaths.slice(0, 50),
         total: violationPaths.length,
       };
+      let ciState: "pending" | "success" | "failure" = "pending";
+      if (action === "synchronize" && isGitHubConfigured(c.env)) {
+        const evaluated = await getPullRequestCiState(
+          githubClientFactory(c.env),
+          installationId,
+          repository,
+          number,
+          latestSha,
+        );
+        if (evaluated === "success" || evaluated === "failure") {
+          ciState = evaluated;
+        }
+      }
       await c.env.DB.prepare(
         `UPDATE artifact_github_state
-         SET head_sha = ?, ci_state = 'pending', mergeable = ?,
+         SET head_sha = ?, ci_state = ?, mergeable = ?,
              lease_check = CASE WHEN ? = 1 THEN ? ELSE lease_check END,
              violation_paths_json = CASE WHEN ? = 1 THEN ? ELSE violation_paths_json END,
              updated_at = ?
-         WHERE artifact_id = ?`,
+         WHERE artifact_id = ? AND org_id = ?`,
       )
         .bind(
           latestSha,
+          ciState,
           latestMergeable === null ? null : Number(latestMergeable),
           Number(recheckLease),
           leaseCheck,
@@ -270,6 +290,7 @@ async function processPullRequest(
           JSON.stringify(violationPathSummary),
           now,
           item.artifact_id,
+          item.org_id,
         )
         .run();
       await emitRoomEvent(c, item, "artifact.ci_updated", {
@@ -277,7 +298,7 @@ async function processPullRequest(
         task_id: item.task_id,
         pr_number: number,
         head_sha: latestSha,
-        ci_state: "pending",
+        ci_state: ciState,
         lease_check: changedHead ? leaseCheck : item.lease_check,
         ...(changedHead
           ? {
@@ -296,9 +317,9 @@ async function processPullRequest(
       await c.env.DB.prepare(
         `UPDATE artifact_github_state
          SET review_state = 'merged', mergeable = 1, updated_at = ?
-         WHERE artifact_id = ? AND head_sha = ?`,
+         WHERE artifact_id = ? AND org_id = ? AND head_sha = ?`,
       )
-        .bind(now, item.artifact_id, headSha)
+        .bind(now, item.artifact_id, item.org_id, headSha)
         .run();
       await emitRoomEvent(c, item, "artifact.merged", {
         artifact_id: item.artifact_id,
@@ -330,9 +351,9 @@ async function processPullRequestReview(c: Ctx, payload: Record<string, unknown>
   const now = new Date().toISOString();
   for (const item of tracked) {
     await c.env.DB.prepare(
-      "UPDATE artifact_github_state SET review_state = ?, updated_at = ? WHERE artifact_id = ?",
+      "UPDATE artifact_github_state SET review_state = ?, updated_at = ? WHERE artifact_id = ? AND org_id = ? AND review_state != 'merged'",
     )
-      .bind(reviewState, now, item.artifact_id)
+      .bind(reviewState, now, item.artifact_id, item.org_id)
       .run();
     await emitRoomEvent(c, item, "artifact.review_updated", {
       artifact_id: item.artifact_id,
@@ -372,9 +393,9 @@ async function processChecks(
       : "pending";
     if (item.ci_state === ciState) continue;
     await c.env.DB.prepare(
-      "UPDATE artifact_github_state SET ci_state = ?, updated_at = ? WHERE artifact_id = ? AND head_sha = ?",
+      "UPDATE artifact_github_state SET ci_state = ?, updated_at = ? WHERE artifact_id = ? AND org_id = ? AND head_sha = ?",
     )
-      .bind(ciState, now, item.artifact_id, headSha)
+      .bind(ciState, now, item.artifact_id, item.org_id, headSha)
       .run();
     if (ciState === "failure" || ciState === "success") {
       const author = await c.env.DB.prepare(
@@ -430,15 +451,15 @@ async function revokeInstallation(c: Ctx, payload: Record<string, unknown>): Pro
   await c.env.DB.prepare(
     `UPDATE artifact_github_state
      SET ci_state = 'unknown', updated_at = ?
-     WHERE artifact_id IN (
+     WHERE org_id = ? AND artifact_id IN (
        SELECT s.artifact_id
        FROM artifact_github_state s
        JOIN artifacts a ON a.id = s.artifact_id
        JOIN org_repos r ON r.org_id = a.org_id AND r.repo_full_name = s.repo_full_name
-       WHERE r.installation_id = ?
+       WHERE r.org_id = ? AND r.installation_id = ?
      )`,
   )
-    .bind(now, installationId)
+    .bind(now, installation.org_id, installation.org_id, installationId)
     .run();
   for (const item of contexts.results ?? []) {
     if (item.ci_state === "unknown") continue;

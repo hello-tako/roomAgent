@@ -95,6 +95,17 @@ describe("A8/A9/A15 configuration", () => {
     ).toBeNull();
     expect(returnToFor(settings, undefined)).toBe(WEB + "/auth/callback");
     expect(returnToFor(settings, WEB + "/x?y=1#frag")).toBe(WEB + "/x?y=1");
+    const consentNext =
+      "/app/oauth/mcp/consent?client_id=mcpo_0123456789abcdef0123456789abcdef" +
+      "&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback" +
+      "&code_challenge=" +
+      "c".repeat(86) +
+      "&code_challenge_method=S256&scope=room.read%20room.message.send&state=" +
+      "s".repeat(240);
+    const callbackWithConsent = `${WEB}/auth/callback?next=${encodeURIComponent(consentNext)}`;
+    expect(callbackWithConsent.length).toBeGreaterThan(512);
+    expect(returnToFor(settings, callbackWithConsent)).toBe(callbackWithConsent);
+    expect(returnToFor(settings, `${WEB}/auth/callback?next=${"x".repeat(2050)}`)).toBeNull();
     expect(returnToFor(settings, "https://evil.example.test/auth/callback")).toBeNull();
     expect(returnToFor(settings, "javascript:alert(1)")).toBeNull();
   });
@@ -135,9 +146,9 @@ describe("A2/H1 + A10 sign-in flow", () => {
     const cookies = back.headers.getSetCookie();
     expect(cookies).toHaveLength(2);
     expect(cookies.some((c) => c.startsWith("oauth_tx=;") && c.includes("Max-Age=0"))).toBe(true);
-    const pending = cookieValue(cookies, "oauth_pending")!;
+    const pending = cookieValue(cookies, "oauth_pending_github")!;
     expect(pending).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    const jar = { cookie: `oauth_pending=${pending}` };
+    const jar = { cookie: `oauth_pending_github=${pending}`, origin: WEB };
 
     const list = await app.request("/oauth/github/workspaces", { headers: jar }, settings);
     expect(await list.json()).toMatchObject({
@@ -152,7 +163,7 @@ describe("A2/H1 + A10 sign-in flow", () => {
         {
           method: "POST",
           headers: { ...jar, "content-type": "application/json" },
-          body: JSON.stringify({ name: "Fixture Space" }),
+          body: JSON.stringify({ name: "Fixture Space", terms_accepted: true }),
         },
         settings,
       );
@@ -178,8 +189,12 @@ describe("A2/H1 + A10 sign-in flow", () => {
 
     // Second sign-in with the same identity: picks the existing workspace (no duplicate).
     const again = await signIn(424201, "new-user@example.invalid");
-    const pending2 = cookieValue(again.headers.getSetCookie(), "oauth_pending")!;
-    const jar2 = { cookie: `oauth_pending=${pending2}`, "content-type": "application/json" };
+    const pending2 = cookieValue(again.headers.getSetCookie(), "oauth_pending_github")!;
+    const jar2 = {
+      cookie: `oauth_pending_github=${pending2}`,
+      origin: WEB,
+      "content-type": "application/json",
+    };
     const ws = (await (
       await app.request("/oauth/github/workspaces", { headers: jar2 }, settings)
     ).json()) as { workspaces: { id: string }[]; can_create: boolean };
@@ -190,7 +205,7 @@ describe("A2/H1 + A10 sign-in flow", () => {
       { method: "POST", headers: jar2, body: JSON.stringify({ name: "Second" }) },
       settings,
     );
-    expect(dupe.status).toBe(409);
+    expect(dupe.status).toBe(402);
     const session = await app.request(
       "/oauth/github/session",
       { method: "POST", headers: jar2, body: JSON.stringify({ workspace_id: body.workspace.id }) },
@@ -218,12 +233,16 @@ describe("A2/H1 + A10 sign-in flow", () => {
   it("cannot open a workspace the identity does not own", async () => {
     const { org } = await createStudio("OAuth Foreign");
     const back = await signIn(424203, "stranger@example.invalid");
-    const pending = cookieValue(back.headers.getSetCookie(), "oauth_pending")!;
+    const pending = cookieValue(back.headers.getSetCookie(), "oauth_pending_github")!;
     const res = await app.request(
       "/oauth/github/session",
       {
         method: "POST",
-        headers: { cookie: `oauth_pending=${pending}`, "content-type": "application/json" },
+        headers: {
+          cookie: `oauth_pending_github=${pending}`,
+          origin: WEB,
+          "content-type": "application/json",
+        },
         body: JSON.stringify({ workspace_id: org.id }),
       },
       settings,
@@ -242,8 +261,12 @@ describe("A2/H1 + A10 sign-in flow", () => {
       .run();
     const back = await signIn(424204, "access-owner@example.invalid");
     expect(new URL(back.headers.get("location")!).searchParams.get("oauth")).toBe("link_required");
-    const pending = cookieValue(back.headers.getSetCookie(), "oauth_pending")!;
-    const jar = { cookie: `oauth_pending=${pending}`, "content-type": "application/json" };
+    const pending = cookieValue(back.headers.getSetCookie(), "oauth_pending_github")!;
+    const jar = {
+      cookie: `oauth_pending_github=${pending}`,
+      origin: WEB,
+      "content-type": "application/json",
+    };
     expect(
       await (await app.request("/oauth/github/workspaces", { headers: jar }, settings)).json(),
     ).toMatchObject({ link_required: true });

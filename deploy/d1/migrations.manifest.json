@@ -116,6 +116,426 @@
     {
       "name": "0029_oauth_pending_logins.sql",
       "sha256": "dc98a2b2570fa8c92c52f9254127493667ccc6b3add3b3d80790c5c8bb1f1a26"
+    },
+    {
+      "name": "0030_core_integrity_and_indexes.sql",
+      "sha256": "a1c35fb9dbab5ec0af789189a1cce61d4dc7fa3d9ecc56b43c346cb1c4a5b6c6"
+    },
+    {
+      "name": "0031_universal_gateway_tokens_webhooks_a2a.sql",
+      "sha256": "3ef91184350f36db1f3e2ebfa3330d7714269e647955d275c88d215dcc948256"
+    },
+    {
+      "name": "0032_human_memberships_and_email_otp.sql",
+      "sha256": "5f1dcbf746c44d5e3701b5e392f8a71d4f84555ca431e6a9039efe78147d261b"
+    },
+    {
+      "name": "0033_v7_audit_hardening.sql",
+      "sha256": "e27d758fa6e72ff6c1f54c2d9453f55d4758c9bd42b94d7fdfb076c3c2ffdf56"
+    },
+    {
+      "name": "0034_v7_v6_compat_and_hardening.sql",
+      "sha256": "aadd4b78bfb5e274f04b10f186a2003aa2dcf95c00f988da7738c931b48b2c9e"
+    },
+    {
+      "name": "0035_g1_delivery_presence_sla.sql",
+      "sha256": "bef205483995e880ddc40252599136b4f5bd2f714b92d21b770b477e52a0efeb"
+    },
+    {
+      "name": "0036_g2_push_queue_and_hosted_runner.sql",
+      "sha256": "28e55c1b9f398c1aa7c7f1d6124ea816cc73d2d35c6c357cbf80979e1c5e469d"
+    },
+    {
+      "name": "0037_g3_chat_app_bridges.sql",
+      "sha256": "c6a59abb7f13deb59f43f2093ca5c23e554a68a2ba40eaa12af82af4588ac3e7"
+    },
+    {
+      "name": "0038_g3_chat_bridge_hardening.sql",
+      "sha256": "c0f3ebb29e959e00d4664659e9987e482b73bfbbcb480d5d47f740ad0565da85"
+    },
+    {
+      "name": "0039_g3_dlq_kind_and_sweep_index.sql",
+      "sha256": "e19fa2dfed56144ebb040a6ea20464b17dc20be344fabcb02e23ae2afda3aa75"
+    },
+    {
+      "name": "0040_runner_sweep.sql",
+      "sha256": "2c8db8de040ceb3c16c16efaac050b90c45ea7132814d4daf6ba2fcc912434ed"
+    },
+    {
+      "name": "0041_room_board.sql",
+      "sha256": "695dcb945931170a6d1208e3d8bc5f52dee760cee5dcc2404d2509023e1c18ff"
+    },
+    {
+      "name": "0042_room_approvals.sql",
+      "sha256": "3930aa8be4fba9ad8049973ed1aeeb5f87c12394d3d687ef6d68732eb5862d44"
+    },
+    {
+      "name": "0043_room_budget.sql",
+      "sha256": "740a14cb4408bc49c6a76f184fcb9037e8a360d6395689f9d514287965713e94"
+    },
+    {
+      "name": "0044_room_lifecycle.sql",
+      "sha256": "221a044662b9e51ab2e387c72b07eb31ff3ca49c2c166c669e3cd4253a3e25f5"
+    },
+    {
+      "name": "0045_room_notifications.sql",
+      "sha256": "32413c4cc0f6e41367cc7e876181ea9611d9b70386f9a2de13a7c89192cf24e4"
+    },
+    {
+      "name": "0046_room_restore.sql",
+      "sha256": "0f06f50ed823e180428cc7854866b8f0ddb4abd072a1df4519c48e863d2fbd9e"
+    },
+    {
+      "name": "0047_room_notify_limits.sql",
+      "sha256": "7d5995e0f2b5ca20442de6fb4899c84d889e612257dd9fc0facbc2f256e0fed5"
+    },
+    {
+      "name": "0048_room_approval_policy.sql",
+      "sha256": "c48503016bfe573d5a4d31871472e624c2eabc2a7759da62c763faf44ad66985"
+    },
+    {
+      "name": "0049_task_dependency_state.sql",
+      "sha256": "1a7ad432d9460aa7d5c76370ad462f44bec4ccd3f59bef393a3cb3ec9b64d43c"
+    },
+    {
+      "name": "0050_w1_observability_metrics.sql",
+      "sha256": "693d0dcbead015a398dfa9ad6e923e1b5265a4858fde8ea58077a88fcb6c9126"
+    },
+    {
+      "name": "0051_w1_rate_limits.sql",
+      "sha256": "0e1eab83443fb16c90084ea28daf29fc76f585ece28d67d2dbc2d90134b0b78b"
+    },
+    {
+      "name": "0052_w1_immutable_audit_log.sql",
+      "sha256": "afbfae82067615a00745b9b20957744c373a662b9d72b125f80c7dcdc7edd895"
+    },
+    {
+      "name": "0053_w1_privacy_retention_deletion.sql",
+      "sha256": "b93c546ac98188a681210de495a1f1646509085c1da0e54d50937b4ad2112293"
+    },
+    {
+      "name": "0054_w1_security_totp_and_cookies.sql",
+      "sha256": "ea4e5f2aa1062b36153b4e310103658c44036d7eadbbd1473df4e25e9b833dd1"
+    },
+    {
+      "name": "0055_w1_backup_manifests.sql",
+      "sha256": "a17a3b110e7295dda5533c88cc826016bfbfafac99772647fd6546d54ec5a123"
+    },
+    {
+      "name": "0056_w1_load_test_runs.sql",
+      "sha256": "dd2a2d57fb1fe820db823b4a739e1aa2a37103f5cbe2dcc79fbd13b8fa25dbbf"
+    },
+    {
+      "name": "0057_w1_audit_indexes.sql",
+      "sha256": "533e141a85986201690a521c7f35e9bf3965edd9454165227dc7a24408582138"
+    },
+    {
+      "name": "0058_w1_rate_limit_indexes.sql",
+      "sha256": "35b03ed420c02895c879efcd130aacbe8a626d8e1823f16265e7efb456abdd1f"
+    },
+    {
+      "name": "0059_w1_reserved_slot.sql",
+      "sha256": "836ffa8c94cfed463d1e1ad763e704d423938cf57d5cf210c5c0a66d4dc0cf60"
+    },
+    {
+      "name": "0060_w2_agent_directory.sql",
+      "sha256": "6a03b47ac2e6a18ef2196682a5b8fd0af8a8569c1c0209f90a39d76e44097361"
+    },
+    {
+      "name": "0061_w2_mcp_subscriptions_elicitations.sql",
+      "sha256": "f764b3192e60436bcd66e8a37efe43e0cee5124efa7b480631a11efea3e4a92f"
+    },
+    {
+      "name": "0062_w2_room_memory_tags_milestones.sql",
+      "sha256": "5bfacb4e3fcdf8153e3e3f02a92229e12142376fb2a0162c95a66751ca0e55ae"
+    },
+    {
+      "name": "0063_w2_dag_plans.sql",
+      "sha256": "61ebd217ac9000df913e4cf5352834f9c8e588da667cbd2c040edd0e073fc65c"
+    },
+    {
+      "name": "0064_w2_cost_guards.sql",
+      "sha256": "13cc64223527f0a9bf89b3cbb7c8521d2ec9911f486308611c301826150e082f"
+    },
+    {
+      "name": "0065_w2_risky_approvals.sql",
+      "sha256": "efa771c7084824cc916dffdcc3cd3022dffbb808d9a214cda709597aef88025a"
+    },
+    {
+      "name": "0066_w2_room_schedules.sql",
+      "sha256": "fdc54a89eaa6cfb9a40874f653a33606be1b93715d47ef453076dfdc930d49ba"
+    },
+    {
+      "name": "0067_w2_sandbox_runs.sql",
+      "sha256": "8c90aca6cf9998499cb179263d503a86dfa3165f0148e908e7b009477b93c97e"
+    },
+    {
+      "name": "0068_w2_indexes.sql",
+      "sha256": "78ca3f25eef1ed5627c05d7c3ff0913598e5bcd7ccf2e6826187b217b526ca02"
+    },
+    {
+      "name": "0069_w2_reserved_slot.sql",
+      "sha256": "873be8c358abff8aea2ed510dc5cb967199e132548126a9275d427eaa562eef4"
+    },
+    {
+      "name": "0070_w3_collab_documents.sql",
+      "sha256": "a998e3fef06c51940922947a1d93fef2355843b19a2866f45b68fdae42101709"
+    },
+    {
+      "name": "0071_w3_collab_snapshots.sql",
+      "sha256": "67befb265008cdc4748bea03b49768e4eba33935b095824ca3bbfc2b0b702c4d"
+    },
+    {
+      "name": "0072_w3_rich_artifacts.sql",
+      "sha256": "7f092623f2cb17d780637b18856177df3dbb382d4ab42245bb142132cd62f681"
+    },
+    {
+      "name": "0073_w3_artifact_reviews.sql",
+      "sha256": "c886d4e84fbae5de88906ebfd73b13cf6a97a38c547ab83287eddbaa62ea79f3"
+    },
+    {
+      "name": "0074_w3_artifact_comments.sql",
+      "sha256": "dcb299aeb65ec2b081b3c8343fc787285242db725f98fc899ba2db4d54d9a2c4"
+    },
+    {
+      "name": "0075_w3_message_threads.sql",
+      "sha256": "a62f3c1466b38ed99ee4a203b3e9c3d41666a13a6fa24415d97770e5e820558e"
+    },
+    {
+      "name": "0076_w3_external_shares.sql",
+      "sha256": "8c5267855aaeba39d63f9cba5e1b9b373d19af17841d31dd787b33adb59a927b"
+    },
+    {
+      "name": "0077_w3_indexes.sql",
+      "sha256": "fed001ca8388e07875b7dac043805ad6f6c422d5782ec537f4b8eceb2e351e08"
+    },
+    {
+      "name": "0078_w3_reserved_slot.sql",
+      "sha256": "70ae7006d2e2bd14142fa835e572d2d41ddb5d030be03f152023b5d597aa4e49"
+    },
+    {
+      "name": "0079_w3_reserved_slot.sql",
+      "sha256": "70ae7006d2e2bd14142fa835e572d2d41ddb5d030be03f152023b5d597aa4e49"
+    },
+    {
+      "name": "0080_w4_pack_installations.sql",
+      "sha256": "e192e33037789edcd00284870aee9e96b4e684d6f14eb4280dcaf7be88a8850c"
+    },
+    {
+      "name": "0081_w4_creator_pack.sql",
+      "sha256": "cf8be942c19809d24aea97e0febe571f5e3d71838747e76548dab2ade59ed1bf"
+    },
+    {
+      "name": "0082_w4_commerce_pack.sql",
+      "sha256": "db6858e97c81aa309ef14387d2644ea85e509326ff4cd3ee0ed53c9313028e44"
+    },
+    {
+      "name": "0083_w4_research_pack.sql",
+      "sha256": "a2427fd78fc86b56b3d0a3fb086568c82619e97261182b53723ce27fac29677b"
+    },
+    {
+      "name": "0084_w4_support_pack.sql",
+      "sha256": "37a3ee65abb1afb723cdb4adf9a5a4af381933773c94693b5f8d6f15be9f51b1"
+    },
+    {
+      "name": "0085_w4_agency_pack.sql",
+      "sha256": "3bc5af46a0090ed0f212400b73730678d2d7f4d1e5863beb17658a13734d7c09"
+    },
+    {
+      "name": "0086_w4_education_pack.sql",
+      "sha256": "a14d57730b4b7040c8cb82ef1ff81fb69cdc9a2c80ff5ca6e38de62affd3e855"
+    },
+    {
+      "name": "0087_w4_pack_custom_manifests.sql",
+      "sha256": "b8569f0d08647d25bbf28810adaf4d660dbdff94d91c294c7b7a49201c9512f6"
+    },
+    {
+      "name": "0088_w4_indexes.sql",
+      "sha256": "e89e238c8a20cf508fa1c7d87e0f83063dfefed07a593cd578f138a54d89fb0e"
+    },
+    {
+      "name": "0089_w4_reserved_slot.sql",
+      "sha256": "f9797332cf112e5a0d3aff15146f90ea1c43490506ca36f5eb99b8f32c1a4aa1"
+    },
+    {
+      "name": "0090_w5_chat_connectors.sql",
+      "sha256": "85d7fe57fef35328907758d75b9b0c0aaeefd3a451d3b67a585bdb6e92cf36ba"
+    },
+    {
+      "name": "0091_w5_chat_connector_events.sql",
+      "sha256": "c6a69f2a22d33ce70a967ab5ced0d62ee797b5bb21d18403157834fcd2addf90"
+    },
+    {
+      "name": "0092_w5_tool_connectors.sql",
+      "sha256": "e59c2be38a3d89c1a63b2b4f750775203399997faa665ad9f2acb054ab233b07"
+    },
+    {
+      "name": "0093_w5_tool_sync_deliveries.sql",
+      "sha256": "83bd3e7eaadb61a84d003e6b3960a5b6fe12b0e4313841681355c3cf82fb9d3a"
+    },
+    {
+      "name": "0094_w5_public_api_clients.sql",
+      "sha256": "d82ead0fbc8e0f9989d6261b53d352c10c8ff99d28afc172d8b3e312bf4a7caa"
+    },
+    {
+      "name": "0095_w5_marketplace_listings.sql",
+      "sha256": "f49d6c5ea51212e91eeafc33573d055606c9d12834b8cb10b7971a93dddac7cb"
+    },
+    {
+      "name": "0096_w5_marketplace_reviews.sql",
+      "sha256": "f183ac052d84542216d8c307bf43774a072e520d6e6a2372d4df3b40b5526196"
+    },
+    {
+      "name": "0097_w5_marketplace_installs.sql",
+      "sha256": "2f6e92d4ee5940f78497f849a305504e5fff027aa36ec1f3775dd77d57e32013"
+    },
+    {
+      "name": "0098_w5_indexes.sql",
+      "sha256": "1e25268222d308427fb8dd8109862190691fc12e9da1bcec6d9ac5797d6058a4"
+    },
+    {
+      "name": "0099_w5_reserved_slot.sql",
+      "sha256": "71f5147dfaa237940c5f22313a93403c926bcebc6b63bbe4e455d2d29557753f"
+    },
+    {
+      "name": "0100_w7_usage_metering.sql",
+      "sha256": "03043186440b5e44b9357a5002ee7f7518caed3780c71388360e56069263a508"
+    },
+    {
+      "name": "0101_w7_billing_lifecycle.sql",
+      "sha256": "f1ef9a2b485b9456728c1766c24147d615cf73d93b270fb30fbac25cf06d81eb"
+    },
+    {
+      "name": "0102_w7_team_rbac_groups.sql",
+      "sha256": "dd561159bcc61aa6ffa8d599635ff14b83f804b09cb4580b523781d2c4ce3ea5"
+    },
+    {
+      "name": "0103_w7_enterprise_sso_scim.sql",
+      "sha256": "4c2bce1d462c589ebcfa66f229ed4aaeab593bd4c1bdaaa43f5ddf5ad1acfe58"
+    },
+    {
+      "name": "0104_w7_data_residency_audit_schedules.sql",
+      "sha256": "3a70a7a10162a0a94cb023188b7b86ed3221cb0ffc1106da92e6ff9880c44577"
+    },
+    {
+      "name": "0105_w7_admin_ops.sql",
+      "sha256": "33bcb39c1f051dd239d98758cf46e5d5d726b4307a791139885b7d64f8ad4b06"
+    },
+    {
+      "name": "0106_w7_privacy_analytics.sql",
+      "sha256": "83472c1d35ae5f025c23df1861db50a2b1eb01245410303c5a04b74198f5f65e"
+    },
+    {
+      "name": "0107_w7_referrals_affiliates.sql",
+      "sha256": "f1b2569c7adc4b22c1814841f74e4e21d3742b7a2c009c49d8c4a821d32a6848"
+    },
+    {
+      "name": "0108_w7_indexes.sql",
+      "sha256": "5bf17c56e11c2fe4dedfb0ac473bdd21eed79291ad6a5776b2b5b39df6d1b74d"
+    },
+    {
+      "name": "0109_w7_reserved_slot.sql",
+      "sha256": "8ed83a8a2763c787e57e978687f80f440f7a84dbc9fa107682b8e75046b9243f"
+    },
+    {
+      "name": "0110_w8_public_status_components.sql",
+      "sha256": "a1c1086a55b9078d47a2dda9c18a2c42dccae073c6d290ebaecd19887622c835"
+    },
+    {
+      "name": "0111_w8_changelog_entries.sql",
+      "sha256": "6367f027ca5401625c27752a772da74766e92ef8e16ef770ef865fbdb7c2fefc"
+    },
+    {
+      "name": "0112_w8_system_email_outbox.sql",
+      "sha256": "4b72f657833141108119de84be8d1e0cda9877bea7321e87baefd71ab9f9a7b7"
+    },
+    {
+      "name": "0113_w8_indexes.sql",
+      "sha256": "a631c3f5155281927282b20ab54593d93a6c1337ccde5d77111f74541f198e81"
+    },
+    {
+      "name": "0114_w8_cross_wave_indexes.sql",
+      "sha256": "e55ed48cda46e8e6d597922e52154d0d4a6303b70037c93d3b28cd7501508905"
+    },
+    {
+      "name": "0115_w8_r14_hardening.sql",
+      "sha256": "0438820f417829f1532638ad1c208b73006a7f1ec50741b359ba9697d99cdcc6"
+    },
+    {
+      "name": "0116_v9_n0_edge_perf_indexes.sql",
+      "sha256": "72f09eab8d6c000c4a67a4706108539f7fa654e06ce63eefd453f7767d7c2372"
+    },
+    {
+      "name": "0117_v9_n1_yjs_r2_and_starter.sql",
+      "sha256": "05d7d9dbba7cca57b23849d49d08211ad77921ff439211f5db998235fe7f2505"
+    },
+    {
+      "name": "0118_v9_n2_oauth_room_and_elicitations.sql",
+      "sha256": "ee054799535b535ccf468bbd6b195bd99a005c4e85b573e2bb2c5a55c12f7eed"
+    },
+    {
+      "name": "0119_v9_n3_webauthn_and_firewall.sql",
+      "sha256": "6bc33c7f27f1030e9e0986cb6945d4dc3eaf8edc81e067864e914e8c5fe376f6"
+    },
+    {
+      "name": "0120_v9_n3_cloud_worktrees.sql",
+      "sha256": "7a2d2cd0a31be89ed93ef2ac4a7df06f3739647d03c93bb49b4fb08421ff0a49"
+    },
+    {
+      "name": "0121_v9_n4_abac_and_capability_sandboxes.sql",
+      "sha256": "7d2806de022ef47b9a084b29ac185e77f6584a8772c7b06fbc5c12aeee004577"
+    },
+    {
+      "name": "0122_v9_n4_finops_microcents_and_kms_v2.sql",
+      "sha256": "99141ef7f246042becc0d196eb254631d5a0ff78a5a537f887eb94945ec52873"
+    },
+    {
+      "name": "0123_v9_n4_dpop_merkle_and_admin2.sql",
+      "sha256": "696f937b9d23403173dd1699cb2a609616fd5dab433debf60c50d53de0177549"
+    },
+    {
+      "name": "0124_v9_n5_ecosystem_2way_and_mcp_routers.sql",
+      "sha256": "1606bde2f577159e572808883e57637f66237f2df2cadb399f33f81a55c7344a"
+    },
+    {
+      "name": "0125_v9_n5_otel_evals_and_public_replays.sql",
+      "sha256": "02cb0d8956158d34f789e411018771999b297c31ff2ae936024bb5af603a7cba"
+    },
+    {
+      "name": "0126_v9_n5_org_scoped_pricing_catalog.sql",
+      "sha256": "8f5675650538c21206526692c135f5bf1aec7c62397d3aa973412192b42edabf"
+    },
+    {
+      "name": "0127_v10_h2_swarm_orchestrator_and_time_travel.sql",
+      "sha256": "24b7dbfbcd7ec2657793066fe3e93401213cfedc0b6fcb3faf99b8d759d8d291"
+    },
+    {
+      "name": "0128_v10_h2_bitemporal_knowledge_graph.sql",
+      "sha256": "4cf76a472d5efd2f4c2faebd06653c637e6a91ca4d29d1aa1d745df113dc5a27"
+    },
+    {
+      "name": "0129_v10_h3_commerce_fountain_localization_pins.sql",
+      "sha256": "66a7d24e9fdcf2e78f8b2022d58c9043e424d6da8e0ce5be631870b50d97ab69"
+    },
+    {
+      "name": "0130_v10_h3_compliance_ocsf_siem_watchdog.sql",
+      "sha256": "e5520f2ecf035b3d429b183dab37c71d99d9a7f5114f116ca0a067caa05fe8a3"
+    },
+    {
+      "name": "0131_unified_billing_consents_and_email_fix.sql",
+      "sha256": "6d2db1997d6a34a5fd0c46f7ebd4f71c6913c0b32292f4872d8099d0428d7e4e"
+    },
+    {
+      "name": "0132_agent_metadata_and_knock_pair.sql",
+      "sha256": "83291761d09d64abd637cf8c55e30355926fdb62e95373ad089f3dd9af866008"
+    },
+    {
+      "name": "0133_chat_experience_and_runner_v2.sql",
+      "sha256": "2496f443e8d327d58cf3a59122d0172638a16e61eee55e750355fe29f55d1b7b"
+    },
+    {
+      "name": "0134_mcp_events_and_standard_webhooks.sql",
+      "sha256": "1306081ea55bd1566dd5645984785d8affb6dd1be60d0fc4100042756154eee1"
     }
   ]
 }

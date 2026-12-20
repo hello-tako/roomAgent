@@ -1,4 +1,5 @@
-import { parseDomainEvent, type DomainEvent } from "@ai-company/domain";
+import { notifyRoom } from "@ai-company/room";
+import { isId, parseDomainEvent, redactSecrets, type DomainEvent } from "@ai-company/domain";
 import {
   AGENT_DELIVERY_QUEUE,
   DEAD_LETTER_QUEUE,
@@ -15,17 +16,295 @@ import {
   SECURITY_EVIDENCE_EVENT,
   notifyProductionTaskEvidence,
 } from "../production-task-workflow";
+import {
+  cancelDodoSubscriptionForRetry,
+  isRealUpstreamDodoSubId,
+  type BillingEnv,
+} from "../billing-service";
+import {
+  executeChatBridgeJob,
+  isChatBridgeJob,
+  sanitizeChatBridgeDeadLetterPayload,
+} from "../chat-bridges";
+import { executeHostedRunnerJob } from "../hosted-runner";
+import {
+  enqueueDomainPushJobs,
+  executeMcpEventJob,
+  executePushDeliveryJob,
+  isHostedRunnerJob,
+  isMcpEventJob,
+  isPushDeadLetterNotice,
+  isPushDeliveryJob,
+  recordPushDeadLetter,
+} from "../push-queue";
+import { DeliveryInProgress } from "../room-approvals";
+import { isUltraFlagEnabled } from "../ultra-flags";
+import {
+  isSpeculativeBranchRoom,
+  recordSpeculativeShadowOutbound,
+} from "../v10-time-travel-branching";
+import { enqueueMcpEventDeliveries } from "../v11-mcp-events";
+import { isV7GatewayEnabled } from "../v7-flag";
+import { recordSensitiveAuditIfEnabled } from "../w1-audit-log";
+import { dispatchW5PublicApiWebhooks } from "../w5-public-api-sdk";
+import { recordServerUsageMeters } from "../w7-metering-billing";
+import {
+  isTransactionalEmailQueueJob,
+  markTransactionalEmailDeadLetter,
+  processTransactionalEmailJob,
+} from "../w8-status-emails";
 
 const DELIVERY_TIMEOUT_MS = 5_000;
+const MCP_EXTENDED_EVENT_TYPES = new Set([
+  "message.created",
+  "room.message.created",
+  "room.message.mentioned",
+  "task.updated",
+  "approval.requested",
+]);
+const TASK_UPDATE_MCP_EVENT_TYPES = new Set([
+  "task.acknowledged",
+  "task.delivered",
+  "task.started",
+  "task.submitted",
+  "task.revision_requested",
+  "task.approved",
+  "task.completed",
+  "task.paused",
+  "task.resumed",
+  "task.failed",
+  "task.cancelled",
+]);
 
-type EventBindings = Env;
+interface McpExtendedDomainEvent {
+  eventId: string;
+  orgId: string;
+  roomId: string;
+  type:
+    | "message.created"
+    | "room.message.created"
+    | "room.message.mentioned"
+    | "task.updated"
+    | "approval.requested";
+  payload: Record<string, unknown>;
+  mentionedEmployeeIds: string[];
+}
 
-export async function handleQueue(batch: MessageBatch<unknown>, env: EventBindings): Promise<void> {
+function collectEmployeeIds(raw: unknown, out: Set<string>): void {
+  if (!Array.isArray(raw)) return;
+  for (const item of raw) {
+    if (typeof item === "string" && isId(item, "emp")) {
+      out.add(item);
+    }
+  }
+}
+
+function extractMentionedEmployeeIds(
+  rec: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): string[] {
+  const ids = new Set<string>();
+  collectEmployeeIds(rec.mentioned_employee_ids, ids);
+  collectEmployeeIds(payload.mentioned_employee_ids, ids);
+  collectEmployeeIds(payload.mentions, ids);
+  if (typeof payload.mentions_json === "string" && payload.mentions_json.length > 0) {
+    try {
+      collectEmployeeIds(JSON.parse(payload.mentions_json), ids);
+    } catch {
+      // Ignore malformed mentions_json.
+    }
+  }
+  return [...ids];
+}
+
+function parseMcpExtendedDomainEvent(value: unknown): McpExtendedDomainEvent | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const rec = value as Record<string, unknown>;
+  if (rec.event_version !== undefined && rec.event_version !== 1) return null;
+  if (
+    typeof rec.type !== "string" ||
+    !MCP_EXTENDED_EVENT_TYPES.has(rec.type) ||
+    typeof rec.event_id !== "string" ||
+    rec.event_id.length === 0 ||
+    rec.event_id.length > 128 ||
+    typeof rec.org_id !== "string" ||
+    !isId(rec.org_id, "org") ||
+    typeof rec.room_id !== "string" ||
+    !isId(rec.room_id, "room")
+  ) {
+    return null;
+  }
+  const payload =
+    rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload)
+      ? (rec.payload as Record<string, unknown>)
+      : {};
+  return {
+    eventId: rec.event_id,
+    orgId: rec.org_id,
+    roomId: rec.room_id,
+    type: rec.type as McpExtendedDomainEvent["type"],
+    payload,
+    mentionedEmployeeIds: extractMentionedEmployeeIds(rec, payload),
+  };
+}
+
+type EventBindings = BillingEnv;
+
+interface DodoCancelRetryJob {
+  kind: "v12_dodo_cancel_retry";
+  org_id: string;
+  dodo_subscription_id: string;
+}
+
+function isDodoCancelRetryJob(value: unknown): value is DodoCancelRetryJob {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    rec.kind === "v12_dodo_cancel_retry" &&
+    typeof rec.org_id === "string" &&
+    typeof rec.dodo_subscription_id === "string"
+  );
+}
+
+async function processDodoCancelRetryJob(
+  env: EventBindings,
+  job: DodoCancelRetryJob,
+): Promise<void> {
+  const orgId = job.org_id.trim();
+  const subId = job.dodo_subscription_id.trim();
+  if (!orgId || !subId || /[\r\n\0/]/.test(subId) || subId.length > 160) {
+    return;
+  }
+  const isSynthetic =
+    subId.startsWith("admin_trial:") ||
+    subId.startsWith("admin_override:") ||
+    subId.startsWith("legacy_v2:") ||
+    subId.startsWith("sub_local_") ||
+    subId.startsWith("sub_local:");
+  if (isSynthetic || !isRealUpstreamDodoSubId(subId)) {
+    if (isSynthetic) {
+      const nowIso = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE billing_subscriptions
+           SET dodo_cancel_pending = 0, updated_at = ?
+           WHERE org_id = ? AND dodo_subscription_id = ? AND dodo_cancel_pending = 1`,
+        ).bind(nowIso, orgId, subId),
+        env.DB.prepare(
+          `UPDATE organizations
+           SET deletion_status = 'ready', updated_at = ?
+           WHERE id = ?
+             AND deletion_status = 'deletion_retry_pending'
+             AND NOT EXISTS (
+               SELECT 1 FROM billing_subscriptions
+               WHERE org_id = ? AND dodo_cancel_pending = 1 AND dodo_subscription_id != ?
+             )`,
+        ).bind(nowIso, orgId, orgId, subId),
+      ]);
+    }
+    return;
+  }
+
+  const res = await cancelDodoSubscriptionForRetry(env, orgId, subId);
+  const nowIso = new Date().toISOString();
+  if (res.ok) {
+    await env.DB.prepare(
+      `UPDATE organizations
+       SET deletion_status = 'ready', updated_at = ?
+       WHERE id = ?
+         AND deletion_status = 'deletion_retry_pending'
+         AND NOT EXISTS (
+           SELECT 1 FROM billing_subscriptions
+           WHERE org_id = ? AND dodo_cancel_pending = 1 AND dodo_subscription_id != ?
+         )`,
+    )
+      .bind(nowIso, orgId, orgId, subId)
+      .run();
+    return;
+  }
+  if (res.status === 0 || res.status >= 500 || res.status === 429 || res.status === 408) {
+    // Bump updated_at so ORDER BY updated_at ASC LIMIT 20 rotates fairly across pending orgs.
+    await env.DB.prepare(
+      `UPDATE billing_subscriptions
+       SET updated_at = ?
+       WHERE org_id = ? AND dodo_subscription_id = ? AND dodo_cancel_pending = 1`,
+    )
+      .bind(nowIso, orgId, subId)
+      .run()
+      .catch(() => {});
+    throw new EventDeliveryError(`DODO_CANCEL_HTTP_${res.status}`);
+  }
+  const isPermanentClientError =
+    res.status === 400 || res.status === 404 || res.status === 410 || res.status === 422;
+  if (isPermanentClientError) {
+    const nextProviderStatus =
+      res.status === 404 || res.status === 410 ? "cancelled" : `cancel_rejected_${res.status}`;
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE billing_subscriptions
+         SET dodo_cancel_pending = 0,
+             provider_status = CASE WHEN lower(status) = 'refunded' THEN provider_status ELSE ? END,
+             updated_at = ?
+         WHERE org_id = ? AND dodo_subscription_id = ? AND dodo_cancel_pending = 1`,
+      ).bind(nextProviderStatus, nowIso, orgId, subId),
+      env.DB.prepare(
+        `UPDATE organizations
+         SET deletion_status = 'ready', updated_at = ?
+         WHERE id = ?
+           AND deletion_status = 'deletion_retry_pending'
+           AND NOT EXISTS (
+             SELECT 1 FROM billing_subscriptions
+             WHERE org_id = ? AND dodo_cancel_pending = 1 AND dodo_subscription_id != ?
+           )`,
+      ).bind(nowIso, orgId, orgId, subId),
+    ]);
+    await recordSensitiveAuditIfEnabled(env, {
+      orgId,
+      actorType: "system",
+      actorId: "v12_dodo_cancel_retry",
+      category: "billing.event",
+      action: "billing.dodo_cancel_retry.permanent_error",
+      targetType: "subscription",
+      targetId: subId,
+      metadata: { status: res.status, provider_status: nextProviderStatus },
+    }).catch(() => {});
+  } else {
+    // Non-permanent 4xx (e.g. 401/403 credential issue): rotate updated_at so other orgs are not starved.
+    await env.DB.prepare(
+      `UPDATE billing_subscriptions
+       SET updated_at = ?
+       WHERE org_id = ? AND dodo_subscription_id = ? AND dodo_cancel_pending = 1`,
+    )
+      .bind(nowIso, orgId, subId)
+      .run()
+      .catch(() => {});
+  }
+  console.error(
+    JSON.stringify({
+      level: "error",
+      scope: "v12_dodo_cancel_retry",
+      org_id: orgId,
+      status: res.status,
+      cleared: isPermanentClientError,
+    }),
+  );
+}
+
+export async function handleQueue(
+  batch: MessageBatch<unknown>,
+  env: EventBindings,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+): Promise<void> {
+  void ctx;
   for (const message of batch.messages) {
     try {
       await dispatch(batch.queue, message, env);
       message.ack();
     } catch (error) {
+      if (error instanceof DeliveryInProgress) {
+        message.retry({ delaySeconds: 16 });
+        continue;
+      }
       noteFailure(batch.queue, error);
       message.retry();
     }
@@ -37,27 +316,15 @@ async function dispatch(
   message: Message<unknown>,
   env: EventBindings,
 ): Promise<void> {
-  if (
-    queue === DOMAIN_EVENTS_QUEUE ||
-    queue === "kumiro-domain-events" ||
-    queue === "kumiro-prod-domain-events"
-  ) {
+  if (queue === DOMAIN_EVENTS_QUEUE || queue.endsWith("-domain-events")) {
     await consumeDomain(message, env);
     return;
   }
-  if (
-    queue === AGENT_DELIVERY_QUEUE ||
-    queue === "kumiro-agent-delivery" ||
-    queue === "kumiro-prod-agent-delivery"
-  ) {
+  if (queue === AGENT_DELIVERY_QUEUE || queue.endsWith("-agent-delivery")) {
     await consumeDelivery(message, env);
     return;
   }
-  if (
-    queue === DEAD_LETTER_QUEUE ||
-    queue === "kumiro-dead-letter" ||
-    queue === "kumiro-prod-dead-letter"
-  ) {
+  if (queue === DEAD_LETTER_QUEUE || queue.endsWith("-dead-letter")) {
     await consumeDeadLetter(message, env, queue);
     return;
   }
@@ -65,6 +332,20 @@ async function dispatch(
 }
 
 async function consumeDomain(message: Message<unknown>, env: EventBindings): Promise<void> {
+  if (isTransactionalEmailQueueJob(message.body)) {
+    const outcome = await processTransactionalEmailJob(env, message.body);
+    if (!outcome.ok && outcome.retryable) {
+      if (outcome.code === "EMAIL_CLAIM_IN_PROGRESS") {
+        throw new DeliveryInProgress("EMAIL_CLAIM_IN_PROGRESS");
+      }
+      throw new EventDeliveryError(outcome.code);
+    }
+    return;
+  }
+  if (isDodoCancelRetryJob(message.body)) {
+    await processDodoCancelRetryJob(env, message.body);
+    return;
+  }
   await bumpEventCounter(env, "domain");
   if (await takeEventFault(env, FAULT_CRASH)) {
     throw new EventDeliveryError("CONSUMER_CRASH");
@@ -74,7 +355,66 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
   }
   const event = parseDomainEvent(message.body);
   if (!event) {
-    throw new EventDeliveryError("INVALID_EVENT");
+    const mcpEvent = parseMcpExtendedDomainEvent(message.body);
+    if (!mcpEvent) {
+      throw new EventDeliveryError("INVALID_EVENT");
+    }
+    if (
+      mcpEvent.payload.source === "inbound_webhook" ||
+      mcpEvent.payload.agent_turn_paused === true ||
+      mcpEvent.payload.bridge_allow_agent_trigger === false ||
+      (mcpEvent.payload.actor_type === "external_chat" &&
+        mcpEvent.payload.bridge_allow_agent_trigger !== true)
+    )
+      return;
+    if (await isSpeculativeBranchRoom(env.DB, mcpEvent.orgId, mcpEvent.roomId)) {
+      return;
+    }
+    const basePayload = {
+      event_id: mcpEvent.eventId,
+      room_id: mcpEvent.roomId,
+      type: mcpEvent.type,
+      payload: mcpEvent.payload,
+    };
+    if (mcpEvent.type === "message.created" || mcpEvent.type === "room.message.created") {
+      await enqueueMcpEventDeliveries(env, {
+        orgId: mcpEvent.orgId,
+        roomId: mcpEvent.roomId,
+        eventId: mcpEvent.eventId,
+        eventType: "room.message.created",
+        payload: basePayload,
+      });
+      if (mcpEvent.mentionedEmployeeIds.length > 0) {
+        await enqueueMcpEventDeliveries(env, {
+          orgId: mcpEvent.orgId,
+          roomId: mcpEvent.roomId,
+          eventId: mcpEvent.eventId,
+          eventType: "room.message.mentioned",
+          payload: basePayload,
+          targetEmployeeIds: mcpEvent.mentionedEmployeeIds,
+        });
+      }
+    } else if (mcpEvent.type === "room.message.mentioned") {
+      if (mcpEvent.mentionedEmployeeIds.length > 0) {
+        await enqueueMcpEventDeliveries(env, {
+          orgId: mcpEvent.orgId,
+          roomId: mcpEvent.roomId,
+          eventId: mcpEvent.eventId,
+          eventType: "room.message.mentioned",
+          payload: basePayload,
+          targetEmployeeIds: mcpEvent.mentionedEmployeeIds,
+        });
+      }
+    } else {
+      await enqueueMcpEventDeliveries(env, {
+        orgId: mcpEvent.orgId,
+        roomId: mcpEvent.roomId,
+        eventId: mcpEvent.eventId,
+        eventType: mcpEvent.type,
+        payload: basePayload,
+      });
+    }
+    return;
   }
   const at = new Date().toISOString();
   await insertDomain(env, event, at);
@@ -94,9 +434,108 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
   if (event.type === "task.delivered" || event.type === "task.acknowledged") {
     await env.AGENT_DELIVERY.send(event);
   }
+  // V7/G2: Enqueue outbound webhooks, A2A push & assignee wakes onto AGENT_DELIVERY (zero waitUntil).
+  if (isV7GatewayEnabled(env)) {
+    if (event.type === "task.completed" && event.room_id)
+      await notifyRoom(env.DB, event.org_id, event.room_id, "completed", event.event_id);
+    const eventRoomId =
+      typeof event.room_id === "string" && event.room_id.length > 0 ? event.room_id : null;
+    if (
+      eventRoomId &&
+      isUltraFlagEnabled(env, "V10_TIME_TRAVEL_BRANCHING_ENABLED") &&
+      (await isSpeculativeBranchRoom(env.DB, event.org_id, eventRoomId))
+    ) {
+      await recordSpeculativeShadowOutbound(env.DB, event.org_id, eventRoomId, {
+        connector: "domain_push",
+        action: event.type,
+        target: `${event.subject_type}:${event.subject_id}`,
+        actor_id: event.actor_id,
+        timestamp: event.occurred_at,
+        payload: {
+          event_id: event.event_id,
+          event_type: event.type,
+          subject_type: event.subject_type,
+          subject_id: event.subject_id,
+          payload: event.payload,
+        },
+      }).catch(() => {});
+    } else {
+      await enqueueDomainPushJobs(env, event);
+    }
+  }
+  if (
+    typeof event.room_id === "string" &&
+    event.room_id.length > 0 &&
+    (event.type === "task.assigned" || TASK_UPDATE_MCP_EVENT_TYPES.has(event.type))
+  ) {
+    const mcpEventType = event.type === "task.assigned" ? "task.assigned" : "task.updated";
+    await enqueueMcpEventDeliveries(env, {
+      orgId: event.org_id,
+      roomId: event.room_id,
+      eventId: event.event_id,
+      eventType: mcpEventType,
+      payload: {
+        event_id: event.event_id,
+        room_id: event.room_id,
+        type: event.type,
+        actor_type: event.actor_type,
+        actor_id: event.actor_id,
+        subject_type: event.subject_type,
+        subject_id: event.subject_id,
+        seq: event.seq,
+        occurred_at: event.occurred_at,
+        payload: event.payload,
+      },
+    });
+  }
+  if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")) {
+    const isTaskDone = event.type === "task.completed";
+    const storageSize =
+      event.type === "artifact.version.created" &&
+      typeof event.payload.size === "number" &&
+      Number.isInteger(event.payload.size) &&
+      event.payload.size > 0
+        ? event.payload.size
+        : 0;
+    if (isTaskDone || storageSize > 0) {
+      await recordServerUsageMeters(env, event.org_id, {
+        ...(isTaskDone ? { tasks_completed: 1 } : {}),
+        ...(storageSize > 0 ? { storage_bytes: storageSize } : {}),
+      }).catch(() => {});
+    }
+  }
+  if (isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED")) {
+    await dispatchW5PublicApiWebhooks(env, event.org_id, event.type, {
+      event_id: event.event_id,
+      room_id: event.room_id,
+      actor_type: event.actor_type,
+      actor_id: event.actor_id,
+      subject_type: event.subject_type,
+      subject_id: event.subject_id,
+      seq: event.seq,
+      occurred_at: event.occurred_at,
+      payload: event.payload,
+    });
+  }
 }
 
 async function consumeDelivery(message: Message<unknown>, env: EventBindings): Promise<void> {
+  if (isMcpEventJob(message.body)) {
+    await executeMcpEventJob(env, message.body);
+    return;
+  }
+  if (isPushDeliveryJob(message.body)) {
+    if (isV7GatewayEnabled(env)) await executePushDeliveryJob(env, message.body);
+    return;
+  }
+  if (isHostedRunnerJob(message.body)) {
+    if (isV7GatewayEnabled(env)) await executeHostedRunnerJob(env, message.body);
+    return;
+  }
+  if (isChatBridgeJob(message.body)) {
+    if (isV7GatewayEnabled(env)) await executeChatBridgeJob(env, message.body);
+    return;
+  }
   await bumpEventCounter(env, "agent");
   if (await takeEventFault(env, FAULT_AGENT)) {
     throw new EventDeliveryError("AGENT_DELIVERY_TIMEOUT");
@@ -182,6 +621,85 @@ async function consumeDeadLetter(
   queue: string,
 ): Promise<void> {
   await bumpEventCounter(env, "dlq");
+  if (isPushDeadLetterNotice(message.body)) return;
+  if (isTransactionalEmailQueueJob(message.body)) {
+    await markTransactionalEmailDeadLetter(env, message.body).catch(() => {});
+    const at = new Date().toISOString();
+    const attempts = message.attempts >= 1 ? message.attempts : 1;
+    // Never write raw recipient email or template variables into dead_letters.
+    await insertDeadLetter(
+      env,
+      queue,
+      message.id,
+      message.body.outbox_id ?? null,
+      message.body.org_id || null,
+      attempts,
+      at,
+    ).catch(async () => {
+      await insertDeadLetter(env, queue, message.id, null, null, attempts, at).catch(() => {});
+    });
+    return;
+  }
+  if (isDodoCancelRetryJob(message.body)) {
+    const at = new Date().toISOString();
+    const attempts = message.attempts >= 1 ? message.attempts : 1;
+    await insertDeadLetter(
+      env,
+      queue,
+      message.id,
+      `dodo_cancel:${message.body.dodo_subscription_id}`.slice(0, 128),
+      message.body.org_id || null,
+      attempts,
+      at,
+    ).catch(async () => {
+      await insertDeadLetter(env, queue, message.id, null, null, attempts, at).catch(() => {});
+    });
+    return;
+  }
+  if (isMcpEventJob(message.body)) {
+    const j = message.body;
+    await recordPushDeadLetter(
+      env,
+      {
+        orgId: j.org_id,
+        jobKind: "agent_push",
+        targetId: j.subscription_id,
+        eventId: j.event_id,
+        eventType: j.event_type,
+        attempts: Math.max(j.attempt ?? 1, message.attempts || 1),
+        httpStatus: null,
+        error: "QUEUE_MAX_RETRIES",
+        payload: j,
+      },
+      false,
+    ).catch(() => {});
+    return;
+  }
+  if (
+    isPushDeliveryJob(message.body) ||
+    isHostedRunnerJob(message.body) ||
+    isChatBridgeJob(message.body)
+  ) {
+    const j = message.body;
+    const isPush = isPushDeliveryJob(j);
+    const isBridge = isChatBridgeJob(j);
+    await recordPushDeadLetter(
+      env,
+      {
+        orgId: j.org_id,
+        jobKind: isPush ? j.job_kind : isBridge ? "chat_bridge" : "hosted_runner",
+        targetId: isPush ? j.target_id : isBridge ? j.bridge_id : j.employee_id,
+        eventId: isPush ? j.event_id : isBridge ? j.event_id : j.trigger_event_id,
+        eventType: isPush ? j.event_type : "room.message.created",
+        attempts: Math.max(j.attempt, message.attempts || 1),
+        httpStatus: null,
+        error: "QUEUE_MAX_RETRIES",
+        payload: isBridge ? sanitizeChatBridgeDeadLetterPayload(j) : j,
+      },
+      false,
+    ).catch(() => {});
+    return;
+  }
   const event = parseDomainEvent(message.body);
   const at = new Date().toISOString();
   const attempts = message.attempts >= 1 ? message.attempts : 1;
@@ -337,5 +855,6 @@ function noteFailure(queue: string, error: unknown): void {
     return;
   }
   const name = error instanceof Error ? error.name : "Error";
-  console.log(JSON.stringify({ level: "error", queue, name }));
+  const detail = error instanceof Error ? redactSecrets(error.message).slice(0, 200) : "unknown";
+  console.error(JSON.stringify({ level: "error", queue, name, detail }));
 }

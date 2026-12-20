@@ -186,8 +186,8 @@ describe("rolesConflict", () => {
     expect(rolesConflict(["builder", "reviewer"], permissions)).toBe(true);
   });
 
-  it("does not treat the owner role as a separation-of-duties conflict", () => {
+  it("treats the owner role as a separation-of-duties conflict for employee assignment", () => {
     const permissions = new Map<string, readonly string[]>([["owner", [...PERMISSION_CODES]]]);
-    expect(rolesConflict(["owner"], permissions)).toBe(false);
+    expect(rolesConflict(["owner"], permissions)).toBe(true);
   });
 });

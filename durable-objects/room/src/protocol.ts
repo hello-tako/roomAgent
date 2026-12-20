@@ -26,6 +26,8 @@ export interface ClientMessage {
 const CLIENT_TYPES = new Set([
   "session.hello",
   "presence.update",
+  "presence.heartbeat",
+  "delivery.ack",
   "message.send",
   "ping",
   "task.ack",
@@ -112,8 +114,16 @@ export function idempotencyKey(value: unknown): string | null {
   return value;
 }
 
-export function presenceState(value: unknown): "online" | "away" | null {
-  if (value === "online" || value === "away") {
+export type ClientPresenceState = "online" | "idle" | "away" | "offline" | "overloaded";
+
+export function presenceState(value: unknown): ClientPresenceState | null {
+  if (
+    value === "online" ||
+    value === "idle" ||
+    value === "away" ||
+    value === "offline" ||
+    value === "overloaded"
+  ) {
     return value;
   }
   return null;
@@ -134,6 +144,14 @@ export function humanActor(data: Record<string, unknown>): boolean {
 export function humanToken(data: Record<string, unknown>): string | null {
   const token = data.token;
   if (typeof token !== "string" || !/^hum_[0-9a-f]{64}$/.test(token)) {
+    return null;
+  }
+  return token;
+}
+
+export function humanSocketTicket(data: Record<string, unknown>): string | null {
+  const token = data.token;
+  if (typeof token !== "string" || !/^wst_[0-9a-f]{48}$/.test(token)) {
     return null;
   }
   return token;

@@ -6,6 +6,9 @@ describe("task state machine", () => {
     expect(MAX_HANDOFFS).toBe(8);
     expect(nextTaskState(null, "create")).toBe("CREATED");
     expect(nextTaskState("CREATED", "assign")).toBe("QUEUED");
+    expect(nextTaskState("BLOCKED", "assign")).toBe("BLOCKED");
+    expect(nextTaskState("BLOCKED", "resume")).toBeNull();
+    expect(nextTaskState("BLOCKED", "deliver")).toBeNull();
     expect(nextTaskState("QUEUED", "deliver")).toBe("DELIVERED");
     expect(nextTaskState("DELIVERED", "ack")).toBe("ACKNOWLEDGED");
     expect(nextTaskState("ACKNOWLEDGED", "start")).toBe("WORKING");
@@ -21,6 +24,8 @@ describe("task state machine", () => {
     expect(nextTaskState("COMPLETED", "cancel")).toBeNull();
     expect(nextTaskState("COMPLETED", "create")).toBeNull();
     expect(nextTaskState("PAUSED", "assign")).toBeNull();
+    expect(nextTaskState("PAUSED", "resume")).toBe("QUEUED");
+    expect(nextTaskState("WORKING", "resume")).toBeNull();
     expect(nextTaskState("PAUSED", "cancel")).toBe("CANCELLED");
   });
 

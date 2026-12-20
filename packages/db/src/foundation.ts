@@ -347,6 +347,9 @@ export class FoundationStore {
   async createEmployee(orgId: string, input: unknown): Promise<Employee> {
     const org = this.org(orgId);
     const command = parseCommand(createEmployeeSchema, input);
+    if (command.displayName.trim().toLowerCase() === "[deleted]") {
+      throw new DomainError("INVALID_INPUT", "Employee display name is reserved.");
+    }
     if (!(await this.getOrganization(org))) {
       throw new DomainError("NOT_FOUND", "Organization was not found.");
     }

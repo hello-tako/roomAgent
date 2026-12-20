@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en" data-theme="light" translate="no" class="notranslate">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#f6f8fc" />
+    <title>Offline · Kumiro</title>
+    <link rel="stylesheet" href="/offline.css" />
+    <script src="/theme-init.js"></script>
+  </head>
+  <body translate="no" class="notranslate">
+    <main>
+      <div class="off-head">
+        <div class="off-brand">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 64 64"
+            width="40"
+            height="40"
+            fill="none"
+            role="img"
+            aria-label="Kumiro"
+          >
+            <defs>
+              <linearGradient
+                id="off-bg"
+                x1="6"
+                y1="4"
+                x2="58"
+                y2="60"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stop-color="#3B52FF" />
+                <stop offset="52%" stop-color="#2E44E6" />
+                <stop offset="100%" stop-color="#1E2BA8" />
+              </linearGradient>
+              <linearGradient
+                id="off-wing"
+                x1="51"
+                y1="15"
+                x2="29"
+                y2="33"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stop-color="#E0F7FF" />
+                <stop offset="100%" stop-color="#67E8F9" />
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="16" fill="url(#off-bg)" />
+            <rect
+              x="0.75"
+              y="0.75"
+              width="62.5"
+              height="62.5"
+              rx="15.25"
+              stroke="#FFFFFF"
+              stroke-opacity="0.2"
+              stroke-width="1.5"
+            />
+            <rect x="13" y="15" width="8" height="34" rx="2.5" fill="#FFFFFF" />
+            <path
+              d="M41 15H49.1C50.1 15 50.6 15.4 49.9 16.1L34 32L29 27L41 15Z"
+              fill="url(#off-wing)"
+            />
+            <path d="M29 37L34 32L49.9 47.9C50.6 48.6 50.1 49 49.1 49H41L29 37Z" fill="#FFFFFF" />
+            <path d="M24 32L29 27L34 32L29 37L24 32Z" fill="#22D3EE" />
+            <path d="M26.6 32L29 29.6L31.4 32L29 34.4L26.6 32Z" fill="#FFFFFF" />
+          </svg>
+          <span class="off-wordmark">Kumiro</span>
+        </div>
+        <span class="off-badge">OFFLINE</span>
+      </div>
+      <h1>Connection to control room paused</h1>
+      <p>
+        Kumiro cannot reach the edge control plane right now. Your active room sequence, file
+        leases, and human approval gates remain preserved — reconnect to resume live streams.
+      </p>
+      <div class="off-actions">
+        <a href="/app/hub" class="off-btn-primary">Try again</a>
+        <a href="/status" class="off-btn-secondary">System status</a>
+      </div>
+    </main>
+  </body>
+</html>

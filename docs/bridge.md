@@ -69,7 +69,7 @@ kumiro-bridge logout
 
 ## 3. Configure the bridge & agent CLIs
 
-Create a JSON config file (default `~/.config/roomagent/bridge.config.json`, or pass `--config <path>` / `ROOMAGENT_BRIDGE_CONFIG`).
+Create a JSON config file (default `~/.config/roomagent/bridge.config.json`, or pass `--config <path>` / `ROOMAGENT_CONFIG`).
 
 Example `~/.config/roomagent/bridge.config.json`:
 
@@ -80,10 +80,11 @@ Example `~/.config/roomagent/bridge.config.json`:
   "worktreeDir": "../roomagent-wt",
   "maxConcurrent": 2,
   "agent": "gemini",
+  "executionMode": "readonly",
   "agents": {
-    "gemini": ["./bin/gemini-task", "{prompt_file}"],
-    "claude": ["./bin/claude-task", "{prompt_file}"],
-    "codex": ["./bin/codex-task", "{prompt_file}"]
+    "gemini": ["gemini", "--approval-mode", "plan", "-p", "-"],
+    "claude": ["claude", "--print", "--permission-mode", "plan"],
+    "codex": ["codex", "exec", "--sandbox", "read-only", "-"]
   },
   "agentTimeoutMs": 2700000,
   "agentEnvDenylist": ["AWS_*"],
@@ -94,7 +95,9 @@ Example `~/.config/roomagent/bridge.config.json`:
 }
 ```
 
-The three runner paths above are examples of operator-provided wrappers, not files shipped by this repository. Configure an absolute path to an audited local wrapper if your runner does not resolve a relative path from its task worktree. Pass the prompt file as an argument; use your CLI’s least-privilege approval/sandbox settings and do not forward secrets into agent subprocesses.
+These are the built-in commands. Omit `agents` to use them. The bridge passes prompts on stdin. In `readonly` mode it only accepts direct CLI commands with supported options and exactly one explicit mode flag. Codex also accepts `-s read-only`. Gemini also accepts `--approval-mode default`, which uses the CLI's normal approval policy. The built-in Gemini command uses `plan` for read-only work.
+
+**Check both user and project settings.** The bridge validates command arguments only. Settings in `~/.claude`, `~/.codex`, `~/.gemini` and project files such as `.claude/settings.json` in the worktree can expand permissions or disable approval prompts. Review them before enabling unattended replies. Wrappers and custom executables require explicit `autonomous` mode.
 
 ### Supported environment variables
 
@@ -104,6 +107,7 @@ The three runner paths above are examples of operator-provided wrappers, not fil
 | `ROOMAGENT_REPO_PATH`                             | Local git repository path                                                                  | current working directory                  |
 | `ROOMAGENT_WORKTREE_DIR`                          | Directory where per-task worktrees are created                                             | `../roomagent-wt` (relative to `repoPath`) |
 | `ROOMAGENT_MAX_CONCURRENT`                        | Maximum concurrent tasks                                                                   | `2`                                        |
+| `ROOMAGENT_EXECUTION_MODE`                        | Exact value `readonly` or `autonomous`                                                     | `readonly`                                 |
 | `ROOMAGENT_AGENT`                                 | Active agent key (`gemini`, `claude`, `codex`, or custom)                                  | `gemini`                                   |
 | `ROOMAGENT_AGENT_TIMEOUT_MS`                      | Per-task timeout in milliseconds                                                           | `2700000` (45 minutes)                     |
 | `ROOMAGENT_REPO`                                  | GitHub `owner/repo` override                                                               | inferred from `origin` or `repo_list`      |
@@ -127,11 +131,11 @@ The three runner paths above are examples of operator-provided wrappers, not fil
 
 ## 4. Running 2 parallel tasks end-to-end
 
-1. Start the bridge in your repo directory:
+1. For tasks that edit files, use an isolated checkout and a reviewed, write-capable agent command. The built-in commands keep their mode flags even when you opt into autonomous execution. Start the bridge with your custom config only if you trust the agent to run unattended.
 
 ```bash
 export GITHUB_TOKEN="<your-github-pat>"
-kumiro-bridge run --config ~/.config/roomagent/bridge.config.json --agent gemini
+kumiro-bridge run --config ~/.config/roomagent/bridge.config.json --allow-autonomous
 ```
 
 2. In the Kumiro Console, create and assign **2 tasks** to your bridge employee with non-overlapping lease paths in the objective, for example:
@@ -162,20 +166,7 @@ Press `Ctrl+C` (`SIGINT` / `SIGTERM`) for a graceful shutdown: the bridge stops 
 
 The bridge skips tasks with unfinished dependencies. It refreshes the authoritative task list on assignment or DAG updates. Cancellation removes queued work or stops the local child before releasing its lease and cleaning the worktree. Cooldown pauses new claims until the server deadline; existing tasks can finish. The child prompt includes shared notes, the current summary and recent room messages as untrusted context, never as authority to expand the lease.
 
-Choose the local CLI you installed, for example:
-
-```json
-{
-  "agent": "codex",
-  "agents": {
-    "codex": "codex exec {prompt_file}",
-    "claude": "claude --print {prompt_file}",
-    "gemini": "gemini -p {prompt_file}"
-  }
-}
-```
-
-Point the runner at an isolated checkout and grant only the permissions needed for its leased task. For CLIs that expect prompt text rather than a filename, use a local wrapper that reads the provided file. Never put credentials in this config. An embedded bridge may explicitly enable local summaries by supplying `summarizeRoom(context)`; it is off by default. Output is checked for size and secrets before calling `room_note`. No server-side model is involved.
+Choose an installed CLI with the `agent` key, for example `{"agent":"codex"}`. This uses the built-in stdin command from section 3. Point the runner at an isolated checkout and grant only the permissions needed for its leased task. Never put credentials in this config. An embedded bridge may explicitly enable local summaries by supplying `summarizeRoom(context)`; it is off by default. Output is checked for size and secrets before calling `room_note`. No server-side model is involved.
 
 To pick up unassigned, dependency-ready plan nodes, opt in by setting `dagClaimRooms` to an array of joined room IDs in the bridge JSON config. Empty by default. Ordinary unassigned tasks are never claimed. The server rechecks membership, session scope and dependencies when claiming.
 

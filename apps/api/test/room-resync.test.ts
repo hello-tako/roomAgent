@@ -143,7 +143,9 @@ describe("room snapshot and replay recovery", () => {
     expect(snapshot.members.map((member) => member.employeeId)).toEqual(
       expect.arrayContaining([author.id, newcomer.id]),
     );
-    expect(snapshot.presence).toContainEqual({ employeeId: author.id, state: "online" });
+    expect(snapshot.presence).toContainEqual(
+      expect.objectContaining({ employeeId: author.id, state: "online" }),
+    );
     expect(snapshot.tasks).toContainEqual(
       expect.objectContaining({ id: task.taskId, state: "CREATED", title: "Open task" }),
     );

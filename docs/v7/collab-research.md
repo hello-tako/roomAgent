@@ -1,0 +1,52 @@
+# G5a — Chọn cơ chế cộng tác cho Kumiro
+
+**Đề xuất chọn Yjs làm CRDT cho văn bản trong bản nháp.** Khi kết nối lại, mỗi bên dùng vector trạng thái để chỉ gửi phần còn thiếu. Yjs chạy bằng JavaScript, không cần khởi tạo WebAssembly. Kumiro cần lưu các mốc gửi duyệt, nên khả năng truy vấn lịch sử chi tiết của Automerge ít ảnh hưởng đến quyết định hiện tại. Nên xem xét lại nếu người dùng cần phân nhánh và xem lại từng lần sửa ngoại tuyến giữa các mốc duyệt.
+
+## Bằng chứng và đánh đổi
+
+| Tiêu chí                        | Yjs                                                                                                                                     | Automerge                                                                                                                                                                                                                                                                                |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Gói npm sau giải nén            | [yjs 13.6.33](https://registry.npmjs.org/yjs/13.6.33) · 2.308.376 byte                                                                  | [@automerge/automerge 3.5.0](https://registry.npmjs.org/@automerge/automerge/3.5.0) · 47.529.812 byte                                                                                                                                                                                    |
+| Tài liệu mã hóa sau phép thử B4 | 159.929 byte                                                                                                                            | 129.116 byte                                                                                                                                                                                                                                                                             |
+| Sửa đồng thời                   | [Cập nhật nhị phân](https://docs.yjs.dev/api/document-updates) có thể đến sai thứ tự hoặc lặp. Các bản sao hội tụ khi nhận đủ cập nhật. | [Hợp nhất](https://automerge.org/docs/reference/documents/conflicts/) các ký tự chèn đồng thời. Khi hai bên gán cùng thuộc tính, có thể xem cả các giá trị bị che bằng `getConflicts`.                                                                                                   |
+| Lưu và khôi phục                | `encodeStateAsUpdate` lưu toàn trạng thái khi bỏ qua vector đích. `mergeUpdates` không tự thu gom nội dung đã xóa.                      | [`save`](https://automerge.org/automerge/api-docs/js/functions/save.html) tạo bản nén. Có thể [ghi phần tăng thêm](https://automerge.org/automerge/api-docs/js/functions/saveIncremental.html) và [xem lại theo heads](https://automerge.org/automerge/api-docs/js/functions/view.html). |
+
+Số liệu npm lấy từ `dist.unpackedSize` ngày 14/12/2026, gồm các bản đóng gói trong từng gói, chưa tính phụ thuộc cài riêng. Automerge có điểm vào `workerd` cho [WebAssembly](https://automerge.org/docs/reference/library-initialization/). Cần đo riêng dung lượng Worker sau khi đóng gói.
+
+Trong [bảng kết quả B4 đầu tiên](https://github.com/dmonad/crdt-benchmarks#results), Automerge cho tài liệu nhỏ hơn. Phép thử dùng một máy khách với 259.778 thao tác trên Node.js 20.5.0. Mô tả cách gộp giao dịch chưa nhất quán. Không thể suy ra kết quả cho hai phiên bản npm trên hoặc cho nhiều người cùng sửa trên Durable Object (DO).
+
+## Ranh giới dữ liệu và phục hồi
+
+[API hiện tại](../../apps/api/src/artifacts-route.ts) định tuyến `ArtifactDO` theo tổ chức (`artifacts:${orgId}`). Giữ [ArtifactDO](../../durable-objects/artifact/src/artifact-do.ts) làm nơi cấp phiên bản, kiểm quyền duyệt và phát sự kiện qua outbox. Đề xuất một DO bản nháp cho mỗi bộ `(orgId, roomId, artifactId)` để thao tác gõ không dồn vào một DO toàn tổ chức. [RoomDO](../../durable-objects/room/src/room-do.ts) tiếp tục quản lý luồng sự kiện phòng, chỉ nhận thông báo về các mốc cộng tác.
+
+1. **Ghi bản nháp.** Khi mở phiên và khi ghi, kiểm tra tổ chức, phòng của artifact, tư cách thành viên và quyền thao tác. DO ghi cập nhật, số thứ tự `seq` và khóa chống lặp vào [SQLite cục bộ](https://developers.cloudflare.com/durable-objects/best-practices/access-durable-objects-storage/) trước khi xác nhận. Bộ nhớ có thể mất khi DO ngủ.
+2. **Chụp trạng thái.** Khi nhật ký đạt ngưỡng dung lượng hoặc có yêu cầu gửi duyệt, cố định trạng thái tại `seq = n`. Ghi ảnh chụp nhị phân vào khóa R2 riêng theo tổ chức, phòng, artifact, `n` và SHA-256. Kiểm tra mã băm rồi mới cập nhật con trỏ trong SQLite nếu `n` mới hơn. Chỉ khi đó mới bỏ các cập nhật đến `n`. Nếu ghi lỗi, giữ nhật ký để thử lại. Khi khởi động lại, nạp ảnh đã kiểm chứng và phát lại phần sau `n`.
+3. **Gửi duyệt.** Kết xuất đúng mốc `n` thành Markdown hoặc JSON theo [loại và giới hạn hiện có](../../packages/domain/src/artifact.ts). Gửi qua `ArtifactDO` với khóa chống lặp gắn với mốc đó. [D1](../../migrations/0008_phase7_artifacts.sql) lưu chỉ mục phiên bản, khóa R2 và mã băm. Ảnh chụp phục hồi nằm ngoài danh sách phiên bản công khai. `canonical_version` có thể tăng trước khi duyệt.
+
+## Giới hạn và giao thức đồng bộ
+
+Mỗi isolate có [128 MB RAM dùng chung](https://developers.cloudflare.com/workers/platform/limits/#memory). Kumiro đặt ngân sách 2 MB cho một hàng SQLite của DO, kể cả BLOB và các cột khác, thấp hơn [giới hạn nền tảng 8 MB](https://developers.cloudflare.com/durable-objects/platform/limits/#sql-storage-limits). Tách bản cập nhật thành các phần có giới hạn, kiểm tra cả kích thước sau giải mã và giới hạn số tài liệu đang mở. R2 giữ ảnh chụp lớn để tránh chia một phiên bản thành nhiều hàng D1 và đọc lại toàn bộ lịch sử khi truy vấn danh mục. D1 chỉ cần siêu dữ liệu. Đo `Total Upload` của bản dựng Worker trước và sau khi thêm Yjs. [Trần hiện hành là 64 MiB chưa nén](https://developers.cloudflare.com/changelog/post/2026-09-04-increased-worker-size-limit/). Kích thước npm và gzip không thay cho phép đo này.
+
+- **Định danh.** Dùng UUID của ứng dụng làm khóa trong `Y.Map` ánh xạ vùng tới `Y.Text`. Lưu thứ tự riêng bằng danh sách ID. Khi di chuyển, giữ nguyên ID. Khi tách, giữ ID gốc cho phần đầu và cấp ID mới cho phần sau. Đánh dấu vùng bị xóa để từ chối đề xuất cũ. Dùng vị trí tương đối Yjs cho con trỏ trong vùng, tránh gắn quyền vào số thứ tự đoạn.
+- **Phiên.** Dùng WSS, kiểm tra Origin của trình duyệt và xác thực frame mở phiên trước khi gửi dữ liệu. Gắn socket với danh tính, phạm vi tổ chức, phòng và tài liệu đã kiểm quyền. Kiểm lại khi ghi, khi DO thức dậy và khi quyền thay đổi. Không đưa token vào URL. Sau hibernate, dựng lại `Y.Doc` từ ảnh chụp và nhật ký, rồi trao đổi state vector và phần chênh lệch. Ghi bền vững trước ACK. Nhận lại cập nhật trùng phải cho cùng kết quả.
+- **Hiện diện.** Tách thông tin con trỏ và vùng đang xem khỏi bản cập nhật nội dung. Máy chủ gắn danh tính, giới hạn tần suất và xóa khi ngắt kết nối hoặc hết TTL. Sau khi nối lại phải công bố hiện diện lại.
+- **Thu gọn.** Nạp vào `Y.Doc` bật GC để bỏ nội dung đã xóa. Chỉ xoay sang thế hệ tài liệu mới sau khi cố định phiên bản, hết lease và xử lý đề xuất đang chờ. Giữ ID vùng còn sống, hủy con trỏ cũ và buộc client cũ tải lại rồi đối chiếu sửa đổi ngoại tuyến. Dọn ảnh R2 mồ côi sau thời hạn khôi phục, giữ nguyên các bản đã gửi duyệt.
+
+`canonical_version` trỏ đến phiên bản được ghi mới nhất. Giao diện hiển thị riêng bản đã được duyệt. Khi xuất bản, kiểm tra quyết định gắn với đúng số phiên bản và mã băm. Một lần sửa sau duyệt tạo bản chờ mới.
+
+## Quyền sửa theo vùng và quyết định duyệt
+
+Agent xin quyền sửa tạm thời (lease) theo ID vùng ổn định, tách khỏi [lease đường dẫn của TaskDO](../../durable-objects/task/src/task-do.ts). DO bản nháp chỉ cấp lease cho một agent nếu không có agent khác giữ vùng đó, vùng cha hay vùng con. Hai vùng rời nhau có thể sửa song song. Mỗi lần gia hạn hoặc ghi, DO kiểm tra trong cùng giao dịch xem người gửi còn giữ lease, thời hạn theo đồng hồ máy chủ còn hiệu lực và số thế hệ còn khớp hay không. Sau khi trả hoặc hết hạn, lần cấp tiếp theo tăng số thế hệ để chặn lệnh cũ.
+
+Agent gửi đề xuất có cấu trúc gồm vùng, mã băm nội dung gốc và phần thay đổi. DO kiểm tra phạm vi, từ chối cập nhật nhị phân tùy ý từ agent. Người vẫn có thể sửa trong lúc agent làm việc. Nếu đoạn gốc đã đổi, giữ hai bản để đối chiếu và yêu cầu cập nhật đề xuất. Chỉ áp dụng phần được người duyệt chấp nhận.
+
+| Loại          | Vùng sửa                     | Phạm vi duyệt của một phiên bản                                                                                                                   |
+| ------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tài liệu      | Đoạn hoặc mục                | Xem phần thêm, xóa theo đoạn rồi duyệt toàn bản kết xuất.                                                                                         |
+| Kịch bản      | Cảnh hoặc câu thoại          | Soát thoại theo nhân vật và thứ tự cảnh. Xuất Fountain từ bản đã duyệt.                                                                           |
+| Thiết kế      | Thẻ trên bảng hoặc phương án | Ghim nhận xét theo tọa độ chuẩn hóa trên đúng phiên bản ảnh. Ảnh thay thế tạo phiên bản mới. Tệp nằm ở R2, bảng lưu tham chiếu và liên kết Figma. |
+| Lịch nội dung | Bài viết theo kênh           | Duyệt cùng nội dung, kênh và giờ đăng. Chỉ đăng đúng phiên bản đã duyệt, ghi nhận kết quả riêng cho từng kênh.                                    |
+
+Chấp nhận một đề xuất chỉ sửa bản nháp. Gắn [kết quả phản biện](../../packages/domain/src/events.ts) (`PASS`, `FAIL`, `REVISION_REQUIRED`) và quyết định duyệt cuối với đúng artifact và phiên bản bất biến. Giữ quy tắc cấm tự duyệt. Bản sửa mới phải được duyệt lại.
+
+**Kiểm chứng khi triển khai.** Dùng hai agent và một người cùng sửa, gồm gửi trùng, cấp lại lease, mất phiên khi ghi R2 và từ chối truy cập chéo phòng hoặc tổ chức. Đo dung lượng Worker, số byte đồng bộ lại, kích thước ảnh chụp và thời gian phục hồi p95 trên cùng dữ liệu tiếng Việt.

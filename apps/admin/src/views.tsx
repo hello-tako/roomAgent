@@ -1,6 +1,7 @@
 import {
   Activity,
   ArrowRight,
+  BellRing,
   Building2,
   Check,
   ChevronRight,
@@ -8,13 +9,15 @@ import {
   ClipboardList,
   Download,
   Flag,
+  Gauge,
   Github,
   Inbox,
   Radio,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
-import type { ReactNode } from "react";
-import { bool, humanize, isRow, overviewData, str, type Row } from "./api";
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { api, ApiError, bool, humanize, isRow, overviewData, str, type Row } from "./api";
 import type { Section } from "./model";
 export type Mutation = {
   label: string;
@@ -58,9 +61,11 @@ export function InternalLink({
 export function Overview({
   data,
   navigate,
+  revoke,
 }: {
   data: ReturnType<typeof overviewData>;
   navigate: Actions["navigate"];
+  revoke?: () => void;
 }) {
   const total = data.states.reduce((n, v) => n + v.count, 0);
   const cards = [
@@ -159,10 +164,846 @@ export function Overview({
           ))}
         </section>
       </div>
+      <W1PlatformOps revoke={revoke} />
     </>
   );
 }
-const columns: Record<Exclude<Section, "overview" | "flags">, [string, string][]> = {
+
+export type AdminPanelClient = {
+  get: (route: string, signal?: AbortSignal) => Promise<unknown>;
+  change: (route: string, body: Record<string, unknown>, key: string) => Promise<unknown>;
+  patch?: (route: string, body: Record<string, unknown>, key?: string) => Promise<unknown>;
+  remove?: (route: string, key: string) => Promise<unknown>;
+};
+
+export type TelemetryMetricRow = {
+  route_group: string;
+  request_count: number;
+  error_5xx_count: number;
+  do_busy_count: number;
+  queue_depth: number;
+  max_latency_ms: number;
+  p95_latency_ms: number | null;
+};
+
+export type AlertWebhookRow = {
+  id: string;
+  name: string;
+  min_5xx_per_min: number;
+  min_p95_ms: number;
+  enabled: boolean;
+  last_fired_at: string;
+};
+
+export type TelemetrySnapshot = {
+  total_requests: number;
+  error_5xx_count: number;
+  do_busy_count: number;
+  max_latency_ms: number;
+  p95_latency_ms: number | null;
+  metrics: TelemetryMetricRow[];
+  webhooks: AlertWebhookRow[];
+};
+
+export type RateLimitPolicyRow = {
+  id: string;
+  scope_type: string;
+  scope_id: string;
+  rpm_limit: number;
+  burst_limit: number;
+  blocked_until: string;
+};
+
+export type RateLimitEventRow = {
+  window_key: string;
+  scope_type: string;
+  scope_id: string;
+  hits: number;
+  blocked_hits: number;
+  updated_at: string;
+};
+
+export type RateLimitsSnapshot = {
+  policies: RateLimitPolicyRow[];
+  events: RateLimitEventRow[];
+};
+
+function numOr(v: unknown, fallback = 0): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+function rowListProp(data: Row, keys: string[]): Row[] {
+  for (const key of keys) {
+    const val = data[key];
+    if (Array.isArray(val)) return val.filter(isRow);
+  }
+  return [];
+}
+
+export function normalizeTelemetry(raw: unknown, extraWebhooks?: unknown): TelemetrySnapshot {
+  const root = isRow(raw) ? raw : {};
+  const metricsRaw = rowListProp(root, ["metrics", "buckets", "routes", "route_groups", "items"]);
+  const webhooksRaw = rowListProp(root, ["webhooks"]).length
+    ? rowListProp(root, ["webhooks"])
+    : isRow(extraWebhooks)
+      ? rowListProp(extraWebhooks, ["webhooks", "items"])
+      : [];
+  const grouped = new Map<string, TelemetryMetricRow>();
+  for (const r of metricsRaw) {
+    const group = str(r, "route_group") || "unknown";
+    const requestCount = numOr(r.request_count);
+    const error5xxCount = numOr(r.error_5xx_count);
+    const doBusyCount = numOr(r.do_busy_count);
+    const queueDepth = numOr(r.queue_depth);
+    const maxLatencyMs = numOr(r.max_latency_ms);
+    const p95LatencyMs =
+      typeof r.p95_latency_ms === "number" && Number.isFinite(r.p95_latency_ms)
+        ? r.p95_latency_ms
+        : null;
+    const existing = grouped.get(group);
+    if (!existing) {
+      grouped.set(group, {
+        route_group: group,
+        request_count: requestCount,
+        error_5xx_count: error5xxCount,
+        do_busy_count: doBusyCount,
+        queue_depth: queueDepth,
+        max_latency_ms: maxLatencyMs,
+        p95_latency_ms: p95LatencyMs,
+      });
+    } else {
+      existing.request_count += requestCount;
+      existing.error_5xx_count += error5xxCount;
+      existing.do_busy_count += doBusyCount;
+      existing.queue_depth = Math.max(existing.queue_depth, queueDepth);
+      existing.max_latency_ms = Math.max(existing.max_latency_ms, maxLatencyMs);
+      if (p95LatencyMs !== null) {
+        existing.p95_latency_ms =
+          existing.p95_latency_ms === null
+            ? p95LatencyMs
+            : Math.max(existing.p95_latency_ms, p95LatencyMs);
+      }
+    }
+  }
+  const metrics: TelemetryMetricRow[] = Array.from(grouped.values());
+  const webhooks: AlertWebhookRow[] = webhooksRaw.map((r) => ({
+    id: str(r, "id"),
+    name: str(r, "name") || "Webhook",
+    min_5xx_per_min: numOr(r.min_5xx_per_min, 5),
+    min_p95_ms: numOr(r.min_p95_ms, 1000),
+    enabled: bool(r.enabled) ?? true,
+    last_fired_at: str(r, "last_fired_at"),
+  }));
+  const summary = isRow(root.summary) ? root.summary : {};
+  const rawP95 = summary.p95_latency_ms ?? root.p95_latency_ms;
+  return {
+    total_requests:
+      typeof root.total_requests === "number"
+        ? root.total_requests
+        : typeof summary.total_requests === "number"
+          ? summary.total_requests
+          : metrics.reduce((acc, m) => acc + m.request_count, 0),
+    error_5xx_count:
+      typeof root.errors_5xx === "number"
+        ? root.errors_5xx
+        : typeof summary.error_5xx_count === "number"
+          ? summary.error_5xx_count
+          : metrics.reduce((acc, m) => acc + m.error_5xx_count, 0),
+    do_busy_count:
+      typeof root.do_busy === "number"
+        ? root.do_busy
+        : typeof summary.do_busy_count === "number"
+          ? summary.do_busy_count
+          : metrics.reduce((acc, m) => acc + m.do_busy_count, 0),
+    max_latency_ms:
+      typeof root.max_latency_ms === "number"
+        ? root.max_latency_ms
+        : typeof summary.max_latency_ms === "number"
+          ? summary.max_latency_ms
+          : metrics.reduce((acc, m) => Math.max(acc, m.max_latency_ms), 0),
+    p95_latency_ms: typeof rawP95 === "number" && Number.isFinite(rawP95) ? rawP95 : null,
+    metrics,
+    webhooks,
+  };
+}
+
+export function normalizeRateLimits(raw: unknown): RateLimitsSnapshot {
+  const root = isRow(raw) ? raw : {};
+  const policiesRaw = rowListProp(root, ["policies", "items"]);
+  const eventsRaw = rowListProp(root, ["events", "recent_429"]);
+  return {
+    policies: policiesRaw.map((r) => ({
+      id: str(r, "id"),
+      scope_type: str(r, "scope_type") || "org",
+      scope_id: str(r, "scope_id"),
+      rpm_limit: numOr(r.rpm_limit, 120),
+      burst_limit: numOr(r.burst_limit, 30),
+      blocked_until: str(r, "blocked_until"),
+    })),
+    events: eventsRaw.map((r) => ({
+      window_key: str(r, "window_key"),
+      scope_type: str(r, "scope_type") || "ip",
+      scope_id: str(r, "scope_id"),
+      hits: numOr(r.hits),
+      blocked_hits: numOr(r.blocked_hits),
+      updated_at: str(r, "updated_at"),
+    })),
+  };
+}
+
+type PanelState<T> =
+  | { kind: "loading" }
+  | { kind: "disabled" }
+  | { kind: "denied"; status?: number }
+  | { kind: "unavailable" }
+  | { kind: "ready"; data: T };
+
+function extractSigningSecret(raw: unknown): string {
+  if (!isRow(raw)) return "";
+  const direct = str(raw, "signing_secret");
+  if (direct) return direct;
+  if (isRow(raw.webhook)) {
+    const nested = str(raw.webhook, "signing_secret");
+    if (nested) return nested;
+  }
+  if (isRow(raw.item)) {
+    const nested = str(raw.item, "signing_secret");
+    if (nested) return nested;
+  }
+  return "";
+}
+
+const selectStyle = {
+  minWidth: 0,
+  width: "100%",
+  border: "1px solid var(--k-border-strong)",
+  borderRadius: "6px",
+  padding: "6px",
+  background: "var(--canvas)",
+  font: "inherit",
+  color: "inherit",
+} as const;
+
+export function TelemetryPanel({
+  state,
+  onAddWebhook,
+  onDeleteWebhook,
+  signingSecret = "",
+  busy = false,
+  notice = "",
+}: {
+  state: PanelState<TelemetrySnapshot>;
+  onAddWebhook?: (input: {
+    name: string;
+    url: string;
+    min_5xx_per_min: number;
+    min_p95_ms: number;
+  }) => void | Promise<boolean | Row | void>;
+  onDeleteWebhook?: (id: string) => void | Promise<boolean | void>;
+  signingSecret?: string;
+  busy?: boolean;
+  notice?: string;
+}) {
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [min5xx, setMin5xx] = useState("5");
+  const [minP95, setMinP95] = useState("1000");
+  const [localSecret, setLocalSecret] = useState("");
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onAddWebhook || busy || !name.trim() || !url.trim()) return;
+    setLocalSecret("");
+    const outcome = await onAddWebhook({
+      name: name.trim(),
+      url: url.trim(),
+      min_5xx_per_min: Math.max(1, Number.parseInt(min5xx, 10) || 5),
+      min_p95_ms: Math.max(50, Number.parseInt(minP95, 10) || 1000),
+    });
+    if (outcome !== false) {
+      const extracted = extractSigningSecret(outcome);
+      if (extracted) setLocalSecret(extracted);
+      setName("");
+      setUrl("");
+    }
+  };
+
+  const visibleSecret = signingSecret || localSecret;
+
+  return (
+    <section className="panel listPanel" aria-labelledby="w1-admin-telemetry-heading">
+      <div className="panelHead">
+        <div>
+          <p className="eyebrow">PLATFORM OBSERVABILITY</p>
+          <h2 id="w1-admin-telemetry-heading">System telemetry &amp; alert webhooks</h2>
+        </div>
+        <div className="buttonRow">
+          {state.kind === "loading" && <span className="softpill">Checking status…</span>}
+          {state.kind === "disabled" && (
+            <span className="softpill">Not enabled on this workspace</span>
+          )}
+          {state.kind === "denied" && (
+            <span className="softpill">Access denied ({state.status ?? 403})</span>
+          )}
+          {state.kind === "unavailable" && <span className="softpill">Unavailable</span>}
+          {state.kind === "ready" && (
+            <>
+              <span className="softpill">{number(state.data.total_requests)} req</span>
+              <span className="softpill">{number(state.data.error_5xx_count)} 5xx</span>
+              <span className="softpill">
+                {number(state.data.p95_latency_ms ?? state.data.max_latency_ms)} ms max
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+
+      {state.kind === "denied" && (
+        <p role="alert" className="notice">
+          Access denied ({state.status ?? 403}). Re-authenticate with platform.admin permissions.
+        </p>
+      )}
+
+      {notice && (
+        <p role="status" className="notice">
+          {notice}
+        </p>
+      )}
+
+      {visibleSecret && (
+        <p role="status" className="notice" data-testid="webhook-signing-secret">
+          One-time signing secret (save now): <code className="mono">{visibleSecret}</code>
+        </p>
+      )}
+
+      {state.kind === "ready" && (
+        <>
+          {state.data.metrics.length === 0 ? (
+            <p className="emptyText">No telemetry metrics recorded yet.</p>
+          ) : (
+            <div
+              role="region"
+              aria-label="Telemetry metrics table"
+              className="tableWrap"
+              tabIndex={0}
+            >
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Route group</th>
+                    <th scope="col">Requests</th>
+                    <th scope="col">5xx errors</th>
+                    <th scope="col">DO busy</th>
+                    <th scope="col">Queue depth</th>
+                    <th scope="col">Max latency</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {state.data.metrics.map((m) => (
+                    <tr key={m.route_group}>
+                      <td>{m.route_group}</td>
+                      <td>{number(m.request_count)}</td>
+                      <td>{number(m.error_5xx_count)}</td>
+                      <td>{number(m.do_busy_count)}</td>
+                      <td>{number(m.queue_depth)}</td>
+                      <td>{number(m.max_latency_ms)} ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {state.data.webhooks.length > 0 && (
+            <div
+              role="region"
+              aria-label="Alert webhooks table"
+              className="tableWrap"
+              tabIndex={0}
+              style={{ marginTop: "14px" }}
+            >
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Webhook</th>
+                    <th scope="col">5xx / min</th>
+                    <th scope="col">p95 ms</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Last fired</th>
+                    {onDeleteWebhook && <th scope="col">Controls</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {state.data.webhooks.map((w, idx) => (
+                    <tr key={w.id || w.name + "-" + idx}>
+                      <td>{w.name}</td>
+                      <td>{number(w.min_5xx_per_min)}</td>
+                      <td>{number(w.min_p95_ms)} ms</td>
+                      <td>{w.enabled ? "Enabled" : "Paused"}</td>
+                      <td>{w.last_fired_at || "Never"}</td>
+                      {onDeleteWebhook && (
+                        <td>
+                          <button
+                            type="button"
+                            disabled={busy || !w.id}
+                            aria-label={`Delete webhook ${w.name}`}
+                            onClick={() => void onDeleteWebhook(w.id)}
+                          >
+                            <Trash2 size={14} /> Delete
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {onAddWebhook && (
+            <form
+              onSubmit={submit}
+              className="filters"
+              style={{ marginTop: "14px", marginBottom: 0 }}
+            >
+              <label>
+                Webhook name
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Primary ops alert"
+                  maxLength={80}
+                />
+              </label>
+              <label>
+                Webhook URL
+                <input
+                  type="url"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://alerts.example/hook"
+                  maxLength={300}
+                />
+              </label>
+              <label>
+                Min 5xx / min
+                <input
+                  type="number"
+                  min={1}
+                  max={10000}
+                  value={min5xx}
+                  onChange={(e) => setMin5xx(e.target.value)}
+                />
+              </label>
+              <label>
+                Min p95 (ms)
+                <input
+                  type="number"
+                  min={50}
+                  max={60000}
+                  value={minP95}
+                  onChange={(e) => setMinP95(e.target.value)}
+                />
+              </label>
+              <button
+                type="submit"
+                className="primary"
+                disabled={busy || !name.trim() || !url.trim()}
+              >
+                <BellRing size={14} /> Add webhook
+              </button>
+            </form>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+export function RateLimitsPanel({
+  state,
+  onSavePolicy,
+  busy = false,
+  notice = "",
+}: {
+  state: PanelState<RateLimitsSnapshot>;
+  onSavePolicy?: (input: {
+    scope_type: "org" | "token" | "ip";
+    scope_id: string;
+    rpm_limit: number;
+    burst_limit: number;
+  }) => void | Promise<boolean | void>;
+  busy?: boolean;
+  notice?: string;
+}) {
+  const [scopeType, setScopeType] = useState<"org" | "token" | "ip">("org");
+  const [scopeId, setScopeId] = useState("");
+  const [rpmLimit, setRpmLimit] = useState("120");
+  const [burstLimit, setBurstLimit] = useState("30");
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onSavePolicy || busy || !scopeId.trim()) return;
+    const outcome = await onSavePolicy({
+      scope_type: scopeType,
+      scope_id: scopeId.trim(),
+      rpm_limit: Math.max(1, Math.min(100000, Number.parseInt(rpmLimit, 10) || 120)),
+      burst_limit: Math.max(1, Math.min(100000, Number.parseInt(burstLimit, 10) || 30)),
+    });
+    if (outcome !== false) {
+      setScopeId("");
+    }
+  };
+
+  return (
+    <section className="panel listPanel" aria-labelledby="w1-admin-ratelimits-heading">
+      <div className="panelHead">
+        <div>
+          <p className="eyebrow">ABUSE PROTECTION</p>
+          <h2 id="w1-admin-ratelimits-heading">Rate limits &amp; 429 events</h2>
+        </div>
+        <div className="buttonRow">
+          {state.kind === "loading" && <span className="softpill">Checking status…</span>}
+          {state.kind === "disabled" && (
+            <span className="softpill">Not enabled on this workspace</span>
+          )}
+          {state.kind === "denied" && (
+            <span className="softpill">Access denied ({state.status ?? 403})</span>
+          )}
+          {state.kind === "unavailable" && <span className="softpill">Unavailable</span>}
+          {state.kind === "ready" && (
+            <>
+              <span className="softpill">{number(state.data.policies.length)} policies</span>
+              <span className="softpill">{number(state.data.events.length)} events</span>
+            </>
+          )}
+        </div>
+      </div>
+
+      {state.kind === "denied" && (
+        <p role="alert" className="notice">
+          Access denied ({state.status ?? 403}). Re-authenticate with platform.admin permissions.
+        </p>
+      )}
+
+      {notice && (
+        <p role="status" className="notice">
+          {notice}
+        </p>
+      )}
+
+      {state.kind === "ready" && (
+        <>
+          {state.data.policies.length === 0 ? (
+            <p className="emptyText">No custom rate limit policies.</p>
+          ) : (
+            <div
+              role="region"
+              aria-label="Rate limit policies table"
+              className="tableWrap"
+              tabIndex={0}
+            >
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Scope</th>
+                    <th scope="col">Target</th>
+                    <th scope="col">RPM limit</th>
+                    <th scope="col">Burst limit</th>
+                    <th scope="col">Blocked until</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {state.data.policies.map((p, idx) => (
+                    <tr key={(p.id || p.scope_id) + "-" + idx}>
+                      <td>{p.scope_type}</td>
+                      <td>{p.scope_id}</td>
+                      <td>{number(p.rpm_limit)}</td>
+                      <td>{number(p.burst_limit)}</td>
+                      <td>{p.blocked_until || "Active"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {state.data.events.length > 0 && (
+            <div
+              role="region"
+              aria-label="429 rate limit events table"
+              className="tableWrap"
+              tabIndex={0}
+              style={{ marginTop: "14px" }}
+            >
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Window</th>
+                    <th scope="col">Scope</th>
+                    <th scope="col">Target</th>
+                    <th scope="col">Hits</th>
+                    <th scope="col">Blocked (429)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {state.data.events.map((ev, idx) => (
+                    <tr key={ev.window_key + "-" + ev.scope_id + "-" + idx}>
+                      <td>{ev.window_key}</td>
+                      <td>{ev.scope_type}</td>
+                      <td>{ev.scope_id}</td>
+                      <td>{number(ev.hits)}</td>
+                      <td>{number(ev.blocked_hits)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {onSavePolicy && (
+            <form
+              onSubmit={submit}
+              className="filters"
+              style={{ marginTop: "14px", marginBottom: 0 }}
+            >
+              <label>
+                Scope type
+                <select
+                  aria-label="Scope type"
+                  style={selectStyle}
+                  value={scopeType}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setScopeType(v === "token" || v === "ip" ? v : "org");
+                  }}
+                >
+                  <option value="org">org</option>
+                  <option value="token">token</option>
+                  <option value="ip">ip</option>
+                </select>
+              </label>
+              <label>
+                Scope ID
+                <input
+                  value={scopeId}
+                  onChange={(e) => setScopeId(e.target.value)}
+                  placeholder="org_... or token/ip"
+                  maxLength={128}
+                />
+              </label>
+              <label>
+                RPM limit
+                <input
+                  type="number"
+                  min={1}
+                  max={100000}
+                  value={rpmLimit}
+                  onChange={(e) => setRpmLimit(e.target.value)}
+                />
+              </label>
+              <label>
+                Burst limit
+                <input
+                  type="number"
+                  min={1}
+                  max={100000}
+                  value={burstLimit}
+                  onChange={(e) => setBurstLimit(e.target.value)}
+                />
+              </label>
+              <button type="submit" className="primary" disabled={busy || !scopeId.trim()}>
+                <Gauge size={14} /> Save policy
+              </button>
+            </form>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+export function W1PlatformOps({
+  client = api,
+  revoke,
+}: {
+  client?: AdminPanelClient;
+  revoke?: () => void;
+}) {
+  const [telemetry, setTelemetry] = useState<PanelState<TelemetrySnapshot>>({ kind: "loading" });
+  const [rateLimits, setRateLimits] = useState<PanelState<RateLimitsSnapshot>>({ kind: "loading" });
+  const [telemetryBusy, setTelemetryBusy] = useState(false);
+  const [telemetryNotice, setTelemetryNotice] = useState("");
+  const [signingSecret, setSigningSecret] = useState("");
+  const [rateBusy, setRateBusy] = useState(false);
+  const [rateNotice, setRateNotice] = useState("");
+
+  const loadAll = useCallback(
+    (signal?: AbortSignal) => {
+      void client
+        .get("w1/telemetry", signal)
+        .then(async (res) => {
+          if (signal?.aborted) return;
+          let extraWebhooks: unknown;
+          if (!isRow(res) || !Array.isArray(res.webhooks)) {
+            extraWebhooks = await client
+              .get("w1/alert-webhooks", signal)
+              .catch((whErr: unknown) => {
+                if (whErr instanceof ApiError && whErr.denied) throw whErr;
+                return undefined;
+              });
+          }
+          if (signal?.aborted) return;
+          setTelemetry({ kind: "ready", data: normalizeTelemetry(res, extraWebhooks) });
+        })
+        .catch((err: unknown) => {
+          if (signal?.aborted) return;
+          if (err instanceof ApiError && err.status === 404) {
+            setTelemetry({ kind: "disabled" });
+          } else if (err instanceof ApiError && err.denied) {
+            revoke?.();
+            setTelemetry({ kind: "denied", status: err.status });
+          } else {
+            setTelemetry({ kind: "unavailable" });
+          }
+        });
+
+      void client
+        .get("w1/rate-limits", signal)
+        .then((res) => {
+          if (signal?.aborted) return;
+          setRateLimits({ kind: "ready", data: normalizeRateLimits(res) });
+        })
+        .catch((err: unknown) => {
+          if (signal?.aborted) return;
+          if (err instanceof ApiError && err.status === 404) {
+            setRateLimits({ kind: "disabled" });
+          } else if (err instanceof ApiError && err.denied) {
+            revoke?.();
+            setRateLimits({ kind: "denied", status: err.status });
+          } else {
+            setRateLimits({ kind: "unavailable" });
+          }
+        });
+    },
+    [client, revoke],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadAll(controller.signal);
+    return () => controller.abort();
+  }, [loadAll]);
+
+  const handleAddWebhook = async (input: {
+    name: string;
+    url: string;
+    min_5xx_per_min: number;
+    min_p95_ms: number;
+  }): Promise<boolean> => {
+    setTelemetryBusy(true);
+    setTelemetryNotice("");
+    setSigningSecret("");
+    try {
+      const res = await client.change("w1/alert-webhooks", input, crypto.randomUUID());
+      const secret = extractSigningSecret(res);
+      if (secret) {
+        setSigningSecret(secret);
+      }
+      setTelemetryNotice("Alert webhook saved.");
+      loadAll();
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setTelemetry({ kind: "disabled" });
+      } else if (err instanceof ApiError && err.denied) {
+        revoke?.();
+        setTelemetry({ kind: "denied", status: err.status });
+        setTelemetryNotice("Access denied.");
+      } else {
+        setTelemetryNotice("Could not save alert webhook.");
+      }
+      return false;
+    } finally {
+      setTelemetryBusy(false);
+    }
+  };
+
+  const handleDeleteWebhook = async (id: string): Promise<boolean> => {
+    if (!id || !client.remove) return false;
+    setTelemetryBusy(true);
+    setTelemetryNotice("");
+    try {
+      await client.remove("w1/alert-webhooks/" + encodeURIComponent(id), crypto.randomUUID());
+      setTelemetryNotice("Alert webhook deleted.");
+      loadAll();
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.denied) {
+        revoke?.();
+        setTelemetry({ kind: "denied", status: err.status });
+        setTelemetryNotice("Access denied.");
+      } else {
+        setTelemetryNotice("Could not delete alert webhook.");
+      }
+      return false;
+    } finally {
+      setTelemetryBusy(false);
+    }
+  };
+
+  const handleSavePolicy = async (input: {
+    scope_type: "org" | "token" | "ip";
+    scope_id: string;
+    rpm_limit: number;
+    burst_limit: number;
+  }): Promise<boolean> => {
+    setRateBusy(true);
+    setRateNotice("");
+    try {
+      await client.change("w1/rate-limits/policies", input, crypto.randomUUID());
+      setRateNotice("Rate limit policy updated.");
+      loadAll();
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setRateLimits({ kind: "disabled" });
+      } else if (err instanceof ApiError && err.denied) {
+        revoke?.();
+        setRateLimits({ kind: "denied", status: err.status });
+        setRateNotice("Access denied.");
+      } else {
+        setRateNotice("Could not update rate limit policy.");
+      }
+      return false;
+    } finally {
+      setRateBusy(false);
+    }
+  };
+
+  return (
+    <div style={{ display: "grid", gap: "18px", marginTop: "18px" }}>
+      <TelemetryPanel
+        state={telemetry}
+        busy={telemetryBusy}
+        notice={telemetryNotice}
+        signingSecret={signingSecret}
+        onAddWebhook={handleAddWebhook}
+        onDeleteWebhook={client.remove ? handleDeleteWebhook : undefined}
+      />
+      <RateLimitsPanel
+        state={rateLimits}
+        busy={rateBusy}
+        notice={rateNotice}
+        onSavePolicy={handleSavePolicy}
+      />
+    </div>
+  );
+}
+const columns: Record<
+  Exclude<Section, "overview" | "flags" | "commercial" | "control-plane">,
+  [string, string][]
+> = {
   orgs: [
     ["name", "Organization"],
     ["id", "ID"],
@@ -230,7 +1071,7 @@ function display(row: Row, key: string) {
   }
   return raw;
 }
-const emptyCopy: Record<Exclude<Section, "overview">, string> = {
+const emptyCopy: Record<Exclude<Section, "overview" | "commercial" | "control-plane">, string> = {
   orgs: "No organizations found.",
   agents: "No agents found.",
   tasks: "No task exceptions found.",
@@ -330,7 +1171,7 @@ export function Records({
   rows,
   actions,
 }: {
-  kind: Exclude<Section, "overview">;
+  kind: Exclude<Section, "overview" | "commercial" | "control-plane">;
   rows: Row[];
   actions: Actions;
 }) {
@@ -403,6 +1244,16 @@ export function Records({
     </section>
   );
 }
+export {
+  normalizeW7Funnel,
+  normalizeW7FunnelDetailed,
+  normalizeW7OrgSnapshot,
+  W7CommercialOpsPanel,
+  type W7FunnelDetailedStageRow,
+  type W7FunnelStageRow,
+  type W7OrgSnapshot,
+} from "./W7CommercialOpsPanel";
+
 export function Organization({ row, actions }: { row: Row; actions: Actions }) {
   const id = str(row, "id"),
     locked = bool(row.locked);

@@ -10,7 +10,8 @@
     "@ai-company/agent": "workspace:*",
     "@ai-company/domain": "workspace:*",
     "@ai-company/organization": "workspace:*",
-    "@ai-company/task": "workspace:*"
+    "@ai-company/task": "workspace:*",
+    "yjs": "^13.6.33"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

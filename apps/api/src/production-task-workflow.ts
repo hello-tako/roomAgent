@@ -28,7 +28,7 @@ export async function notifyProductionTaskEvidence(
   )
     .bind(orgId, artifactId)
     .all<{ instance_id: string }>();
-  await Promise.all(
+  const results = await Promise.allSettled(
     runs.results.map(async ({ instance_id }) =>
       (await env.PRODUCTION_TASK.get(instance_id)).sendEvent({
         type,
@@ -36,6 +36,19 @@ export async function notifyProductionTaskEvidence(
       }),
     ),
   );
+  for (const r of results) {
+    if (r.status === "rejected") {
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "workflow.wakeup_failed",
+          org_id: orgId,
+          artifact_id: artifactId,
+          reason: r.reason instanceof Error ? r.reason.message : "unknown",
+        }),
+      );
+    }
+  }
 }
 
 export interface ProductionTaskParams {
@@ -317,7 +330,7 @@ export class ProductionTaskWorkflow extends WorkflowEntrypoint<Env, ProductionTa
          AND reviews.reviewer_type = 'employee'
          AND artifacts.task_id = ?
          AND artifacts.room_id = ?
-       ORDER BY reviews.created_at, reviews.id
+       ORDER BY reviews.created_at DESC, reviews.id DESC
        LIMIT 2`,
     )
       .bind(plan.orgId, plan.artifactId, version, plan.taskId, plan.roomId)
@@ -355,7 +368,7 @@ export class ProductionTaskWorkflow extends WorkflowEntrypoint<Env, ProductionTa
          AND approvals.actor_type = ?
          AND artifacts.task_id = ?
          AND artifacts.room_id = ?
-       ORDER BY approvals.created_at, approvals.id
+       ORDER BY approvals.created_at DESC, approvals.id DESC
        LIMIT 2`,
     )
       .bind(
@@ -428,7 +441,7 @@ export class ProductionTaskWorkflow extends WorkflowEntrypoint<Env, ProductionTa
         iteration,
       );
     }
-    return this.pause(runId, plan.orgId, "qa_review", iteration, "EVIDENCE_TIMEOUT");
+    return this.pause(step, runId, plan.orgId, "qa_review", iteration, "EVIDENCE_TIMEOUT");
   }
 
   private async waitForNextVersion(
@@ -455,7 +468,7 @@ export class ProductionTaskWorkflow extends WorkflowEntrypoint<Env, ProductionTa
         iteration,
       );
     }
-    return this.pause(runId, plan.orgId, "revision", iteration, "EVIDENCE_TIMEOUT");
+    return this.pause(step, runId, plan.orgId, "revision", iteration, "EVIDENCE_TIMEOUT");
   }
 
   private async waitForApproval(
@@ -485,6 +498,7 @@ export class ProductionTaskWorkflow extends WorkflowEntrypoint<Env, ProductionTa
       );
     }
     return this.pause(
+      step,
       runId,
       plan.orgId,
       kind === "security" ? "security" : "human_approval",
@@ -514,13 +528,17 @@ export class ProductionTaskWorkflow extends WorkflowEntrypoint<Env, ProductionTa
   }
 
   private async pause(
+    step: WorkflowStep,
     runId: string,
     orgId: string,
     stage: WorkflowStage,
     iteration: number,
     reason: HoldReason,
   ): Promise<never> {
-    await this.advance(runId, orgId, "paused", stage, iteration, reason);
+    await step.do(`${stage}-pause-${iteration}`, async () => {
+      await this.advance(runId, orgId, "paused", stage, iteration, reason);
+      throw new NonRetryableError(reason);
+    });
     throw new NonRetryableError(reason);
   }
 

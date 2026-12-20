@@ -1,8 +1,20 @@
+export {
+  fountain,
+  specialistRegions,
+  type Scene,
+  type DesignCard,
+  type CalendarPost,
+  type FileRef,
+} from "./specialist";
+export { formatUntrustedRoomContent } from "./untrusted-room-content";
+export { mentionsEmployee, resolveRoomMentions } from "./mention";
 export { DomainError } from "./errors";
 export { createId, isId, type IdPrefix } from "./ids";
 export { randomSecret, sameSecret, sha256Hex } from "./secret";
 export { assertExternalRef, assertName, assertRoleCode } from "./validation";
 export {
+  flagOn,
+  isV7GatewayEnabled,
   ADAPTER_TYPES,
   BINDING_STATUSES,
   EMPLOYEE_STATUSES,
@@ -72,6 +84,7 @@ export {
   MAX_ARTIFACT_BASE64,
   MAX_ARTIFACT_BYTES,
   MAX_DIRECT_ARTIFACT_BYTES,
+  MEDIA_TYPES,
   artifactObjectKey,
   canonicalMediaType,
   isArtifactFilename,
@@ -114,6 +127,7 @@ export {
   globListsOverlap,
   globLiteralPrefix,
   globsOverlap,
+  matchGlob,
   isChangedPath,
   isGithubPrUrl,
   isLeaseGlob,
@@ -135,3 +149,48 @@ export {
 export { redactSecrets } from "./redact";
 
 export { BRAND, brandUrls, origins, type BrandEnvironment } from "./brand";
+
+export {
+  BILLING_CURRENCY,
+  BILLING_INTERVALS,
+  PLAN_FEATURE_CODES,
+  PLAN_LIST,
+  PLAN_TIERS,
+  PLANS,
+  clampSeats,
+  computePlanTotalCents,
+  effectiveLimit,
+  formatStorageBytes,
+  formatUsd,
+  normalizePlanTier,
+  planFeatureCodes,
+  resolveEffectiveLimits,
+  toPublicPlanSummary,
+  type BillingCurrency,
+  type BillingInterval,
+  type EffectivePlanLimits,
+  type PlanDefinition,
+  type PlanFeatureCode,
+  type PlanFeatures,
+  type PlanPerSeatFlags,
+  type PlanTier,
+  type PublicPlanLimits,
+  type PublicPlanSummary,
+} from "./plans";
+
+export {
+  BOT_TEMPLATES,
+  DAILY_PLAYBOOKS,
+  buildQuickConnectBundle,
+  getBotTemplate,
+  getRoomPlaybook,
+  isGatewayProtocol,
+  type BotCategory,
+  type BotSystemRole,
+  type BotTemplate,
+  type GatewayProtocol,
+  type PlaybookTaskStep,
+  type QuickConnectBundle,
+  type QuickConnectBundleInput,
+  type RoomPlaybook,
+} from "./bot-templates";

@@ -1,17 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Kumiro">
   <defs>
-    <linearGradient id="kumiro-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#111522" />
-      <stop offset="100%" stop-color="#07080c" />
+    <linearGradient id="km-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B52FF" />
+      <stop offset="52%" stop-color="#2E44E6" />
+      <stop offset="100%" stop-color="#1E2BA8" />
     </linearGradient>
-    <linearGradient id="kumiro-accent" x1="12" y1="10" x2="54" y2="54" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2de2c4" />
-      <stop offset="100%" stop-color="#8b7bff" />
+    <radialGradient id="km-prism-glow" cx="76%" cy="18%" r="60%">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#2E44E6" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="km-upper-wing" x1="50" y1="15" x2="29" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F7FF" />
+      <stop offset="100%" stop-color="#67E8F9" />
+    </linearGradient>
+    <linearGradient id="km-core" x1="24" y1="27" x2="34" y2="37" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="100%" stop-color="#06B6D4" />
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="16" fill="url(#kumiro-bg)" />
-  <rect x="1.5" y="1.5" width="61" height="61" rx="14.5" stroke="rgba(255,255,255,0.12)" stroke-width="1.5" />
-  <rect x="15" y="14" width="9" height="36" rx="4.5" fill="url(#kumiro-accent)" />
-  <path d="M45 14L27 32L46 50" stroke="url(#kumiro-accent)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round" />
-  <circle cx="46.5" cy="17.5" r="4" fill="#2de2c4" />
+  <rect width="64" height="64" rx="16" fill="url(#km-bg)" />
+  <rect width="64" height="64" rx="16" fill="url(#km-prism-glow)" />
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="1.5" />
+  <rect x="13" y="15" width="8" height="34" rx="2.5" fill="#FFFFFF" />
+  <path d="M41 15H49.1C50.1 15 50.6 15.4 49.9 16.1L34 32L29 27L41 15Z" fill="url(#km-upper-wing)" />
+  <path d="M29 37L34 32L49.9 47.9C50.6 48.6 50.1 49 49.1 49H41L29 37Z" fill="#FFFFFF" />
+  <path d="M29 37L34 32L37.5 35.5L32.5 40.5L29 37Z" fill="#C1CDFF" fill-opacity="0.52" />
+  <path d="M24 32L29 27L34 32L29 37L24 32Z" fill="url(#km-core)" />
+  <path d="M26.6 32L29 29.6L31.4 32L29 34.4L26.6 32Z" fill="#FFFFFF" />
 </svg>

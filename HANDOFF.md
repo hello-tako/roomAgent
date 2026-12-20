@@ -1,4 +1,23 @@
-# Kumiro handoff (state as of 2026-12-13 17:30 JST)
+# Kumiro Handoff
+
+## Latest Safe-Pause Handoff — V12 Roadmap (2026-12-19)
+
+> **Start here if you are taking over V12 development:**
+>
+> - **Full Handoff Report:** [`docs/handoffs/v12-handoff-2026-12-19.md`](docs/handoffs/v12-handoff-2026-12-19.md)
+> - **Archived V12 Specs, Backlog (`T001`–`T062`), Execution Log & M3 Gate E Audits:** [`docs/handoffs/v12-specs/`](docs/handoffs/v12-specs/)
+>
+> **Stacked V12 branches pushed to `origin` (`main` untouched at `dc63961`):**
+>
+> - `v12/m0-work` (`2277139`) — **M0 PASS Gate A–E local** (`T001`–`T011`, security P0, CSP/UX fixes, mock cleanup, `secret-safety=0`).
+> - `v12/m1-commercial` (`75ce018`) — **M1 PASS Gate A–E local** (`T012`–`T023`, migration `0131`, unified billing/Dodo 15 webhooks, same-origin BFF cookie/TOTP auth, Cloudflare Email Sending, Team invites, Admin Ops).
+> - `v12/m2-ux-room` (`b55c030`) — **M2 PASS Gate A–E local** (`T024`–`T033`, migrations `0132`–`0133`, 7-item IA, Universal Connect Agent Modal w/ Muse/Cue/Hark 2-mode, 4-step Onboarding, refactored Room + full chat, unified EN/VI/JA i18n, Landing/Pricing/Agent Docs).
+> - `v12/m3-protocols` (`5b42dd8` + handoff docs commit) — **M3 WIP Gate E remediation checkpoint** (`T034`–`T040`, migration `0134`: Knock & Pair PKCE, `SKILL.md`/`llms.txt`/`/join`, Guest Moderation, MCP 2.0 Events, Standard Webhooks, Device Flow, OpenAPI GPT). Checkpoint compiles cleanly with green M3 tests (`22/22` API, `5/5` Web), `0` lint/hygiene/secret findings; remaining Gate E `BE-2` API routes + `FE-2` items are listed verbatim in [`docs/handoffs/v12-handoff-2026-12-19.md`](docs/handoffs/v12-handoff-2026-12-19.md).
+> - **M4 (`T041`–`T047`), M5 (`T048`–`T055`), M6 (`T056`–`T062`):** Not started yet (`0%`). Zero `VERIFIED_LIVE` until Staging/Prod in M6.
+
+---
+
+## Historical Baseline Handoff (state as of 2026-12-13 17:30 JST)
 
 `main` is the single source of truth and matches production. All other branches were
 archived as tags `archive/<branch-name>` and deleted; all old PRs were closed as superseded.

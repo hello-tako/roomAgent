@@ -8,6 +8,7 @@
   "compatibility_date": "2026-10-08",
   "workers_dev": false,
   "preview_urls": false,
+  "keep_vars": true,
   "d1_databases": [
     {
       "binding": "DB",
@@ -68,6 +69,35 @@
       "bucket_name": "kumiro-prod-artifacts",
     },
   ],
+  "send_email": [{ "name": "EMAIL" }],
+  "analytics_engine_datasets": [
+    {
+      "binding": "METRICS",
+      "dataset": "kumiro_prod_http_metrics",
+    },
+  ],
+  "ratelimits": [
+    {
+      "name": "RL_IP_BURST_10S",
+      "namespace_id": "2001",
+      "simple": { "limit": 40, "period": 10 },
+    },
+    {
+      "name": "RL_IP_60S",
+      "namespace_id": "2002",
+      "simple": { "limit": 120, "period": 60 },
+    },
+    {
+      "name": "RL_TOKEN_60S",
+      "namespace_id": "2003",
+      "simple": { "limit": 120, "period": 60 },
+    },
+    {
+      "name": "RL_ORG_60S",
+      "namespace_id": "2004",
+      "simple": { "limit": 600, "period": 60 },
+    },
+  ],
   "workflows": [
     {
       "binding": "PRODUCTION_TASK",
@@ -93,16 +123,16 @@
     "consumers": [
       {
         "queue": "kumiro-prod-domain-events",
-        "max_batch_size": 10,
-        "max_batch_timeout": 0,
+        "max_batch_size": 50,
+        "max_batch_timeout": 2,
         "max_retries": 2,
         "retry_delay": 30,
         "dead_letter_queue": "kumiro-prod-dead-letter",
       },
       {
         "queue": "kumiro-prod-agent-delivery",
-        "max_batch_size": 10,
-        "max_batch_timeout": 0,
+        "max_batch_size": 25,
+        "max_batch_timeout": 1,
         "max_retries": 2,
         "retry_delay": 30,
         "dead_letter_queue": "kumiro-prod-dead-letter",
@@ -117,19 +147,20 @@
   },
   "vars": {
     "ENV": "prod-kumiro",
-    "OAUTH_ENABLED": "0",
-    "BILLING_ENABLED": "0",
-    "OAUTH_REDIRECT_BASE": "https://api.kumiro.dev",
+    "OAUTH_REDIRECT_BASE": "https://console.kumiro.dev/api",
+    "API_ORIGIN": "https://api.kumiro.dev",
     "WEB_ORIGIN": "https://console.kumiro.dev",
     "ADMIN_ORIGIN": "https://admin.kumiro.dev",
     "LANDING_ORIGIN": "https://kumiro.dev",
-    "CORS_ORIGINS": "https://console.kumiro.dev,https://admin.kumiro.dev",
     "KUMIRO_FIRST_OWNER": "disabled",
     "PLATFORM_BREAK_GLASS": "disabled",
+    "OBSERVABILITY_LOGS": "enabled",
+    "V7_GATEWAY_ENABLED": "0",
   },
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 1,
+    "logs": { "enabled": true, "head_sampling_rate": 0.1 },
+    "traces": { "enabled": true, "head_sampling_rate": 0.1 },
   },
   "routes": [
     {
