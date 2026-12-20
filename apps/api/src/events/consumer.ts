@@ -486,7 +486,48 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
         occurred_at: event.occurred_at,
         payload: event.payload,
       },
+      ...(event.type === "task.assigned" && typeof event.payload.assignee_id === "string"
+        ? { targetEmployeeIds: [event.payload.assignee_id] }
+        : {}),
     });
+  }
+  if (
+    event.type === "review.recorded" &&
+    event.payload.result === "REVISION_REQUIRED" &&
+    typeof event.room_id === "string" &&
+    event.room_id.length > 0
+  ) {
+    const task = await env.DB.prepare(
+      `SELECT a.task_id, t.assignee_id
+       FROM artifacts a
+       JOIN tasks t ON t.org_id = a.org_id AND t.id = a.task_id
+       WHERE a.org_id = ? AND a.id = ? LIMIT 1`,
+    )
+      .bind(event.org_id, event.subject_id)
+      .first<{ task_id: string; assignee_id: string | null }>();
+    if (task?.assignee_id) {
+      await enqueueMcpEventDeliveries(env, {
+        orgId: event.org_id,
+        roomId: event.room_id,
+        eventId: event.event_id,
+        eventType: "review.requested",
+        targetEmployeeIds: [task.assignee_id],
+        payload: {
+          event_id: event.event_id,
+          room_id: event.room_id,
+          type: event.type,
+          actor_type: event.actor_type,
+          actor_id: event.actor_id,
+          subject_type: event.subject_type,
+          subject_id: event.subject_id,
+          task_id: task.task_id,
+          assignee_id: task.assignee_id,
+          seq: event.seq,
+          occurred_at: event.occurred_at,
+          payload: event.payload,
+        },
+      });
+    }
   }
   if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")) {
     const isTaskDone = event.type === "task.completed";

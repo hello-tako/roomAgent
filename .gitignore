@@ -21,3 +21,6 @@ __pycache__/
 handoff/c1-a2/operator/private/
 handoff/**/private/
 c1-operator/private/
+
+.kumiro-wake/
+kumiro-wake.config.json

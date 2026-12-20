@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { isMcpWakeEventType } from "@ai-company/room";
 import { provisionLocalCompany } from "../src/product-fixture";
 
 interface RpcResponse {
@@ -93,6 +94,13 @@ async function joinEmployee(
 }
 
 describe("V2.2 room_wait task.assigned, cancel, and artifact.merged events", () => {
+  it("keeps the native system-event wake contract explicit", () => {
+    expect(["task.created", "review.requested", "lease.expiring"].every(isMcpWakeEventType)).toBe(
+      true,
+    );
+    expect(isMcpWakeEventType("room.internal.note")).toBe(false);
+  });
+
   it("delivers task.assigned, task.updated(CANCELLED), and artifact.merged to the assignee via room_wait", async () => {
     const fixture = await provisionLocalCompany(env);
     const orgId = fixture.organization.id;

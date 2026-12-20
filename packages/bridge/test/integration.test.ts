@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { RoomAgentBridge } from "../src/bridge.js";
 import type { BridgeConfig } from "../src/config.js";
-import { saveState, type BridgeSession } from "../src/session.js";
+import { loadState, saveState, type BridgeSession } from "../src/session.js";
 import type { AgentStreamSocket } from "../src/stream-client.js";
 import { createTaskWorktree, runGit } from "../src/worktree.js";
 import { createTempGitRepoFixture, type TempGitRepoFixture } from "./git-fixture.js";
@@ -484,6 +484,7 @@ describe("roomagent-bridge integration", () => {
       await waitFor(() => mock.artifacts.size === 1, 2_000);
       expect(Date.now() - pushStart).toBeLessThan(2_000);
       expect(roomWaitCalls).toBe(0);
+      expect(loadState(fixture.statePath).streamSeq).toBe(1);
 
       // Disconnect WS -> bridge falls back to room_wait and processes a second task
       firstSocket.emitError();
@@ -498,6 +499,100 @@ describe("roomagent-bridge integration", () => {
 
       await waitFor(() => mock.artifacts.size === 2 && roomWaitCalls > 0);
       expect(roomWaitCalls).toBeGreaterThan(0);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("reconnects from the last committed cursor when a stream handler fails", async () => {
+    const fixture = await createTempGitRepoFixture();
+    tempRoots.push(fixture.rootDir);
+    const mock = new MockMcpServerClient();
+    const originalTaskList = mock.taskList.bind(mock);
+    let failTaskList = false;
+    mock.taskList = async () => {
+      if (failTaskList) {
+        failTaskList = false;
+        throw new Error("synthetic task_list failure");
+      }
+      return originalTaskList();
+    };
+
+    const createdSockets: Array<{
+      url: string;
+      emitMessage: (payload: unknown) => void;
+      emitOpen: () => void;
+    }> = [];
+    const socketFactory = (url: string, headers: Record<string, string>): AgentStreamSocket => {
+      void headers;
+      const listeners = new Map<string, Array<(ev?: unknown) => void>>();
+      const ctrl = {
+        url,
+        emitOpen: () => {
+          for (const fn of listeners.get("open") ?? []) fn();
+        },
+        emitMessage: (payload: unknown) => {
+          const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+          for (const fn of listeners.get("message") ?? []) fn({ data });
+        },
+      };
+      createdSockets.push(ctrl);
+      queueMicrotask(() => ctrl.emitOpen());
+      return {
+        send: () => {},
+        close: () => {
+          for (const fn of listeners.get("close") ?? []) fn({ code: 1011 });
+        },
+        addEventListener: (type: string, listener: (ev?: unknown) => void) => {
+          const list = listeners.get(type) ?? [];
+          list.push(listener);
+          listeners.set(type, list);
+        },
+      } as AgentStreamSocket;
+    };
+
+    const bridge = new RoomAgentBridge({
+      config: makeConfig(fixture, "ok"),
+      session: makeSession(mock),
+      client: mock,
+      logger: silentLogger,
+      streamSocketFactory: socketFactory,
+      streamReconnectDelayFn: () => 20,
+    });
+    await bridge.start();
+    try {
+      await waitFor(() => createdSockets.length >= 1);
+      createdSockets[0]!.emitMessage({
+        v: 1,
+        type: "task.assigned",
+        seq: 1,
+        data: { task_id: "tsk_" + "e".repeat(32), room_id: mock.roomId, state: "QUEUED" },
+      });
+      await waitFor(() => loadState(fixture.statePath).streamSeq === 1);
+      failTaskList = true;
+      createdSockets[0]!.emitMessage({
+        v: 1,
+        type: "task.assigned",
+        seq: 42,
+        data: { task_id: "tsk_" + "f".repeat(32), room_id: mock.roomId, state: "QUEUED" },
+      });
+      createdSockets[0]!.emitMessage({ type: "task.updated", seq: 43, data: {} });
+      await waitFor(() => createdSockets.length >= 2, 2_000);
+      expect(createdSockets[1]!.url).toContain("resume_from=1");
+      expect(loadState(fixture.statePath).streamSeq).toBe(1);
+      createdSockets[1]!.emitMessage({
+        v: 1,
+        type: "task.assigned",
+        seq: 42,
+        data: { task_id: "tsk_" + "f".repeat(32), room_id: mock.roomId, state: "QUEUED" },
+      });
+      await waitFor(() => loadState(fixture.statePath).streamSeq === 42);
+      failTaskList = true;
+      createdSockets[1]!.emitMessage({ type: "resync_required", data: { latest_seq: 55 } });
+      await waitFor(() => createdSockets.length >= 3);
+      expect(createdSockets[2]!.url).toContain("resume_from=42");
+      createdSockets[2]!.emitMessage({ type: "resync_required", data: { latest_seq: 55 } });
+      await waitFor(() => loadState(fixture.statePath).streamSeq === 55);
     } finally {
       await bridge.stop();
     }
