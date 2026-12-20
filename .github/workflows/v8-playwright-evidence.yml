@@ -24,17 +24,15 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @ai-company/web exec playwright install --with-deps chromium
-      - name: Run V8 Playwright visual evidence suite
+      - name: Run current Web regression suite
         env:
           CI: "true"
-          V8_EVIDENCE_DIR: test-results/v8
-        run: pnpm --filter @ai-company/web exec playwright test --config playwright.v8.config.ts
-      - name: Upload V8 screenshots and test artifacts
+        run: pnpm --filter @ai-company/web test
+      - name: Upload Web test artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v8-playwright-evidence-${{ github.sha }}
+          name: web-regression-${{ github.sha }}
           path: |
             apps/web/test-results/v8
             artifacts/w*
