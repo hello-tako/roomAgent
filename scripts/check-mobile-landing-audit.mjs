@@ -79,6 +79,17 @@ async function main() {
       hasTouch: true,
     });
     const page = await context.newPage();
+    // The static audit runs on localhost while the production build's optional
+    // pricing probe targets the production API origin. Fulfill that read here
+    // so a deliberate cross-origin fixture does not create a browser CORS
+    // console error and fail an otherwise local visual audit.
+    await page.route("**/billing/plans", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ pricing_public: true, plans: [] }),
+      });
+    });
     const sitemapRes = await fetch(`${url}/sitemap.xml`);
     const sitemapXml = await sitemapRes.text();
     const hasForDev = sitemapXml.includes("/for/dev");
