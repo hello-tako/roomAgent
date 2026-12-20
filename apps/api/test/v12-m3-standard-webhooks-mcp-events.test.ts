@@ -802,7 +802,7 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
       {
         ...scope,
         employeeId: emp.id,
-        events: ["room.message.created", "room.message.mentioned"],
+        events: ["room.message.created", "room.message.mentioned", "task.updated"],
         callbackUrl: "https://agent.example.com/events",
       },
       { fetcher: echoChallengeFetcher(), dnsFetcher: publicDns },
@@ -870,13 +870,13 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
         })
       ).decision,
     ).toBe("ALLOW");
-    expect(events).toEqual([]);
+    expect(events).toEqual(["task.updated"]);
     unavailable = true;
     expect((await fromBridge(true)).decision).toBe("ALLOW");
-    expect(events).toEqual([]);
+    expect(events).toEqual(["task.updated"]);
     unavailable = false;
     expect((await fromBridge(true)).decision).toBe("ALLOW");
-    expect(events.sort()).toEqual(["room.message.created", "room.message.mentioned"]);
+    expect(events.sort()).toEqual(["room.message.created", "room.message.mentioned", "task.updated"]);
   });
 
   it("delivers signed MCP event notifications via queue, retries 5xx to DEAD_LETTER, and filters mentions & speculative branches", async () => {
