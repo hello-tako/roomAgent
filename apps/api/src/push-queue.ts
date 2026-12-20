@@ -10,6 +10,7 @@ import {
   signStandardWebhook,
 } from "./standard-webhooks";
 import { decryptOrgEnvelopeV2, encryptOrgEnvelopeV2, KmsEnvelopeError } from "./v9-finops-kms-v2";
+import { isMcpEventType, parseSubscriptionEvents } from "./v11-mcp-events";
 import { isSpeculativeBranchRoom } from "./v10-time-travel-branching";
 import {
   assertSafeWebhookUrl,
@@ -390,7 +391,11 @@ function parsePushSignatureFormat(
   kind: AgentPushTargetKind,
 ): PushSignatureFormat | null {
   if (raw === undefined) return defaultSignatureFormat(kind);
-  return raw === "kumiro_v1" || raw === "standard_webhooks" ? raw : null;
+  if (raw !== "kumiro_v1" && raw !== "standard_webhooks") return null;
+  if ((kind === "standard_webhooks" || kind === "mcp_event") && raw !== "standard_webhooks") {
+    return null;
+  }
+  return raw;
 }
 
 function parsePushTargetEvents(raw: unknown): string | null {
@@ -420,12 +425,7 @@ function matchesAgentPushEvents(rawEventsJson: string | null, eventType: string)
   const events = parsed.filter((item): item is string => typeof item === "string");
   if (events.length === 0) return true;
   if (events.includes("*") || events.includes(eventType)) return true;
-  // RoomDO emits mention-targeted agent_push wakes as "room.message.created"; preserve
-  // compatibility with the 0134 default "message.mentioned" filter and legacy "task.delivered".
-  if (
-    events.includes("message.mentioned") &&
-    (eventType === "room.message.mentioned" || eventType === "room.message.created")
-  ) {
+  if (events.includes("message.mentioned") && eventType === "room.message.mentioned") {
     return true;
   }
   if (rawEventsJson === DEFAULT_AGENT_PUSH_EVENTS_JSON && eventType === "task.delivered") {
@@ -434,9 +434,17 @@ function matchesAgentPushEvents(rawEventsJson: string | null, eventType: string)
   return false;
 }
 
-async function decryptPushSecret(env: Env, orgId: string, stored: string): Promise<string> {
+async function decryptPushSecret(
+  env: Env,
+  orgId: string,
+  stored: string,
+  requireV2 = false,
+): Promise<string> {
   if (stored.startsWith("enc:v2:")) {
     return decryptOrgEnvelopeV2(env, orgId, stored);
+  }
+  if (requireV2) {
+    throw new Error("UNSUPPORTED_ENVELOPE_VERSION");
   }
   return revealSigningSecret(env, stored);
 }
@@ -558,7 +566,13 @@ export async function executeMcpEventJob(
       events_json: string;
       refresh_before: string;
     }>();
-  if (!sub || sub.employee_id !== job.employee_id || sub.room_id !== job.room_id) {
+  if (
+    !sub ||
+    sub.employee_id !== job.employee_id ||
+    sub.room_id !== job.room_id ||
+    !isMcpEventType(job.event_type) ||
+    !parseSubscriptionEvents(sub.events_json).includes(job.event_type)
+  ) {
     return { outcome: "skipped" as const };
   }
 
@@ -599,7 +613,7 @@ export async function executeMcpEventJob(
 
   let plainSecret: string;
   try {
-    plainSecret = await decryptOrgEnvelopeV2(env, job.org_id, sub.secret_enc);
+    plainSecret = await decryptPushSecret(env, job.org_id, sub.secret_enc, true);
   } catch (err) {
     const decryptErr =
       err instanceof Error ? err.message.slice(0, 200) : "MCP_EVENT_SECRET_DECRYPT_FAILED";
@@ -798,11 +812,11 @@ export async function executePushDeliveryJob(
     url = r.url;
     secretEnc = r.signing_secret;
     fails = r.consecutive_failures;
-    targetKind = parseAgentPushKind(r.kind) ?? "webhook";
-    targetSignatureFormat =
-      r.signature_format === "standard_webhooks" || r.signature_format === "kumiro_v1"
-        ? r.signature_format
-        : defaultSignatureFormat(targetKind);
+    const kind = parseAgentPushKind(r.kind);
+    const format = kind && parsePushSignatureFormat(r.signature_format, kind);
+    if (!kind || !format) return { outcome: "skipped" as const };
+    targetKind = kind;
+    targetSignatureFormat = format;
     targetSubscriptionId = r.subscription_id ?? null;
   } else {
     const r = await env.DB.prepare(
@@ -905,8 +919,9 @@ export async function executePushDeliveryJob(
       "x-kumiro-delivery": job.delivery_id,
       "x-kumiro-attempt": String(job.attempt),
     };
+    if (useStandardWebhooks && !secretEnc) throw new Error("INVALID_WEBHOOK_SECRET");
     if (secretEnc) {
-      const s = await decryptPushSecret(env, job.org_id, secretEnc);
+      const s = await decryptPushSecret(env, job.org_id, secretEnc, useStandardWebhooks);
       const tsSec = Math.floor(Date.now() / 1000);
       if (useStandardWebhooks) {
         const msgId = `msg_${job.delivery_id}`;
@@ -1108,7 +1123,7 @@ export function registerPushTargetRoutes(app: ApiApp): void {
     try {
       stored = await encryptOrgEnvelopeV2(c.env, auth.orgId, secretValue);
     } catch (err) {
-      if (err instanceof KmsEnvelopeError && err.code === "KMS_KEK_UNCONFIGURED") {
+      if (err instanceof KmsEnvelopeError && err.code === "KMS_KEK_UNCONFIGURED" && !useStdSecret) {
         try {
           stored = await protectSigningSecret(c.env, secretValue);
         } catch (v1Err) {

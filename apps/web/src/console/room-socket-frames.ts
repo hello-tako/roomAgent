@@ -64,6 +64,13 @@ export type RoomEphemeralEvent =
       data: Record<string, unknown>;
       event_id?: string;
       ts?: string;
+    }
+  | {
+      type: "message.pending_approval.resolved";
+      room_id: string;
+      id: string;
+      event_id?: string;
+      ts?: string;
     };
 
 export interface RoomSocketEnvelope {
@@ -204,6 +211,9 @@ function parseEphemeralFrame(env: RoomSocketEnvelope, roomId: string): RoomEphem
       return { type: "pair.knock", room_id: targetRoomId, data, ...meta };
     case "message.pending_approval":
       return { type: "message.pending_approval", room_id: targetRoomId, data, ...meta };
+    case "message.pending_approval.resolved":
+      if (typeof data.id !== "string" || !data.id) return null;
+      return { type: env.type, room_id: targetRoomId, id: data.id, ...meta };
     default:
       return null;
   }
@@ -217,6 +227,7 @@ const EPHEMERAL_FRAME_TYPES = new Set([
   "thread.reply.created",
   "pair.knock",
   "message.pending_approval",
+  "message.pending_approval.resolved",
 ]);
 
 export function parseRoomSocketFrame(

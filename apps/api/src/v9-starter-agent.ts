@@ -1,11 +1,13 @@
 import { FoundationStore } from "@ai-company/db";
 import { isId, redactSecrets } from "@ai-company/domain";
+import { isRoomReadonly } from "@ai-company/organization";
 import type { Context, Hono } from "hono";
 import { resolveEntitlement } from "./entitlements";
 import { resolveHttpPrincipal } from "./http-principal";
 import { makeG2Id } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { recordServerUsageMeters } from "./w7-metering-billing";
+import { getEmployeeModerationMode, moderateEmployeeMessageIfNeeded } from "./v11-moderation";
 import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 
@@ -290,12 +292,21 @@ export interface ProvisionStarterAgentSuccess {
   monthly_free_runs_limit: number;
   used_runs: number;
   remaining_runs: number;
-  reply: {
-    posted: true;
-    seq: number;
-    event_id: string | null;
-    body: string;
-  } | null;
+  reply:
+    | {
+        posted: true;
+        seq: number;
+        event_id: string | null;
+        body: string;
+      }
+    | {
+        posted: false;
+        pending_approval: true;
+        pending_message_id: string;
+        created_at: string;
+        body: string;
+      }
+    | null;
 }
 
 export interface ProvisionStarterAgentFailure {
@@ -428,6 +439,17 @@ export async function provisionStarterAgentBinding(
     };
   }
 
+  const roomRoleReadonly = await isRoomReadonly(env, input.orgId, input.roomId, employeeId);
+  const moderationMode = await getEmployeeModerationMode(env.DB, input.orgId, employeeId);
+  if (roomRoleReadonly || moderationMode === "read_only") {
+    return {
+      ok: false,
+      httpStatus: 403,
+      code: "AGENT_READ_ONLY",
+      message: "Agent is configured as read-only.",
+    };
+  }
+
   const effectiveCap = computeEffectiveStarterCap(planTier, seats, freeRunsLimit);
   const usedBefore = await countStarterMonthlyRuns(env.DB, input.orgId, employeeId, periodKey);
   if (usedBefore >= effectiveCap) {
@@ -516,6 +538,67 @@ export async function provisionStarterAgentBinding(
     planTier,
   );
   const idempotencyKey = `starter_${runId.slice(-24)}`;
+
+  if (moderationMode === "approve_before_post") {
+    const moderation = await moderateEmployeeMessageIfNeeded(env, {
+      orgId: input.orgId,
+      roomId: input.roomId,
+      employeeId,
+      body: replyBody,
+      metadata: {
+        source: "starter_agent",
+        idempotency_key: idempotencyKey,
+      },
+    });
+    if (moderation.action === "deny") {
+      await env.DB.prepare(`DELETE FROM hosted_runner_runs WHERE id = ?`).bind(runId).run();
+      return {
+        ok: false,
+        httpStatus: moderation.status,
+        code: moderation.code,
+        message: moderation.message,
+      };
+    }
+    if (moderation.action === "queued") {
+      const enc = new TextEncoder();
+      const promptTokens = Math.max(1, Math.ceil(enc.encode(trimmedPrompt).byteLength / 4));
+      const completionTokens = Math.max(1, Math.ceil(enc.encode(replyBody).byteLength / 4));
+      await env.DB.prepare(
+        `UPDATE hosted_runner_runs
+         SET status = 'completed', prompt_tokens = ?, completion_tokens = ?,
+             estimated_cost_cents = 0, completed_at = ?
+         WHERE id = ? AND status = 'running'`,
+      )
+        .bind(promptTokens, completionTokens, new Date().toISOString(), runId)
+        .run();
+      const usedAfter = await countStarterMonthlyRuns(env.DB, input.orgId, employeeId, periodKey);
+      const finalRemaining = computeRemainingStarterRuns(planTier, seats, freeRunsLimit, usedAfter);
+      return {
+        ok: true,
+        created_binding: createdBinding,
+        bound: true,
+        status: "active",
+        org_id: input.orgId,
+        room_id: input.roomId,
+        employee_id: employeeId,
+        starter_slug: STARTER_AGENT_SLUG,
+        display_name: STARTER_AGENT_DISPLAY_NAME,
+        role: STARTER_AGENT_ROLE_CODE,
+        plan_tier: planTier,
+        period_key: periodKey,
+        monthly_free_runs_limit: freeRunsLimit,
+        used_runs: usedAfter,
+        remaining_runs: finalRemaining,
+        reply: {
+          posted: false,
+          pending_approval: true,
+          pending_message_id: moderation.id,
+          created_at: moderation.created_at,
+          body: replyBody,
+        },
+      };
+    }
+  }
 
   const posted = await roomStub.postMessage({
     orgId: input.orgId,

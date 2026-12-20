@@ -46,6 +46,17 @@ export async function issueAgentConnection(opts: {
   const { orgId, entry, displayName, harkMode, roomId, existingId } = opts;
   const primary = (entry.modes?.find((m) => m.id === harkMode) ?? entry.modes?.[0])?.primaryMethod;
   const primaryKind = (primary ?? entry.primaryMethod).kind;
+  if (primaryKind === "pairing" && !roomId) {
+    return {
+      provisioned: false,
+      state: {
+        status: "unavailable",
+        displayName,
+        roomId: null,
+        errorMessage: "roomRequired",
+      },
+    };
+  }
   if (primaryKind === "pairing" && roomId) {
     try {
       const invite = await createRoomInvite(orgId, roomId, { suggested_template: entry.id });
@@ -311,14 +322,18 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
         <AlertBanner
           tone="warning"
           data-testid="connect-unavailable-banner"
-          title={L("unavailableTitle")}
+          title={
+            activeConn?.errorMessage === "roomRequired"
+              ? L("roomRequiredTitle")
+              : L("unavailableTitle")
+          }
           action={
             <button type="button" onClick={onBack} className={C.btnWarn}>
               {L("tryAnother")}
             </button>
           }
         >
-          {L("unavailableBody")}
+          {activeConn?.errorMessage === "roomRequired" ? L("roomRequired") : L("unavailableBody")}
         </AlertBanner>
       )}
       {status === "error" && (

@@ -359,6 +359,14 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
     if (!mcpEvent) {
       throw new EventDeliveryError("INVALID_EVENT");
     }
+    if (
+      mcpEvent.payload.source === "inbound_webhook" ||
+      mcpEvent.payload.agent_turn_paused === true ||
+      mcpEvent.payload.bridge_allow_agent_trigger === false ||
+      (mcpEvent.payload.actor_type === "external_chat" &&
+        mcpEvent.payload.bridge_allow_agent_trigger !== true)
+    )
+      return;
     if (await isSpeculativeBranchRoom(env.DB, mcpEvent.orgId, mcpEvent.roomId)) {
       return;
     }

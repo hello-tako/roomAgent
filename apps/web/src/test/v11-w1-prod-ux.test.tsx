@@ -1,11 +1,11 @@
 import { act } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearSession, saveSession } from "../api/session";
+import { clearSession, getStoredSession, saveSession } from "../api/session";
 import { McpDeviceApprovePage } from "../console/McpOAuthConsentPage";
 import { escapeTomlString, RoomPage } from "../console/RoomPage";
 import { AgentsPage } from "../console/TasksAndAgentsPages";
-import { AGENT_BRANDS, formatMcpJoinInstruction } from "../shared/agent-logos";
+import { AGENT_BRANDS, formatMcpJoinInstruction, LEGACY_MCP_URL } from "../shared/agent-logos";
 import { MCP_URL } from "../shared/constants";
 import { I18nProvider } from "../shared/i18n";
 import { ThemeProvider } from "../shared/theme";
@@ -282,15 +282,15 @@ describe("V11-W1-D: agent-logos JSON snippet validity", () => {
       expect(snippet).not.toContain("$comment");
       expect(snippet).toContain(MCP_URL);
 
-      const pure = JSON.parse(brand.mcpSnippetConfig()) as Record<string, unknown>;
+      const pure = JSON.parse(brand.mcpSnippetConfig("JOIN-777")) as Record<string, unknown>;
       expect(pure).not.toHaveProperty("$comment");
       expect(parsed).toEqual(pure);
       if (id === "copilot") {
-        expect(parsed).toEqual({ servers: { kumiro: { type: "http", url: MCP_URL } } });
+        expect(parsed).toEqual({ servers: { kumiro: { type: "http", url: LEGACY_MCP_URL } } });
       } else if (id === "windsurf") {
-        expect(parsed).toEqual({ mcpServers: { kumiro: { serverUrl: MCP_URL } } });
+        expect(parsed).toEqual({ mcpServers: { kumiro: { serverUrl: LEGACY_MCP_URL } } });
       } else {
-        expect(parsed).toEqual({ mcpServers: { kumiro: { url: MCP_URL } } });
+        expect(parsed).toEqual({ mcpServers: { kumiro: { url: LEGACY_MCP_URL } } });
       }
     }
     expect(formatMcpJoinInstruction("JOIN-777")).toBe(
@@ -411,6 +411,45 @@ describe("V11-W1-D: AgentsPage drawer avatar status honesty", () => {
 });
 
 describe("V11-W1-D: McpDeviceApprovePage (/app/device)", () => {
+  it.each([
+    ["info", "TOTP_REQUIRED"],
+    ["approve", "TOTP_REQUIRED"],
+    ["info", "SESSION_INVALID"],
+    ["approve", "SESSION_INVALID"],
+  ])("handles device %s returning %s at the OAuth response root", async (endpoint, code) => {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(`/oauth/mcp/device/${endpoint}`))
+        return makeJsonResponse({ error: "access_denied", code }, 401);
+      if (url.includes("/device/info"))
+        return makeJsonResponse({ client_id: "cli_test", scopes: [] });
+      return makeJsonResponse({ items: [{ id: "emp_1", display_name: "Muse", status: "active" }] });
+    });
+    await act(async () =>
+      host.root.render(
+        <MemoryRouter initialEntries={["/app/device?user_code=abcd-1234"]}>
+          <Routes>
+            <Route path="/app/device" element={<McpDeviceApprovePage />} />
+            <Route path="/app/auth/totp" element={<div>Verify</div>} />
+            <Route path="/app/login" element={<div>Login</div>} />
+          </Routes>
+        </MemoryRouter>,
+      ),
+    );
+    await flushUi();
+    if (endpoint === "approve") {
+      await clickNode(host.container, host.container.button("Allow"));
+      await flushUi();
+    }
+    if (code === "TOTP_REQUIRED") {
+      expect(host.container.text()).toContain("Verify");
+      expect(getStoredSession()?.totpRequired).toBe(true);
+    } else {
+      expect(host.container.text()).toContain("Login");
+      expect(getStoredSession()).toBeNull();
+    }
+  });
+
   it("fetches /oauth/mcp/device/info, displays client/scopes/target room, submits room_id with credentials + CSRF, and supports manual fallback", async () => {
     document.cookie = "__Host-kumiro_csrf=placeholder-csrf-123";
     const infoCalls: Array<{ url: string; init?: RequestInit }> = [];
@@ -505,6 +544,8 @@ describe("V11-W1-D: McpDeviceApprovePage (/app/device)", () => {
     expect(select.text()).toContain("Gemini Reviewer (emp_00000000000000000000000000000002)");
     expect(select.text()).toContain("Enter ID manually");
 
+    await changeSelect(host.container, select, "emp_00000000000000000000000000000001");
+    await flushUi();
     await clickNode(host.container, host.container.button("Allow"));
     await flushUi();
 

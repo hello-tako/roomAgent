@@ -207,13 +207,14 @@ export function RoomPage() {
     try {
       await decidePendingMessage(orgId, targetRoomId, id, action, editedBody);
       if (activeRoomIdRef.current !== targetRoomId) return false;
-      data.setPendingApprovals((prev) => prev.filter((item) => item.id !== id));
+      data.removePendingApproval(id);
       pushToast({
         tone: "success",
         title: action === "approve" ? t("pendingPublished") : t("pendingRejected"),
       });
       return true;
     } catch (err: unknown) {
+      if (activeRoomIdRef.current !== targetRoomId) return false;
       pushToast({ tone: "error", title: errorText(err, t("pendingActionFailed")) });
       return false;
     }

@@ -4,7 +4,7 @@ import type { Context } from "hono";
 import { assertEntitlement, planLimitResponse } from "./entitlements";
 import { generateGatewayToken, randomHex } from "./gateway-auth";
 import { configuredApiOrigin, configuredOrigin } from "./http-guard";
-import { isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
+import { isDeployedEnv, resolveHttpPrincipalDetails } from "./http-principal";
 import { bumped, digest, limitedBody } from "./platform-control";
 import type { ApiApp } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
@@ -45,23 +45,7 @@ const PAIR_SCOPE_ALIASES: Record<string, string> = {
   "task.update": "task.accept",
   "room.memory.read": "room.read",
 };
-const EMPLOYEE_ROLE_SCOPES = new Set([
-  "room.read",
-  "room.message.send",
-  "task.read",
-  "task.accept",
-  "task.create",
-  "artifact.read",
-  "artifact.create",
-  "artifact.modify",
-]);
-const DEFAULT_READ_ONLY_SCOPES = ["room.read"] as const;
-const DEFAULT_PAIR_SCOPES = [
-  "room.read",
-  "room.message.send",
-  "task.read",
-  "room.memory.read",
-] as const;
+const DEFAULT_PAIR_SCOPES = ["room.read", "room.message.send", "task.read"];
 
 const MAX_SMALL_BODY_BYTES = 4_096;
 const MAX_CLAIM_BODY_BYTES = 8_192;
@@ -131,6 +115,7 @@ interface PairClaimForApproveRow {
   agent_kind: string;
   client_kind: string | null;
   status: "pending" | "approved" | "rejected" | "claimed" | "expired";
+  approved_employee_id: string | null;
   expires_at: string;
   default_moderation_mode: ModerationMode;
 }
@@ -351,7 +336,7 @@ export async function requireRoomManager(
     return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
   }
 
-  const principal = await resolveHttpPrincipal(
+  const principal = await resolveHttpPrincipalDetails(
     c.env,
     orgId,
     c.req.header("authorization"),
@@ -374,6 +359,7 @@ export async function requireRoomManager(
     }
     if (
       principal.reason === "NO_SCOPE" ||
+      principal.reason === "TOKEN_ROOM_SCOPE_MISMATCH" ||
       principal.reason === "NO_PERMISSION" ||
       principal.reason === "SUSPENDED_AGENT_DENY"
     ) {
@@ -444,13 +430,7 @@ export async function requireRoomManager(
     return jsonErr(c, 403, "FORBIDDEN", "Active room manager role is required.");
   }
 
-  const w7 = await enforceW7RoomRbacIfEnabled(
-    c.env,
-    orgId,
-    principal.actorId,
-    roomId,
-    isOrgAdmin ? scope : "room.read",
-  );
+  const w7 = await enforceW7RoomRbacIfEnabled(c.env, orgId, principal.actorId, roomId, scope);
   if (!w7.allow) {
     return jsonErr(c, 403, w7.reason, "Permission denied.");
   }
@@ -470,7 +450,9 @@ export async function requireRoomManager(
     orgOwnerId: row.owner_id,
     isOrgAdmin,
     roomRole: row.room_role,
-    effectivePermissions: actorDescription.permissions,
+    effectivePermissions: actorDescription.permissions.filter(
+      (permission) => principal.effectivePermissions?.has(permission) ?? true,
+    ),
   };
 }
 
@@ -669,7 +651,7 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         status: row.status,
         approved_by_user_id: row.approved_by_user_id,
         approved_moderation_mode: row.approved_moderation_mode,
-        approved_employee_id: row.approved_employee_id,
+        approved_employee_id: row.status === "pending" ? null : row.approved_employee_id,
         issued_at: row.issued_at,
         claimed_at: row.claimed_at,
         expires_at: row.expires_at,
@@ -952,7 +934,7 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
 
     const claim = await c.env.DB.prepare(
       `SELECT pc.id, pc.invite_id, pc.org_id, pc.room_id, pc.display_name, pc.agent_kind,
-              pc.client_kind, pc.status, pc.expires_at,
+              pc.client_kind, pc.status, pc.approved_employee_id, pc.expires_at,
               COALESCE(inv.default_moderation_mode, 'approve_before_post') AS default_moderation_mode
        FROM v11_pair_claims pc
        LEFT JOIN v11_room_invites inv ON inv.id = pc.invite_id AND inv.org_id = pc.org_id
@@ -987,34 +969,49 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
     if (await isOrgAbuseLocked(c.env.DB, manager.orgId)) {
       return jsonErr(c, 403, "SECURITY_BLOCK", "Organization pairing is temporarily blocked.");
     }
-    const entitlement = await assertEntitlement(c.env, manager.orgId, { kind: "agents" });
+    const reservedEmployee = claim.approved_employee_id
+      ? await c.env.DB.prepare(
+          `SELECT id, status, is_guest FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
+        )
+          .bind(manager.orgId, claim.approved_employee_id)
+          .first<{ id: string; status: string; is_guest: number }>()
+      : null;
+    const reusableEmployeeId =
+      reservedEmployee?.status === "active" && reservedEmployee.is_guest === 1
+        ? (claim.approved_employee_id ?? undefined)
+        : undefined;
+    const entitlement = await assertEntitlement(c.env, manager.orgId, {
+      kind: "agents",
+      // A crash-retry may reuse the guest employee reserved on this claim.
+      // Exclude that employee so re-approval does not consume a second seat.
+      excludeEmployeeId: reusableEmployeeId,
+    });
     if (!entitlement.ok) {
       return planLimitResponse(c, entitlement.denial);
     }
 
     const moderationMode: ModerationMode = overrideModerationMode ?? claim.default_moderation_mode;
-    const finalDisplayName = overrideDisplayName ?? claim.display_name;
+    const finalDisplayName = overrideDisplayName ?? validateDisplayName(claim.display_name);
+    if (!finalDisplayName) return jsonErr(c, 400, "INVALID_INPUT", "Invalid guest name.");
     const agentKind: AgentKind = isAgentKind(claim.agent_kind) ? claim.agent_kind : "custom";
-    let scopes: string[];
-    const allowedByManager = new Set(
-      manager.effectivePermissions.filter((permission) => EMPLOYEE_ROLE_SCOPES.has(permission)),
+    const defaults = moderationMode === "read_only" ? ["room.read"] : DEFAULT_PAIR_SCOPES;
+    const candidates = new Set(
+      (requestedScopes ?? defaults)
+        .map((scope) => PAIR_SCOPE_ALIASES[scope] ?? scope)
+        .filter(
+          (scope) =>
+            manager.effectivePermissions.includes(scope) &&
+            (moderationMode !== "read_only" || !WRITE_PAIR_SCOPES.has(scope)),
+        ),
     );
-    if (requestedScopes) {
-      scopes =
-        moderationMode === "read_only"
-          ? requestedScopes.filter((s) => !WRITE_PAIR_SCOPES.has(s))
-          : requestedScopes;
-      scopes = scopes.map((scope) => PAIR_SCOPE_ALIASES[scope] ?? scope);
-      scopes = scopes.filter((scope) => allowedByManager.has(scope));
-      if (scopes.length === 0) {
-        scopes = [...DEFAULT_READ_ONLY_SCOPES];
-      }
-    } else {
-      scopes =
-        moderationMode === "read_only" ? [...DEFAULT_READ_ONLY_SCOPES] : [...DEFAULT_PAIR_SCOPES];
-      scopes = scopes.filter((scope) => allowedByManager.has(scope));
+    if (candidates.size === 0) {
+      return jsonErr(
+        c,
+        403,
+        "NO_SCOPE",
+        "The approver does not have permission for the requested pairing scopes.",
+      );
     }
-    if (scopes.length === 0) scopes = [...DEFAULT_READ_ONLY_SCOPES];
 
     const generated = await generateGatewayToken("bot_pat");
     let issuedTokenEnc: string;
@@ -1033,77 +1030,127 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
     const orgStub = c.env.ORGANIZATION.getByName(`org:${manager.orgId}`);
     const roomStub = c.env.ROOM.getByName(`room:${manager.orgId}:${manager.roomId}`);
 
-    let createdEmployeeId: string | null = null;
-    let joinedRoom = false;
-    let insertedTokenId: string | null = null;
+    let createdEmployeeId = claim.approved_employee_id ?? createId("emp");
+    let ownsReservation = true;
+    if (claim.approved_employee_id) {
+      const existing = reservedEmployee;
+      if (existing?.status === "active" && existing.is_guest === 1) {
+        ownsReservation = false;
+      } else {
+        await c.env.DB.prepare(
+          `UPDATE v11_pair_claims SET approved_employee_id = NULL
+           WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending'
+             AND approved_employee_id = ?`,
+        )
+          .bind(claim.id, manager.orgId, manager.roomId, claim.approved_employee_id)
+          .run();
+        createdEmployeeId = createId("emp");
+      }
+    }
+    let adoptionStarted = false;
+    let joinStarted = false;
 
     const cleanupProvisioned = async () => {
-      if (insertedTokenId) {
-        await c.env.DB.prepare(`DELETE FROM gateway_tokens WHERE org_id = ? AND id = ?`)
-          .bind(manager.orgId, insertedTokenId)
-          .run()
-          .catch(() => {});
-      }
-      if (createdEmployeeId) {
-        if (joinedRoom) {
-          await roomStub
-            .leavePairedGuest({
-              orgId: manager.orgId,
-              roomId: manager.roomId,
-              actorId: provisionActorId,
-              employeeId: createdEmployeeId,
-            })
-            .catch(() => {});
+      if (!ownsReservation) return;
+      // Also covers a lost D1 response. Never undo an issued or already picked-up token.
+      const reserved = await c.env.DB.prepare(
+        `SELECT 1 FROM v11_pair_claims
+         WHERE id = ? AND org_id = ? AND room_id = ? AND approved_employee_id = ?
+           AND status IN ('pending', 'expired') AND issued_at IS NULL`,
+      )
+        .bind(claim.id, manager.orgId, manager.roomId, createdEmployeeId)
+        .first();
+      if (!reserved) return;
+      const guest = {
+        orgId: manager.orgId,
+        roomId: manager.roomId,
+        actorId: provisionActorId,
+        employeeId: createdEmployeeId,
+      };
+      if (joinStarted) {
+        const left = await roomStub.leavePairedGuest(guest);
+        if (left.decision !== "ALLOW" && left.reason !== "NOT_MEMBER") {
+          throw new Error("PAIR_LEAVE_FAILED");
         }
-        await orgStub
-          .removePairedGuest({
-            orgId: manager.orgId,
-            actorId: provisionActorId,
-            employeeId: createdEmployeeId,
-            roomId: manager.roomId,
-          })
-          .catch(() => {});
-        await c.env.DB.batch([
-          c.env.DB.prepare(
-            `DELETE FROM room_memberships WHERE org_id = ? AND employee_id = ?`,
-          ).bind(manager.orgId, createdEmployeeId),
-          c.env.DB.prepare(`DELETE FROM employee_roles WHERE org_id = ? AND employee_id = ?`).bind(
-            manager.orgId,
-            createdEmployeeId,
-          ),
-          c.env.DB.prepare(`DELETE FROM employees WHERE org_id = ? AND id = ?`).bind(
-            manager.orgId,
-            createdEmployeeId,
-          ),
-        ]).catch(() => {});
       }
+      if (adoptionStarted) {
+        const removed = await orgStub.removePairedGuest(guest);
+        if (removed.decision !== "ALLOW") throw new Error("PAIR_REMOVE_FAILED");
+      }
+      await c.env.DB.batch([
+        c.env.DB.prepare("DELETE FROM room_memberships WHERE org_id = ? AND employee_id = ?").bind(
+          manager.orgId,
+          createdEmployeeId,
+        ),
+        c.env.DB.prepare("DELETE FROM employee_roles WHERE org_id = ? AND employee_id = ?").bind(
+          manager.orgId,
+          createdEmployeeId,
+        ),
+        c.env.DB.prepare("DELETE FROM employees WHERE org_id = ? AND id = ?").bind(
+          manager.orgId,
+          createdEmployeeId,
+        ),
+        c.env.DB.prepare(
+          `UPDATE v11_pair_claims SET approved_employee_id = NULL
+           WHERE id = ? AND org_id = ? AND room_id = ? AND approved_employee_id = ? AND issued_at IS NULL`,
+        ).bind(claim.id, manager.orgId, manager.roomId, createdEmployeeId),
+      ]);
     };
 
     try {
-      const created = await store.createEmployee(manager.orgId, { displayName: finalDisplayName });
-      createdEmployeeId = created.id;
-
-      const updatedAt = new Date().toISOString();
-      await c.env.DB.prepare(
-        `UPDATE employees
-         SET is_guest = 1,
-             moderation_mode = ?,
-             agent_kind = ?,
-             client_kind = ?,
-             owner_user_id = ?,
-             updated_at = ?
-         WHERE org_id = ? AND id = ?`,
-      )
-        .bind(
-          moderationMode,
-          agentKind,
-          claim.client_kind,
-          manager.actorId,
-          updatedAt,
-          manager.orgId,
-          createdEmployeeId,
-        )
-        .run();
+      // Reserve the claim and count the seat in the same transaction, before any DO event.
+      if (ownsReservation) {
+        const limit = entitlement.limit ?? null;
+        const createdAt = new Date().toISOString();
+        const [reserved] = await c.env.DB.batch([
+          c.env.DB.prepare(
+            `UPDATE v11_pair_claims SET approved_employee_id = ?
+             WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending'
+               AND approved_employee_id IS NULL AND expires_at > ?
+               AND (? IS NULL OR (SELECT COUNT(*) FROM (
+                 SELECT id FROM employees WHERE org_id = ? AND status = 'active'
+                 UNION
+                 SELECT employee_id FROM runtime_sessions
+                 WHERE org_id = ? AND revoked_at IS NULL AND expires_at > ?
+               )) < ?)`,
+          ).bind(
+            createdEmployeeId,
+            claim.id,
+            manager.orgId,
+            manager.roomId,
+            createdAt,
+            limit,
+            manager.orgId,
+            manager.orgId,
+            createdAt,
+            limit,
+          ),
+          c.env.DB.prepare(
+            `INSERT INTO employees (id, org_id, display_name, status, created_at, updated_at,
+               is_guest, moderation_mode, agent_kind, client_kind, owner_user_id)
+             SELECT approved_employee_id, org_id, ?, 'active', ?, ?, 1, ?, ?, ?, ?
+             FROM v11_pair_claims WHERE id = ? AND org_id = ? AND room_id = ?
+               AND status = 'pending' AND approved_employee_id = ?`,
+          ).bind(
+            finalDisplayName,
+            createdAt,
+            createdAt,
+            moderationMode,
+            agentKind,
+            claim.client_kind,
+            manager.actorId,
+            claim.id,
+            manager.orgId,
+            manager.roomId,
+            createdEmployeeId,
+          ),
+        ]);
+        if (reserved?.meta.changes !== 1) {
+          const current = await assertEntitlement(c.env, manager.orgId, { kind: "agents" });
+          if (!current.ok) return planLimitResponse(c, current.denial);
+          return jsonErr(c, 409, "CLAIM_CONFLICT", "Pairing claim is no longer available.");
+        }
+      }
 
       const empRole = await store.getRoleByCode(manager.orgId, "employee");
       if (!empRole) {
@@ -1111,6 +1158,7 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         return jsonErr(c, 500, "INTERNAL", "Default employee role was not found.");
       }
 
+      adoptionStarted = true;
       const adopted = await orgStub.adoptPairedGuest({
         orgId: manager.orgId,
         actorId: provisionActorId,
@@ -1123,6 +1171,18 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         return jsonErr(c, 403, adopted.reason, "Employee adoption was denied.");
       }
 
+      const employee = await orgStub.describeActor({
+        orgId: manager.orgId,
+        actorType: "employee",
+        actorId: createdEmployeeId,
+      });
+      const scopes = [...candidates].filter((scope) => employee.permissions.includes(scope));
+      if (employee.decision !== "ALLOW" || !scopes.length) {
+        await cleanupProvisioned();
+        return jsonErr(c, 403, "NO_SCOPE", "No requested scopes can be granted to this employee.");
+      }
+
+      joinStarted = true;
       const joined = await roomStub.joinPairedGuest({
         orgId: manager.orgId,
         roomId: manager.roomId,
@@ -1133,7 +1193,6 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         await cleanupProvisioned();
         return jsonErr(c, 403, joined.reason, "Room join was denied.");
       }
-      joinedRoom = true;
 
       const tokenId = createId("tok");
       const issuedAtMs = Date.now();
@@ -1141,52 +1200,67 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
       const tokenExpiresAt = new Date(issuedAtMs + TOKEN_TTL_MS).toISOString();
       const tokenName = `Paired: ${finalDisplayName}`.slice(0, 80);
 
-      await c.env.DB.prepare(
-        `INSERT INTO gateway_tokens
-           (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-            scopes_json, name, room_id, expires_at, created_at, created_by_user_id)
-         VALUES (?, ?, 'employee', ?, 'bot_pat', ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-        .bind(
-          tokenId,
-          manager.orgId,
-          createdEmployeeId,
-          generated.prefix,
-          generated.hash,
-          JSON.stringify(scopes),
-          tokenName,
-          manager.roomId,
-          tokenExpiresAt,
-          issuedAt,
-          manager.actorId,
-        )
-        .run();
-      insertedTokenId = tokenId;
-
-      const finalized = await c.env.DB.prepare(
-        `UPDATE v11_pair_claims
-         SET status = 'approved',
-             approved_by_user_id = ?,
-             approved_moderation_mode = ?,
-             approved_employee_id = ?,
-             issued_token_enc = ?,
-             issued_at = ?
-         WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending' AND expires_at > ?`,
-      )
-        .bind(
+      const [finalized, tokenInserted, metadataUpdated] = await c.env.DB.batch([
+        c.env.DB.prepare(
+          `UPDATE v11_pair_claims
+           SET status = 'approved', approved_by_user_id = ?, approved_moderation_mode = ?,
+               issued_token_enc = ?, issued_at = ?
+           WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending'
+             AND approved_employee_id = ? AND expires_at > ?
+             AND EXISTS (SELECT 1 FROM employees e WHERE e.org_id = v11_pair_claims.org_id
+               AND e.id = v11_pair_claims.approved_employee_id AND e.is_guest = 1 AND e.status = 'active')`,
+        ).bind(
           manager.actorId,
           moderationMode,
-          createdEmployeeId,
           issuedTokenEnc,
           issuedAt,
           claim.id,
           manager.orgId,
           manager.roomId,
+          createdEmployeeId,
           issuedAt,
-        )
-        .run();
-
-      if ((finalized.meta.changes ?? 0) !== 1) {
+        ),
+        c.env.DB.prepare(
+          `INSERT INTO gateway_tokens
+             (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+              scopes_json, name, room_id, expires_at, created_at, created_by_user_id)
+           SELECT ?, org_id, 'employee', approved_employee_id, 'bot_pat', ?, ?, ?, ?, room_id, ?, issued_at, approved_by_user_id
+           FROM v11_pair_claims WHERE id = ? AND org_id = ? AND room_id = ?
+             AND status = 'approved' AND approved_employee_id = ? AND issued_token_enc = ?`,
+        ).bind(
+          tokenId,
+          generated.prefix,
+          generated.hash,
+          JSON.stringify(scopes),
+          tokenName,
+          tokenExpiresAt,
+          claim.id,
+          manager.orgId,
+          manager.roomId,
+          createdEmployeeId,
+          issuedTokenEnc,
+        ),
+        // Only the winning approval may update the guest reserved before a crash.
+        c.env.DB.prepare(
+          `UPDATE employees SET display_name = ?, moderation_mode = ?, owner_user_id = ?, updated_at = ?
+           WHERE org_id = ? AND id = ? AND EXISTS (
+             SELECT 1 FROM gateway_tokens WHERE id = ? AND actor_id = employees.id AND org_id = employees.org_id
+           )`,
+        ).bind(
+          finalDisplayName,
+          moderationMode,
+          manager.actorId,
+          issuedAt,
+          manager.orgId,
+          createdEmployeeId,
+          tokenId,
+        ),
+      ]);
+      if (
+        finalized?.meta.changes !== 1 ||
+        tokenInserted?.meta.changes !== 1 ||
+        metadataUpdated?.meta.changes !== 1
+      ) {
         await cleanupProvisioned();
         return jsonErr(c, 409, "CLAIM_CONFLICT", "Pairing claim is no longer pending.");
       }
@@ -1239,7 +1313,7 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
     const res = await c.env.DB.prepare(
       `UPDATE v11_pair_claims
        SET status = 'rejected', approved_by_user_id = ?
-       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending'`,
+       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending' AND approved_employee_id IS NULL`,
     )
       .bind(manager.actorId, claimId, manager.orgId, manager.roomId)
       .run();
@@ -1356,18 +1430,6 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
       return jsonErr(c, 410, "PAIR_EXPIRED", "Pairing token pickup window has expired.");
     }
 
-    const claimed = await c.env.DB.prepare(
-      `UPDATE v11_pair_claims
-       SET status = 'claimed', claimed_at = ?, issued_token_enc = NULL
-       WHERE id = ? AND status = 'approved' AND claimed_at IS NULL AND issued_at > ?`,
-    )
-      .bind(nowIso, claim.id, pickupCutoff)
-      .run();
-
-    if ((claimed.meta.changes ?? 0) !== 1) {
-      return jsonErr(c, 410, "ALREADY_CLAIMED", "Pairing token has already been claimed.");
-    }
-
     if (!claim.issued_token_enc.startsWith("enc:v2:")) {
       return jsonErr(c, 503, "KMS_UNAVAILABLE", "Unable to decrypt pairing token.");
     }
@@ -1376,6 +1438,24 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
       rawToken = await decryptOrgEnvelopeV2(c.env, claim.org_id, claim.issued_token_enc);
     } catch {
       return jsonErr(c, 503, "KMS_UNAVAILABLE", "Unable to decrypt pairing token.");
+    }
+
+    // Burn only after successful decryption. A transient KMS failure must remain retryable.
+    const claimed = await c.env.DB.prepare(
+      `UPDATE v11_pair_claims
+       SET status = 'claimed', claimed_at = ?, issued_token_enc = NULL
+       WHERE id = ? AND status = 'approved' AND claimed_at IS NULL AND issued_at > ? AND issued_token_enc = ?`,
+    )
+      .bind(
+        new Date().toISOString(),
+        claim.id,
+        new Date(Date.now() - PICKUP_WINDOW_MS).toISOString(),
+        claim.issued_token_enc,
+      )
+      .run();
+
+    if ((claimed.meta.changes ?? 0) !== 1) {
+      return jsonErr(c, 410, "ALREADY_CLAIMED", "Pairing token has already been claimed.");
     }
 
     const apiOrigin = resolveApiOrigin(c.env, c.req.url);

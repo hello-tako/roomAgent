@@ -5,11 +5,12 @@ import { describe, expect, it, vi } from "vitest";
 import { COOKIE_SESSION_NAME, CSRF_COOKIE_NAME } from "../src/http-principal";
 import { registerV11DiscoveryRoutes } from "../src/v11-discovery";
 import {
-  enqueuePendingAgentMessage,
   getEmployeeModerationMode,
+  moderateEmployeeMessageIfNeeded,
   registerV11ModerationRoutes,
 } from "../src/v11-moderation";
 import { createStudio, hire, openBrowserSession, organizationStub, roomStub } from "./helpers";
+import { registerW3ThreadRoutes } from "../src/w3-threads";
 
 const API_ORIGIN = "https://api-test.kumiro.invalid";
 const WEB_ORIGIN = "https://console.kumiro.dev";
@@ -25,10 +26,18 @@ function buildTestApp(): Hono<ApiVars> {
   });
   registerV11DiscoveryRoutes(app);
   registerV11ModerationRoutes(app);
+  registerW3ThreadRoutes(app);
   return app;
 }
 
 const app = buildTestApp();
+
+async function queueModeratedMessage(input: Parameters<typeof moderateEmployeeMessageIfNeeded>[1]) {
+  const result = await moderateEmployeeMessageIfNeeded(makeEnv(), input);
+  expect(result.action).toBe("queued");
+  if (result.action !== "queued") throw new Error("Expected moderation queue result");
+  return result;
+}
 
 function makeEnv(overrides: Record<string, unknown> = {}): Env {
   return {
@@ -38,6 +47,7 @@ function makeEnv(overrides: Record<string, unknown> = {}): Env {
     WEB_ORIGIN,
     V7_GATEWAY_ENABLED: "1",
     V11_KNOCK_PAIR_ENABLED: "1",
+    W3_THREADS_ENABLED: "1",
     W1_SECURITY_HARDENING_ENABLED: "1",
     ...overrides,
   } as unknown as Env;
@@ -310,7 +320,7 @@ describe("V11 Agent Moderation", () => {
         .bind(threadId, org.id, room.id, org.createdByUserId, nowIso, nowIso)
         .run();
 
-      const queued1 = await enqueuePendingAgentMessage(makeEnv(), {
+      const queued1 = await queueModeratedMessage({
         orgId: org.id,
         roomId: room.id,
         employeeId: bot.id,
@@ -475,19 +485,25 @@ describe("V11 Agent Moderation", () => {
         "member-thread-reply",
       );
 
-      // Double-approve returns 404
-      expect(
-        (
-          await req(`/orgs/${org.id}/rooms/${room.id}/pending-messages/${queued1.id}/approve`, {
-            method: "POST",
-            headers: ownerAuth.headers,
-            body: "{}",
-          })
-        ).status,
-      ).toBe(404);
+      // A lost approval response is safe to retry and returns the committed publication.
+      const retryApprove = await req(
+        `/orgs/${org.id}/rooms/${room.id}/pending-messages/${queued1.id}/approve`,
+        { method: "POST", headers: ownerAuth.headers, body: "{}" },
+      );
+      expect(retryApprove.status).toBe(200);
+      expect(await retryApprove.json()).toEqual(appBody);
+      const editRetry = await req(
+        `/orgs/${org.id}/rooms/${room.id}/pending-messages/${queued1.id}/approve`,
+        {
+          method: "POST",
+          headers: ownerAuth.headers,
+          body: JSON.stringify({ body: "Different edit" }),
+        },
+      );
+      expect(editRetry.status).toBe(409);
 
       // Enqueue second message and switch bot to read_only -> approve rejects with 403 and reverts to pending.
-      const queued2 = await enqueuePendingAgentMessage(makeEnv(), {
+      const queued2 = await queueModeratedMessage({
         orgId: org.id,
         roomId: room.id,
         employeeId: bot.id,
@@ -541,5 +557,241 @@ describe("V11 Agent Moderation", () => {
       memberWs.ws.close();
       botWs.ws.close();
     }
+  });
+
+  it("reserves an employee-created thread while its first message awaits approval and deduplicates retries", async () => {
+    const { store, org } = await createStudio("mod-thread-create");
+    const room = await store.createRoom(org.id, { name: "Thread Create", departmentId: null });
+    const bot = await hire(store, org.id, "Thread Bot");
+    const ownerAuth = await seedCookieHeaders(org.id, org.createdByUserId, "thread-create-owner");
+    await organizationStub(org.id).adoptEmployee({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: bot.id,
+    });
+    await organizationStub(org.id).assignRole({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: bot.id,
+      roleId: (await store.getRoleByCode(org.id, "employee"))!.id,
+    });
+    await roomStub(org.id, room.id).join({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: bot.id,
+    });
+    await env.DB.prepare(
+      `UPDATE employees SET moderation_mode = 'approve_before_post' WHERE org_id = ? AND id = ?`,
+    )
+      .bind(org.id, bot.id)
+      .run();
+    const ownerWs = await connectHumanWs(org.id, room.id, org.createdByUserId);
+    const session = await openBrowserSession(org, bot.id, ["room.read", "room.message.send"]);
+    const headers = {
+      authorization: `Bearer ${session.token}`,
+      "x-employee-id": bot.id,
+      "content-type": "application/json",
+      "x-idempotency-key": "thread-create-retry-01",
+    };
+    const path = `/orgs/${org.id}/rooms/${room.id}/threads`;
+    const body = JSON.stringify({ title: "Queued thread", body: "Draft @nobody" });
+    const first = await req(path, { method: "POST", headers, body });
+    expect(first.status).toBe(202);
+    const firstBody = (await first.json()) as {
+      pending_message_id: string;
+      thread_id: string;
+      thread: { id: string; message_count: number };
+      messages: unknown[];
+    };
+    expect(firstBody.thread.id).toBe(firstBody.thread_id);
+    expect(firstBody.thread.message_count).toBe(0);
+    expect(firstBody.messages).toEqual([]);
+    const pendingFrame = await waitForFrame(
+      ownerWs.frames,
+      (frame) => frame.type === "message.pending_approval",
+      "thread-create-pending",
+    );
+    expect(pendingFrame.data).toMatchObject({
+      thread_id: firstBody.thread_id,
+      thread_title: "Queued thread",
+      title_only: false,
+    });
+    expect(
+      await env.DB.prepare(`SELECT COUNT(*) AS n FROM w3_thread_messages WHERE thread_id = ?`)
+        .bind(firstBody.thread_id)
+        .first<{ n: number }>(),
+    ).toEqual({ n: 0 });
+
+    const hiddenList = await req(`/orgs/${org.id}/rooms/${room.id}/threads`, {
+      method: "GET",
+      headers: ownerAuth.headers,
+    });
+    expect(hiddenList.status).toBe(200);
+    expect(
+      ((await hiddenList.json()) as { threads: Array<{ id: string }> }).threads.some(
+        (thread) => thread.id === firstBody.thread_id,
+      ),
+    ).toBe(false);
+    expect(
+      (
+        await req(`/orgs/${org.id}/rooms/${room.id}/threads/${firstBody.thread_id}`, {
+          method: "GET",
+          headers: ownerAuth.headers,
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await req(`/orgs/${org.id}/rooms/${room.id}/threads/${firstBody.thread_id}/replies`, {
+          method: "POST",
+          headers: ownerAuth.headers,
+          body: JSON.stringify({ body: "Reply before approval" }),
+        })
+      ).status,
+    ).toBe(404);
+
+    const retry = await req(path, { method: "POST", headers, body });
+    expect(retry.status).toBe(202);
+    const retryBody = (await retry.json()) as { pending_message_id: string; thread_id: string };
+    expect(retryBody.pending_message_id).toBe(firstBody.pending_message_id);
+    expect(retryBody.thread_id).toBe(firstBody.thread_id);
+
+    const approved = await req(
+      `/orgs/${org.id}/rooms/${room.id}/pending-messages/${firstBody.pending_message_id}/approve`,
+      { method: "POST", headers: ownerAuth.headers },
+    );
+    expect(approved.status).toBe(200);
+    expect(
+      await env.DB.prepare(`SELECT message_count FROM w3_message_threads WHERE id = ?`)
+        .bind(firstBody.thread_id)
+        .first<{ message_count: number }>(),
+    ).toEqual({ message_count: 1 });
+    expect(
+      await env.DB.prepare(`SELECT body FROM w3_thread_messages WHERE thread_id = ?`)
+        .bind(firstBody.thread_id)
+        .first<{ body: string }>(),
+    ).toEqual({ body: "Draft @nobody" });
+
+    // A transient D1 batch failure leaves the approval retryable. RoomDO strict
+    // idempotency prevents a second room message when the manager retries.
+    const transientDb = new Proxy(env.DB, {
+      get(target, property, receiver) {
+        if (property === "batch") {
+          return async () => {
+            throw new Error("transient D1 batch failure");
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as unknown as D1Database;
+    const retryDraft = await req(path, {
+      method: "POST",
+      headers: { ...headers, "x-idempotency-key": "thread-create-batch-retry-01" },
+      body: JSON.stringify({ title: "Batch retry", body: "Retry this once" }),
+    });
+    expect(retryDraft.status).toBe(202);
+    const retryDraftBody = (await retryDraft.json()) as {
+      pending_message_id: string;
+      thread_id: string;
+    };
+    const firstApprove = await req(
+      `/orgs/${org.id}/rooms/${room.id}/pending-messages/${retryDraftBody.pending_message_id}/approve`,
+      { method: "POST", headers: ownerAuth.headers },
+      makeEnv({ DB: transientDb }),
+    );
+    expect(firstApprove.status).toBe(500);
+    expect(
+      await env.DB.prepare(
+        `SELECT status, published_seq FROM v11_pending_agent_messages WHERE id = ?`,
+      )
+        .bind(retryDraftBody.pending_message_id)
+        .first(),
+    ).toEqual({ status: "pending", published_seq: null });
+    const postedHead = (
+      await roomStub(org.id, room.id).getHeadSeq({ orgId: org.id, roomId: room.id })
+    ).headSeq;
+    const secondApprove = await req(
+      `/orgs/${org.id}/rooms/${room.id}/pending-messages/${retryDraftBody.pending_message_id}/approve`,
+      { method: "POST", headers: ownerAuth.headers },
+    );
+    expect(secondApprove.status).toBe(200);
+    expect(await secondApprove.json()).toMatchObject({ published_seq: postedHead });
+    expect(
+      await env.DB.prepare(`SELECT message_count FROM w3_message_threads WHERE id = ?`)
+        .bind(retryDraftBody.thread_id)
+        .first<{ message_count: number }>(),
+    ).toEqual({ message_count: 1 });
+
+    const rejectHeaders = { ...headers, "x-idempotency-key": "thread-create-reject-01" };
+    const rejectedDraft = await req(path, {
+      method: "POST",
+      headers: rejectHeaders,
+      body: JSON.stringify({ title: `Rejected ${"a".repeat(64)}` }),
+    });
+    expect(rejectedDraft.status).toBe(202);
+    const rejectedBody = (await rejectedDraft.json()) as {
+      pending_message_id: string;
+      thread_id: string;
+    };
+    const titleFrame = await waitForFrame(
+      ownerWs.frames,
+      (frame) =>
+        frame.type === "message.pending_approval" &&
+        (frame.data as Frame).id === rejectedBody.pending_message_id,
+      "title-only-draft",
+    );
+    expect(titleFrame.data).toMatchObject({
+      thread_title: "Rejected [REDACTED_HEX64]",
+      title_only: true,
+    });
+    expect(
+      (
+        await req(
+          `/orgs/${org.id}/rooms/${room.id}/pending-messages/${rejectedBody.pending_message_id}/reject`,
+          { method: "POST", headers: ownerAuth.headers },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      await env.DB.prepare(`SELECT id FROM w3_message_threads WHERE id = ?`)
+        .bind(rejectedBody.thread_id)
+        .first(),
+    ).toBeNull();
+
+    const invalidDraft = await req(path, {
+      method: "POST",
+      headers: { ...headers, "x-idempotency-key": "thread-create-invalid-01" },
+      body: JSON.stringify({ title: "Invalid thread", body: "Must not publish" }),
+    });
+    expect(invalidDraft.status).toBe(202);
+    const invalidBody = (await invalidDraft.json()) as {
+      pending_message_id: string;
+      thread_id: string;
+    };
+    await env.DB.prepare(`DELETE FROM w3_message_threads WHERE id = ?`)
+      .bind(invalidBody.thread_id)
+      .run();
+    const headBeforeInvalidApprove = (
+      await roomStub(org.id, room.id).getHeadSeq({ orgId: org.id, roomId: room.id })
+    ).headSeq;
+    const invalidApprove = await req(
+      `/orgs/${org.id}/rooms/${room.id}/pending-messages/${invalidBody.pending_message_id}/approve`,
+      { method: "POST", headers: ownerAuth.headers },
+    );
+    expect(invalidApprove.status).toBe(409);
+    expect(
+      (await roomStub(org.id, room.id).getHeadSeq({ orgId: org.id, roomId: room.id })).headSeq,
+    ).toBe(headBeforeInvalidApprove);
+    expect(
+      await env.DB.prepare(`SELECT status FROM v11_pending_agent_messages WHERE id = ?`)
+        .bind(invalidBody.pending_message_id)
+        .first<{ status: string }>(),
+    ).toEqual({ status: "pending" });
+    ownerWs.ws.close();
   });
 });

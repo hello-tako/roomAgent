@@ -104,8 +104,67 @@
 
 - **Thời điểm tạm dừng:** `2026-12-19` (theo yêu cầu chủ dự án bàn giao cho bên khác tiếp quản).
 - **Nhánh / Commit:** `v12/m3-protocols` (`7042116` feat M3 `T034`–`T040` + migration `0134`; `5b42dd8` WIP Gate E remediation checkpoint `BE-1`, `BE-2` DOs, `FE-1`).
-- **Tiến độ trung thực `M3`:** **WIP (chưa đạt Gate E PASS)** — KHÔNG cộng vào `AUTOMATED_REAL_LOCAL` đạt Gate E cho đến khi hoàn tất `BE-2` API routes + `FE-2` + Gate B–E Delta Verifier `PASS (0C | 0H | 0M)`.
+- **Tiến độ trung thực `M3`:** **WIP (chưa đạt Gate E PASS)** — KHÔNG cộng vào `AUTOMATED_REAL_LOCAL` đạt Gate E cho đến khi hoàn tất `BE-2` API routes + `FE-2` + Gate B–E Delta Verifier `PASS (0C / 0H / 0M)`.
 - **Trạng thái kiểm chứng tại `5b42dd8`:**
   - `M3` gốc (`7042116`): Gate C/D PASS; Gate E lượt 1 **FAIL** (BE `1C | 5H | 6M | 4L`, FE `0C | 6H | 12M | 6L` — lưu tại [`m3-gate-e-be-review.md`](./m3-gate-e-be-review.md) và [`m3-gate-e-fe-review.md`](./m3-gate-e-fe-review.md)).
   - Checkpoint `5b42dd8`: Typecheck 4 workspace (`api`, `web`, `organization`, `room`) `0` lỗi; `eslint --max-warnings=0` `0` lỗi; `check-ui-hygiene.mjs` `0` vi phạm; `d1_preflight.py manifest` (`134/134`) & `config` PASS; `secret-safety.mjs` `0` phát hiện; M3 API tests `5/5` (`22/22` PASS); M3 Web test (`5/5` PASS); `0` tệp cấm bị chạm.
 - **Tài liệu bàn giao đầy đủ:** Xem [`../v12-handoff-2026-12-19.md`](../v12-handoff-2026-12-19.md).
+
+## Checkpoint tiếp quản — Audit delta `2026-12-20`
+
+- **Nhánh / HEAD:** `v12/m3-protocols` @ `be81e253` — ahead `origin/v12/m3-protocols` `3` commit.
+- **Worktree:** `apps/api/src/w3-threads.ts` còn uncommitted từ tiến trình trước. Tài liệu delta mới là [`07_CURRENT_STATE_AUDIT_DELTA_2026-12-20.md`](./07_CURRENT_STATE_AUDIT_DELTA_2026-12-20.md).
+- **Kiểm chứng:** API typecheck PASS (`TYPE_RC=0`); targeted API M3 `5/5` files, `22/22` tests PASS; targeted web `11/11` PASS; web full timeout `304/305` PASS; admin isolated `37/37` PASS; bridge `4/4` PASS; D1 manifest/config PASS; secret safety `0` findings / `1,600` files; UI hygiene `0`; dependency scan `0`.
+- **Blocker:** API full suite chưa có summary vì lệnh 360 giây timeout. Web full suite còn `RoomMessageList.tsx` `601` LOC so với cap `600`. Gate E Delta chưa có reviewer độc lập `0C / 0H / 0M`. Gate F chưa chạy.
+- **Không thực hiện:** Không merge `main`, deploy production, đổi secret, đổi production flag, sửa migration, hoặc remote provisioning.
+
+### Verification refresh — 2026-12-20
+
+- API full suite isolated with 3 workers: `153/153` files, `950/950` tests pass, `--retry=0`.
+- G4 approvals + standard webhooks/MCP: `20/20` tests pass. Glass-Box read-only/moderation boundary: `18/18` tests across 2 files pass.
+- API typecheck: `API_TYPE_RC=0`. Existing secret scan remains `0/1,600`, UI hygiene `0`, D1 manifest/config pass.
+- Branch remains `v12/m3-protocols` @ `be81e25`, ahead `origin` by `3`, with `0` migration/config production changes. Gate E independent review and Gate F staging/live remain open.
+
+### Verification refresh — final local M3 delta `2026-12-20 13:49 JST`
+
+- **Scope:** 45 worktree paths (`44` tracked modified, `1` untracked audit delta); `2,694` additions and `783` deletions in the tracked diff. No merge, deploy, Cloudflare mutation, production secret/flag change, or migration-file change.
+- **API focused:** `7/7` files, `54/54` tests pass. Knock & Pair includes reservation crash-retry and missing-reservation reseed regressions.
+- **Web:** `43/43` files, `314/314` tests pass. Focused FE checks `29/29` pass.
+- **Static:** API/web typecheck pass; changed-file ESLint pass; Prettier pass; `git diff --check` pass; D1 manifest/plan/config all pass; secret scan `0/1,600`; UI hygiene `0`; dependency scan `0/352` findings.
+- **Gate E delta:** independent backend `0C / 0H / 0M / 1L`; independent frontend `0C / 0H / 0M` (remaining backend LOW is retry metadata consistency only). Combined M3 decision `0C / 0H / 0M`.
+- **Gate F:** CHƯA CHẠY. Dodo, email, OAuth providers, Neo.FPT.ai and real agent credentials remain owner-gated. Branch is not `production-ready` and no `VERIFIED_LIVE` claim is valid.
+
+### Verification refresh — audit continuation `2026-12-20 18:xx JST`
+
+- **Repository state:** `v12/m3-protocols` at `be81e25`, ahead of `origin/v12/m3-protocols` by `3` commits. Current worktree has `44` tracked modified paths and `1` untracked audit document. `0` migration files changed.
+- **API full-suite evidence:** the latest clean isolated run remains the authoritative local result at `153/153` test files and `950/950` tests, `--retry=0`. A follow-up `pool=forks`/`3`-worker attempt was stopped after Miniflare workflow instance collisions, network disconnects and runtime cancellation. It produced no clean summary and is not counted as a pass.
+- **Documentation:** fixed the malformed Gate E Markdown row in `07_CURRENT_STATE_AUDIT_DELTA_2026-12-20.md`. No production deploy, main merge, Cloudflare mutation, production secret change or production flag change was performed.
+- **Commercial readiness:** remains local-only. Gate F is unrun and `production-ready` / `VERIFIED_LIVE` claims remain disallowed until owner-gated staging evidence exists.
+
+### Verification refresh — seat-retry closure `2026-12-20 18:15 JST`
+
+- **Bug found:** billing-enabled approval retry returned `402 PLAN_LIMIT_REACHED` when the claim reused its already-reserved active guest at the Free agent cap.
+- **Fix:** `assertEntitlement(..., { excludeEmployeeId: claim.approved_employee_id })` on approval. Reused guest metadata now updates in the same winning approval batch, with a fail-closed result if the update does not apply.
+- **Regression:** M3 API focus `7/7` files, `54/54` tests pass. The test covers full-seat reserved-guest retry and missing-reservation reseed.
+- **Static:** API typecheck pass, changed-file ESLint pass, Prettier pass, `git diff --check` pass.
+- **Gate impact:** prior Gate E review predates this patch. Fresh independent delta review is required. Gate F remains owner-gated and unrun.
+
+### Verification refresh — API full suite after seat-retry fix `2026-12-20 18:16 JST`
+
+- **API full suite:** `153/153` files, `954/954` tests pass, `0` failures, `186.43s`, `--retry=0`.
+- **Warnings:** known Miniflare workflow/RPC disposal and MCP SDK missing-sourcemap warnings only. No assertion failure.
+- **Gate impact:** local Gate B API evidence is current. Gate E still needs an independent review of the post-review seat-retry patch. Gate F remains unrun.
+
+### Verification refresh — final API full suite after reservation guard refinement `2026-12-20 18:25 JST`
+
+- **API full suite:** `153/153` files, `954/954` tests pass, `0` failures, `192.19s`, `--retry=0`.
+- **Other local suites:** Web `43/43` files, `314/314` tests. Domain `12/12` files, `89/89` tests. Bridge `9/9` files, `106/106` tests.
+- **Admin note:** `pnpm exec vitest run` is not an admin-suite result because it loads the Playwright `e2e/access.spec.ts`; the supported command is `pnpm test:e2e`. This attempt is excluded from Gate B counts.
+
+### Verification refresh — commercial readiness continuation `2026-12-20 09:47 UTC`
+
+- **Admin E2E:** supported `pnpm --dir apps/admin test:e2e` `5/5` pass, followed by admin unit `5/5` files and `37/37` tests pass. The only failing attempt was the stale fixture returning `403` for optional W1 telemetry/rate-limit calls. The fixture now returns `404` for `w1/*`, preserving the organization denial assertion.
+- **Gate B refresh:** root typecheck `18` workspace projects + SDK pass, ESLint `0`, Prettier `0`, D1 manifest/config pass, migration tests `33/33`, secret scan `0/1,600`, dependency scan `0/352`, UI hygiene `0` findings across `158` source files and `100` bundles, `git diff --check` pass.
+- **Production package dry-run:** `api`, `landing`, `web`, `admin` all completed `wrangler deploy --dry-run` using `wrangler.kumiro.jsonc`. No upload, migration, Cloudflare mutation, secret change, or production flag change occurred. Built bundle gzip sizes were Landing `111,103/204,800 B` and Web `134,346/358,400 B`.
+- **Full monorepo `pnpm test`:** stopped after the API Miniflare run emitted runtime cancellation/network-disconnect errors and did not produce a clean summary. It is excluded from pass counts. The latest clean isolated API evidence remains `153/153` files and `954/954` tests from the prior refresh above.
+- **Gate F:** still unrun. Live Dodo, email, OAuth, Neo.FPT.ai, and real agent credentials remain owner-gated. No `VERIFIED_LIVE` or production-ready claim is made.

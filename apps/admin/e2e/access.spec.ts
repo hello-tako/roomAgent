@@ -49,7 +49,7 @@ test("an unexpected access response clears the workspace from a destination", as
       ? { body: { permission: "platform.admin" } }
       : path === "overview"
         ? { body: overview }
-        : { status: 403 },
+        : { status: path.startsWith("w1/") ? 404 : 403 },
   );
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Task states" })).toBeVisible();

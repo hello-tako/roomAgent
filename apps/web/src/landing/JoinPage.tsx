@@ -167,13 +167,13 @@ export function JoinPage() {
   useEffect(() => {
     if (typeof document !== "undefined") document.title = copy.docTitle;
   }, [copy.docTitle]);
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
       if (timerRef.current !== null) clearTimeout(timerRef.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const trimmed = codeInput.trim();
   const validCode = normalizeInviteCode(codeInput);

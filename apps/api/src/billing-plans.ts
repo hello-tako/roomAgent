@@ -165,19 +165,110 @@ export function isPaidPlan(value: unknown): value is PaidPlanCode {
 
 const PRODUCT_ID = /^pdt_[A-Za-z0-9]{8,64}$/;
 
-/** Product id configured for a paid plan, or null when the env var is unset or malformed. */
+/** Checkout must use a product that maps back to the same plan on webhook delivery. */
 export function productForPlan(env: unknown, plan: PaidPlanCode): string | null {
+  if (!env || typeof env !== "object") return null;
   const value = (env as Record<string, unknown>)[PRODUCT_ENV[plan]];
-  return typeof value === "string" && PRODUCT_ID.test(value.trim()) ? value.trim() : null;
+  if (typeof value !== "string") return null;
+  const productId = value.trim();
+  return uniqueDodoProductAssignment(env, productId)?.planCode === plan ? productId : null;
 }
 
-/** Reverse mapping used by the webhook: unknown products map to no plan (no entitlement). */
+/** Unknown or ambiguous products grant no entitlement. */
 export function planForProduct(env: unknown, productId: unknown): PaidPlanCode | null {
-  if (typeof productId !== "string" || !productId) return null;
-  for (const plan of Object.keys(PRODUCT_ENV) as PaidPlanCode[]) {
-    if (productForPlan(env, plan) === productId) return plan;
+  if (typeof productId !== "string" || !PRODUCT_ID.test(productId)) return null;
+  const assignment = uniqueDodoProductAssignment(env, productId);
+  return assignment && (assignment.tier === "pro" || assignment.tier === "team")
+    ? (assignment.planCode as PaidPlanCode)
+    : null;
+}
+
+export type DodoProductAssignment = {
+  productId: string;
+  planCode: string;
+  tier: "pro" | "team" | "business" | "enterprise";
+  interval: "monthly" | "yearly";
+};
+
+const STANDARD_PRODUCT_CODES = [
+  "pro_monthly",
+  "pro_yearly",
+  "team_monthly",
+  "team_yearly",
+] as const satisfies readonly PaidPlanCode[];
+
+const EXTENDED_PRODUCT_SPECS = [
+  {
+    tier: "business",
+    interval: "monthly",
+    planCode: "business_monthly",
+    envKey: "DODO_PRODUCT_BUSINESS_MONTHLY",
+  },
+  {
+    tier: "business",
+    interval: "yearly",
+    planCode: "business_yearly",
+    envKey: "DODO_PRODUCT_BUSINESS_YEARLY",
+  },
+  {
+    tier: "enterprise",
+    interval: "monthly",
+    planCode: "enterprise_monthly",
+    envKey: "DODO_PRODUCT_ENTERPRISE_MONTHLY",
+  },
+  {
+    tier: "enterprise",
+    interval: "yearly",
+    planCode: "enterprise_yearly",
+    envKey: "DODO_PRODUCT_ENTERPRISE_YEARLY",
+  },
+] as const;
+
+const EXTENDED_PRODUCT_ID = /^pdt_[A-Za-z0-9_-]{8,64}$/;
+
+function configuredProductId(env: unknown, envKey: string, pattern: RegExp): string | null {
+  if (!env || typeof env !== "object") return null;
+  const raw = (env as Record<string, unknown>)[envKey];
+  if (typeof raw !== "string") return null;
+  const productId = raw.trim();
+  return pattern.test(productId) ? productId : null;
+}
+
+/** All configured standard and extended product assignments, including collisions. */
+export function configuredDodoProductAssignments(env: unknown): DodoProductAssignment[] {
+  const assignments: DodoProductAssignment[] = [];
+  for (const planCode of STANDARD_PRODUCT_CODES) {
+    const productId = configuredProductId(env, PRODUCT_ENV[planCode], PRODUCT_ID);
+    if (!productId) continue;
+    assignments.push({
+      productId,
+      planCode,
+      tier: planCode.startsWith("team_") ? "team" : "pro",
+      interval: planCode.endsWith("_yearly") ? "yearly" : "monthly",
+    });
   }
-  return null;
+  for (const spec of EXTENDED_PRODUCT_SPECS) {
+    const productId = configuredProductId(env, spec.envKey, EXTENDED_PRODUCT_ID);
+    if (!productId) continue;
+    assignments.push({
+      productId,
+      planCode: spec.planCode,
+      tier: spec.tier,
+      interval: spec.interval,
+    });
+  }
+  return assignments;
+}
+
+/** Returns a product assignment only when its ID is unique across all plan tiers. */
+export function uniqueDodoProductAssignment(
+  env: unknown,
+  productId: string,
+): DodoProductAssignment | null {
+  const matches = configuredDodoProductAssignments(env).filter(
+    (assignment) => assignment.productId === productId,
+  );
+  return matches.length === 1 ? (matches[0] ?? null) : null;
 }
 
 export {

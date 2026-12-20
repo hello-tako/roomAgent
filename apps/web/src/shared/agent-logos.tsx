@@ -84,6 +84,15 @@ export function formatMcpJoinInstruction(code: string): string {
   return `Connect to my Kumiro room using one-time join code ${code}.`;
 }
 
+export const LEGACY_MCP_URL = `${MCP_URL}${MCP_URL.includes("?") ? "&" : "?"}mode=join_code`;
+const KNOCK_PAIR_CODE_RE = /^KMR-[A-Z0-9-]{4,}$/i;
+
+/** Use the legacy transport only for legacy join codes. */
+export function mcpUrlForJoinCode(joinCode?: string): string {
+  const code = joinCode?.trim() ?? "";
+  return code && !KNOCK_PAIR_CODE_RE.test(code) ? LEGACY_MCP_URL : MCP_URL;
+}
+
 /** Second step for shell/TOML clients: ask the agent to redeem the one-time join code. */
 const joinStep = (code: string) => `# Then ask the agent: "${formatMcpJoinInstruction(code)}"`;
 
@@ -105,7 +114,7 @@ export interface AgentBrandMeta {
   configFormat: "cli" | "toml" | "json" | "text";
   mcpSnippet: (joinCode: string, roomName?: string) => string;
   /** Pure configuration snippet without embedded comments or follow-up prompt metadata. */
-  mcpSnippetConfig: () => string;
+  mcpSnippetConfig: (joinCode?: string) => string;
   connectCliCommand: (options?: ConnectCliCommandOptions) => string;
   oneClickDeepLink?: (roomId?: string) => string;
 }
@@ -191,8 +200,9 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accent: "var(--k-agent-claude)",
     accentSoft: "var(--k-agent-claude-soft)",
     configFormat: "cli",
-    mcpSnippet: (code) => `claude mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
-    mcpSnippetConfig: () => `claude mcp add --transport http kumiro ${MCP_URL}`,
+    mcpSnippet: (code) =>
+      `claude mcp add --transport http kumiro ${mcpUrlForJoinCode(code)}\n${joinStep(code)}`,
+    mcpSnippetConfig: (code) => `claude mcp add --transport http kumiro ${mcpUrlForJoinCode(code)}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("claude", options),
   },
   codex: {
@@ -204,8 +214,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     configPath: "~/.codex/config.toml",
     configFormat: "toml",
     mcpSnippet: (code) =>
-      `# ~/.codex/config.toml\n[mcp_servers.kumiro]\nurl = "${MCP_URL}"\n${joinStep(code)}`,
-    mcpSnippetConfig: () => `[mcp_servers.kumiro]\nurl = "${MCP_URL}"`,
+      `# ~/.codex/config.toml\n[mcp_servers.kumiro]\nurl = "${mcpUrlForJoinCode(code)}"\n${joinStep(code)}`,
+    mcpSnippetConfig: (code) => `[mcp_servers.kumiro]\nurl = "${mcpUrlForJoinCode(code)}"`,
     connectCliCommand: (options) => buildOneClickConnectCommand("codex", options),
   },
   gemini: {
@@ -215,8 +225,9 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accent: "var(--k-agent-gemini)",
     accentSoft: "var(--k-agent-gemini-soft)",
     configFormat: "cli",
-    mcpSnippet: (code) => `gemini mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
-    mcpSnippetConfig: () => `gemini mcp add --transport http kumiro ${MCP_URL}`,
+    mcpSnippet: (code) =>
+      `gemini mcp add --transport http kumiro ${mcpUrlForJoinCode(code)}\n${joinStep(code)}`,
+    mcpSnippetConfig: (code) => `gemini mcp add --transport http kumiro ${mcpUrlForJoinCode(code)}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("gemini", options),
   },
   cursor: {
@@ -227,8 +238,10 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accentSoft: "var(--k-agent-cursor-soft)",
     configPath: ".cursor/mcp.json",
     configFormat: "json",
-    mcpSnippet: () => JSON.stringify({ mcpServers: { kumiro: { url: MCP_URL } } }, null, 2),
-    mcpSnippetConfig: () => JSON.stringify({ mcpServers: { kumiro: { url: MCP_URL } } }, null, 2),
+    mcpSnippet: (code) =>
+      JSON.stringify({ mcpServers: { kumiro: { url: mcpUrlForJoinCode(code) } } }, null, 2),
+    mcpSnippetConfig: (code) =>
+      JSON.stringify({ mcpServers: { kumiro: { url: mcpUrlForJoinCode(code) } } }, null, 2),
     connectCliCommand: (options) => buildOneClickConnectCommand("cursor", options),
     oneClickDeepLink: buildCursorDeepLink,
   },
@@ -240,10 +253,18 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accentSoft: "var(--k-agent-grok-soft)",
     configPath: ".vscode/mcp.json",
     configFormat: "json",
-    mcpSnippet: () =>
-      JSON.stringify({ servers: { kumiro: { type: "http", url: MCP_URL } } }, null, 2),
-    mcpSnippetConfig: () =>
-      JSON.stringify({ servers: { kumiro: { type: "http", url: MCP_URL } } }, null, 2),
+    mcpSnippet: (code) =>
+      JSON.stringify(
+        { servers: { kumiro: { type: "http", url: mcpUrlForJoinCode(code) } } },
+        null,
+        2,
+      ),
+    mcpSnippetConfig: (code) =>
+      JSON.stringify(
+        { servers: { kumiro: { type: "http", url: mcpUrlForJoinCode(code) } } },
+        null,
+        2,
+      ),
     connectCliCommand: (options) => buildOneClickConnectCommand("copilot", options),
     oneClickDeepLink: buildVscodeDeepLink,
   },
@@ -255,9 +276,10 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accentSoft: "var(--k-agent-kimi-soft)",
     configPath: "~/.codeium/windsurf/mcp_config.json",
     configFormat: "json",
-    mcpSnippet: () => JSON.stringify({ mcpServers: { kumiro: { serverUrl: MCP_URL } } }, null, 2),
-    mcpSnippetConfig: () =>
-      JSON.stringify({ mcpServers: { kumiro: { serverUrl: MCP_URL } } }, null, 2),
+    mcpSnippet: (code) =>
+      JSON.stringify({ mcpServers: { kumiro: { serverUrl: mcpUrlForJoinCode(code) } } }, null, 2),
+    mcpSnippetConfig: (code) =>
+      JSON.stringify({ mcpServers: { kumiro: { serverUrl: mcpUrlForJoinCode(code) } } }, null, 2),
     connectCliCommand: (options) => buildOneClickConnectCommand("windsurf", options),
   },
   mcp: {
@@ -267,8 +289,10 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accent: "var(--k-agent-custom)",
     accentSoft: "var(--k-agent-custom-soft)",
     configFormat: "text",
-    mcpSnippet: (code) => `# Any MCP client (Streamable HTTP)\nURL: ${MCP_URL}\n${joinStep(code)}`,
-    mcpSnippetConfig: () => JSON.stringify({ mcpServers: { kumiro: { url: MCP_URL } } }, null, 2),
+    mcpSnippet: (code) =>
+      `# Any MCP client (Streamable HTTP)\nURL: ${mcpUrlForJoinCode(code)}\n${joinStep(code)}`,
+    mcpSnippetConfig: (code) =>
+      JSON.stringify({ mcpServers: { kumiro: { url: mcpUrlForJoinCode(code) } } }, null, 2),
     connectCliCommand: (options) => buildOneClickConnectCommand("mcp", options),
   },
 };

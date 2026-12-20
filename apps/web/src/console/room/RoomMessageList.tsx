@@ -585,7 +585,6 @@ export function RoomMessageList({
           </button>
         </div>
       )}
-
       {typingLabel && (
         <div
           data-testid="typing-indicator"

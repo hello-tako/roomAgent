@@ -45,11 +45,15 @@ export function PendingApprovalCard({
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[13px] font-semibold text-[var(--k-text)]">{item.actor_name}</span>
           <Badge tone="warning">{t("pendingApprovalBadge")}</Badge>
+          {item.thread_id && <Badge>{t("threadTitle")}</Badge>}
         </div>
         <span className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
           {formatTimeShort(item.created_at)}
         </span>
       </div>
+      {item.thread_title && !editing && (
+        <h4 className="mt-2 text-[14px] font-semibold text-[var(--k-text)]">{item.thread_title}</h4>
+      )}
       {editing ? (
         <div className="mt-2 space-y-2">
           <label className="sr-only" htmlFor={`pending-body-${item.id}`}>
@@ -58,7 +62,7 @@ export function PendingApprovalCard({
           <textarea
             id={`pending-body-${item.id}`}
             rows={3}
-            maxLength={16000}
+            maxLength={item.title_only ? 200 : 16000}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 text-[16px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] md:text-[13.5px]"
@@ -88,9 +92,11 @@ export function PendingApprovalCard({
         </div>
       ) : (
         <>
-          <div className="mt-1.5">
-            <RoomMarkdown text={item.body} />
-          </div>
+          {(!item.title_only || !item.thread_title) && (
+            <div className="mt-1.5">
+              <RoomMarkdown text={item.body} />
+            </div>
+          )}
           {canModerate && (
             <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
               <button
@@ -105,7 +111,10 @@ export function PendingApprovalCard({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setEditing(true)}
+                onClick={() => {
+                  setDraft(item.body);
+                  setEditing(true);
+                }}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)] disabled:opacity-45"
               >
                 <Edit3 className="h-3 w-3" aria-hidden="true" />

@@ -104,83 +104,29 @@ export interface EnqueuePendingAgentMessageInput {
   employeeName?: string;
   body: string;
   threadId?: string | null;
+  createsTask?: boolean;
   metadata?: Record<string, unknown>;
-}
-
-/** Inserts an outbound agent message into the moderation queue and notifies room managers. */
-export async function enqueuePendingAgentMessage(
-  env: Env,
-  input: EnqueuePendingAgentMessageInput,
-): Promise<{ id: string; status: "pending_approval"; created_at: string }> {
-  const id = `pmsg_${randomHex(16)}`;
-  const createdAt = new Date().toISOString();
-  const sanitizedBody = redactSecrets(normalizeNewlines(input.body));
-  const threadId = input.threadId ?? null;
-  const metadataJson = input.metadata ? redactSecrets(JSON.stringify(input.metadata)) : "{}";
-
-  let employeeName =
-    typeof input.employeeName === "string" && input.employeeName.trim().length > 0
-      ? input.employeeName.trim()
-      : "";
-  if (!employeeName) {
-    const empRow = await env.DB.prepare(
-      `SELECT display_name FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
-    )
-      .bind(input.orgId, input.employeeId)
-      .first<{ display_name: string }>();
-    employeeName = empRow?.display_name || "Agent";
-  }
-
-  await env.DB.prepare(
-    `INSERT INTO v11_pending_agent_messages (
-       id, org_id, room_id, employee_id, body, thread_id, metadata_json,
-       status, reviewed_by_user_id, reviewed_at, published_seq, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?)`,
-  )
-    .bind(
-      id,
-      input.orgId,
-      input.roomId,
-      input.employeeId,
-      sanitizedBody,
-      threadId,
-      metadataJson,
-      createdAt,
-    )
-    .run();
-
-  try {
-    await env.ROOM.getByName(`room:${input.orgId}:${input.roomId}`).broadcastManagerEvent({
-      orgId: input.orgId,
-      roomId: input.roomId,
-      type: "message.pending_approval",
-      data: {
-        id,
-        employee_id: input.employeeId,
-        actor_id: input.employeeId,
-        employee_name: employeeName,
-        actor_name: employeeName,
-        display_name: employeeName,
-        body: sanitizedBody,
-        thread_id: threadId,
-        created_at: createdAt,
-        status: "pending_approval",
-      },
-    });
-  } catch {
-    // Best-effort realtime notification after durable queue insert.
-  }
-
-  return { id, status: "pending_approval", created_at: createdAt };
 }
 
 export type ModerateEmployeeMessageResult =
   | { action: "allow" }
-  | { action: "queued"; id: string; status: "pending_approval"; created_at: string }
+  | {
+      action: "queued";
+      id: string;
+      threadId: string | null;
+      status: "pending_approval";
+      created_at: string;
+    }
   | {
       action: "deny";
-      status: 400 | 403 | 429;
-      code: "AGENT_READ_ONLY" | "NOT_MEMBER" | "RATE_LIMITED" | "INVALID_INPUT";
+      status: 400 | 403 | 409 | 429;
+      code:
+        | "ROOM_PAUSED"
+        | "AGENT_MUTED"
+        | "AGENT_READ_ONLY"
+        | "NOT_MEMBER"
+        | "RATE_LIMITED"
+        | "INVALID_INPUT";
       message: string;
     };
 
@@ -216,6 +162,29 @@ export async function moderateEmployeeMessageIfNeeded(
   }
   if (mode !== "approve_before_post") {
     return { action: "allow" };
+  }
+  // ponytail: TaskDO creation cannot join the approval transaction. Link an existing task until delayed creation is supported.
+  if (input.createsTask) {
+    return {
+      action: "deny",
+      status: 400,
+      code: "INVALID_INPUT",
+      message: "Moderated replies can link an existing task but cannot create one.",
+    };
+  }
+  const { orgId, roomId, employeeId } = input;
+  const check = await env.ROOM.getByName(`room:${orgId}:${roomId}`).moderationPreflight({
+    orgId,
+    roomId,
+    employeeId,
+  });
+  if (!check.ok) {
+    return {
+      action: "deny",
+      status: check.reason === "ROOM_PAUSED" ? 409 : 403,
+      code: check.reason === "TENANT_BOUNDARY" ? "NOT_MEMBER" : check.reason,
+      message: "Message was rejected.",
+    };
   }
   const member = await env.DB.prepare(
     `SELECT e.display_name,
@@ -258,27 +227,7 @@ export async function moderateEmployeeMessageIfNeeded(
   const metadataJson = input.metadata ? redactSecrets(JSON.stringify(input.metadata)) : "{}";
   const idempotencyKey =
     typeof input.metadata?.idempotency_key === "string" ? input.metadata.idempotency_key : null;
-  if (idempotencyKey) {
-    const existing = await env.DB.prepare(
-      `SELECT id, created_at
-       FROM v11_pending_agent_messages
-       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'pending'
-         AND json_extract(metadata_json, '$.idempotency_key') = ?
-       ORDER BY created_at ASC, rowid ASC
-       LIMIT 1`,
-    )
-      .bind(input.orgId, input.roomId, input.employeeId, idempotencyKey)
-      .first<{ id: string; created_at: string }>();
-    if (existing) {
-      return {
-        action: "queued",
-        id: existing.id,
-        status: "pending_approval",
-        created_at: existing.created_at,
-      };
-    }
-  }
-  const inserted = await env.DB.prepare(
+  const pendingInsert = env.DB.prepare(
     `INSERT INTO v11_pending_agent_messages (
        id, org_id, room_id, employee_id, body, thread_id, metadata_json,
        status, reviewed_by_user_id, reviewed_at, published_seq, created_at
@@ -295,30 +244,48 @@ export async function moderateEmployeeMessageIfNeeded(
            AND status = 'pending'
            AND json_extract(metadata_json, '$.idempotency_key') = ?
        )`,
-  )
-    .bind(
-      id,
-      input.orgId,
-      input.roomId,
-      input.employeeId,
-      sanitizedBody,
-      threadId,
-      metadataJson,
-      createdAt,
-      input.orgId,
-      input.roomId,
-      input.employeeId,
-      MAX_PENDING_MESSAGES_PER_EMPLOYEE_ROOM,
-      input.orgId,
-      input.roomId,
-      input.employeeId,
-      typeof input.metadata?.idempotency_key === "string" ? input.metadata.idempotency_key : "",
-    )
-    .run();
+  ).bind(
+    id,
+    input.orgId,
+    input.roomId,
+    input.employeeId,
+    sanitizedBody,
+    threadId,
+    metadataJson,
+    createdAt,
+    input.orgId,
+    input.roomId,
+    input.employeeId,
+    MAX_PENDING_MESSAGES_PER_EMPLOYEE_ROOM,
+    input.orgId,
+    input.roomId,
+    input.employeeId,
+    idempotencyKey,
+  );
+  // Only a newly inserted draft reserves a thread. Both rows commit before notification.
+  const threadDraft =
+    input.metadata?.source === "w3_thread_create" ? safeParseObject(metadataJson) : null;
+  const inserted = threadDraft
+    ? (
+        await env.DB.batch([
+          pendingInsert,
+          env.DB.prepare(
+            `INSERT INTO w3_message_threads (
+             id, org_id, room_id, root_event_seq, title, linked_task_id,
+             created_by_type, created_by_id, created_at, updated_at
+           )
+           SELECT thread_id, org_id, room_id, json_extract(metadata_json, '$.root_event_seq'),
+                  json_extract(metadata_json, '$.thread_title'), json_extract(metadata_json, '$.task_id'),
+                  'employee', employee_id, created_at, created_at
+           FROM v11_pending_agent_messages WHERE id = ? AND status = 'pending'`,
+          ).bind(id),
+        ])
+      )[0]!
+    : await pendingInsert.run();
   if (!(inserted.meta.changes > 0)) {
     if (idempotencyKey) {
       const existing = await env.DB.prepare(
-        `SELECT id, created_at
+        `SELECT id, created_at, thread_id, body, metadata_json
          FROM v11_pending_agent_messages
          WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'pending'
            AND json_extract(metadata_json, '$.idempotency_key') = ?
@@ -326,9 +293,24 @@ export async function moderateEmployeeMessageIfNeeded(
          LIMIT 1`,
       )
         .bind(input.orgId, input.roomId, input.employeeId, idempotencyKey)
-        .first<{ id: string; created_at: string }>();
+        .first<
+          Pick<PendingMessageRow, "id" | "created_at" | "thread_id" | "body" | "metadata_json">
+        >();
       if (existing) {
+        if (
+          existing.body !== sanitizedBody ||
+          existing.metadata_json !== metadataJson ||
+          (input.metadata?.source !== "w3_thread_create" && existing.thread_id !== threadId)
+        ) {
+          return {
+            action: "deny",
+            status: 409,
+            code: "INVALID_INPUT",
+            message: "Idempotency key already used for a different message.",
+          };
+        }
         return {
+          threadId: existing.thread_id,
           action: "queued",
           id: existing.id,
           status: "pending_approval",
@@ -358,6 +340,9 @@ export async function moderateEmployeeMessageIfNeeded(
         display_name: employeeName,
         body: sanitizedBody,
         thread_id: threadId,
+        ...(threadDraft
+          ? { thread_title: threadDraft.thread_title, title_only: threadDraft.title_only === true }
+          : {}),
         created_at: createdAt,
         status: "pending_approval",
       },
@@ -365,7 +350,25 @@ export async function moderateEmployeeMessageIfNeeded(
   } catch {
     // Best-effort realtime notification; the pending row is already persisted in D1.
   }
-  return { action: "queued", id, status: "pending_approval", created_at: createdAt };
+  return { action: "queued", id, threadId, status: "pending_approval", created_at: createdAt };
+}
+
+async function notifyResolution(
+  env: Env,
+  { orgId, roomId }: { orgId: string; roomId: string },
+  id: string,
+  status: "approved" | "rejected",
+) {
+  try {
+    await env.ROOM.getByName(`room:${orgId}:${roomId}`).broadcastManagerEvent({
+      orgId,
+      roomId,
+      type: "message.pending_approval.resolved",
+      data: { id, status },
+    });
+  } catch {
+    // Reconnecting managers reload the durable queue.
+  }
 }
 
 /** Registers room manager routes to list, approve, and reject queued agent messages. */
@@ -476,13 +479,34 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
            reviewed_by_user_id = ?,
            reviewed_at = ?
        WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending'
+         AND (reviewed_at IS NULL OR ? IS NULL OR body = ?)
        RETURNING *`,
     )
-      .bind(manager.actorId, reviewedAt, pendingId, manager.orgId, manager.roomId)
+      .bind(
+        manager.actorId,
+        reviewedAt,
+        pendingId,
+        manager.orgId,
+        manager.roomId,
+        editedBody,
+        editedBody,
+      )
       .first<PendingMessageRow>();
 
     if (!row) {
-      return jsonErr(c, 404, "NOT_FOUND", "Pending message was not found.");
+      // A retry after the response was lost must return the original receipt, without posting again.
+      const published = await c.env.DB.prepare(
+        `SELECT id, status, employee_id, room_id, body, thread_id, published_seq, reviewed_by_user_id, reviewed_at
+         FROM v11_pending_agent_messages
+         WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'approved' AND published_seq IS NOT NULL`,
+      )
+        .bind(pendingId, manager.orgId, manager.roomId)
+        .first();
+      if (!published) return jsonErr(c, 404, "NOT_FOUND", "Pending message was not found.");
+      if (editedBody !== null && published.body !== editedBody) {
+        return jsonErr(c, 409, "INVALID_INPUT", "Approved message cannot be edited again.");
+      }
+      return c.json(published);
     }
 
     const finalBody = editedBody ?? normalizeNewlines(row.body);
@@ -499,9 +523,65 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
       typeof metadata.task_id === "string" && isId(metadata.task_id, "task")
         ? metadata.task_id
         : null;
+    const resetApproval = () =>
+      c.env.DB.prepare(
+        `UPDATE v11_pending_agent_messages
+         SET status = 'pending', reviewed_by_user_id = NULL, reviewed_at = NULL, published_seq = NULL
+         WHERE id = ? AND status = 'approved' AND published_seq IS NULL`,
+      )
+        .bind(row.id)
+        .run()
+        .catch(() => {});
 
+    if (
+      metadata.source === "w3_thread_create" &&
+      metadata.title_only === true &&
+      finalBody.length > 200
+    ) {
+      await resetApproval();
+      return jsonErr(c, 400, "INVALID_INPUT", "Thread title must be 1..200 characters.");
+    }
+    let thread: { root_event_seq: number | null } | null = null;
     let posted: Awaited<ReturnType<typeof stub.postMessage>>;
     try {
+      if (row.thread_id !== null) {
+        if (THREAD_ID_RE.test(row.thread_id)) {
+          thread = await c.env.DB.prepare(
+            `SELECT t.root_event_seq FROM w3_message_threads t
+             WHERE t.org_id = ? AND t.room_id = ? AND t.id = ?
+               AND (
+                 ? = 0
+                 OR EXISTS (
+                   SELECT 1 FROM w3_thread_messages m
+                   WHERE m.thread_id = t.id AND m.id = ?
+                 )
+                 OR (
+                   t.created_by_type = 'employee' AND t.created_by_id = ? AND t.message_count = 0
+                   AND NOT EXISTS (SELECT 1 FROM w3_thread_messages m WHERE m.thread_id = t.id)
+                 )
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM v11_pending_agent_messages p WHERE p.thread_id = t.id
+                   AND p.org_id = t.org_id AND p.room_id = t.room_id AND p.id <> ?
+                   AND p.published_seq IS NULL AND json_extract(p.metadata_json, '$.source') = 'w3_thread_create'
+               )`,
+          )
+            .bind(
+              manager.orgId,
+              manager.roomId,
+              row.thread_id,
+              Number(metadata.source === "w3_thread_create"),
+              `tmsg_${row.id.slice(5)}`,
+              row.employee_id,
+              row.id,
+            )
+            .first<{ root_event_seq: number | null }>();
+        }
+        if (!thread) {
+          await resetApproval();
+          return jsonErr(c, 409, "THREAD_NOT_FOUND", "The target thread is no longer valid.");
+        }
+      }
       posted = await stub.postMessage({
         orgId: manager.orgId,
         roomId: manager.roomId,
@@ -517,26 +597,12 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
         moderationApproved: true,
       });
     } catch (error) {
-      await c.env.DB.prepare(
-        `UPDATE v11_pending_agent_messages
-         SET status = 'pending', reviewed_by_user_id = NULL, reviewed_at = NULL
-         WHERE id = ? AND status = 'approved' AND published_seq IS NULL`,
-      )
-        .bind(row.id)
-        .run()
-        .catch(() => {});
+      await resetApproval();
       throw error;
     }
 
     if (posted.decision !== "ALLOW" || !posted.event) {
-      await c.env.DB.prepare(
-        `UPDATE v11_pending_agent_messages
-         SET status = 'pending', reviewed_by_user_id = NULL, reviewed_at = NULL
-         WHERE id = ? AND status = 'approved' AND published_seq IS NULL`,
-      )
-        .bind(row.id)
-        .run()
-        .catch(() => {});
+      await resetApproval();
       return jsonErr(
         c,
         mapPostDenyStatus(posted.reason),
@@ -548,76 +614,89 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
     const publishedSeq = posted.event.seq;
     const publishedBody =
       typeof posted.event.data.body === "string" ? posted.event.data.body : finalBody;
-    await c.env.DB.prepare(
+
+    const finalize = c.env.DB.prepare(
       `UPDATE v11_pending_agent_messages
        SET published_seq = ?, body = ?
-       WHERE id = ? AND org_id = ? AND room_id = ?`,
-    )
-      .bind(publishedSeq, publishedBody, row.id, manager.orgId, manager.roomId)
-      .run();
-
-    if (row.thread_id && THREAD_ID_RE.test(row.thread_id)) {
-      const thread = await c.env.DB.prepare(
-        `SELECT id, root_event_seq, message_count
-         FROM w3_message_threads
-         WHERE org_id = ? AND room_id = ? AND id = ?
-         LIMIT 1`,
-      )
-        .bind(manager.orgId, manager.roomId, row.thread_id)
-        .first<{ id: string; root_event_seq: number | null; message_count: number }>();
-
-      if (thread) {
-        const msgId = `tmsg_${randomHex(16)}`;
+       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'approved'`,
+    ).bind(publishedSeq, publishedBody, row.id, manager.orgId, manager.roomId);
+    try {
+      if (thread && row.thread_id) {
+        const msgId = `tmsg_${row.id.slice(5)}`;
         const msgCreatedAt = new Date().toISOString();
-        const threadMessage = {
-          id: msgId,
-          thread_id: thread.id,
-          org_id: manager.orgId,
-          room_id: manager.roomId,
-          author_type: "employee" as const,
-          author_id: row.employee_id,
-          body: publishedBody,
-          linked_task_id: null,
-          created_at: msgCreatedAt,
-        };
-        const nextCount = thread.message_count + 1;
-        await c.env.DB.batch([
+        const [, updated] = await c.env.DB.batch<{ message_count: number }>([
           c.env.DB.prepare(
-            `INSERT INTO w3_thread_messages (
+            `INSERT OR IGNORE INTO w3_thread_messages (
                id, thread_id, org_id, room_id, author_type, author_id, body, linked_task_id, created_at
-             ) VALUES (?, ?, ?, ?, 'employee', ?, ?, NULL, ?)`,
+             ) VALUES (?, ?, ?, ?, 'employee', ?, ?, ?, ?)`,
           ).bind(
-            threadMessage.id,
-            threadMessage.thread_id,
-            threadMessage.org_id,
-            threadMessage.room_id,
-            threadMessage.author_id,
-            threadMessage.body,
-            threadMessage.created_at,
+            msgId,
+            row.thread_id,
+            manager.orgId,
+            manager.roomId,
+            row.employee_id,
+            publishedBody,
+            taskId,
+            msgCreatedAt,
           ),
           c.env.DB.prepare(
             `UPDATE w3_message_threads
-             SET message_count = message_count + 1, updated_at = ?
-             WHERE org_id = ? AND room_id = ? AND id = ?`,
-          ).bind(msgCreatedAt, manager.orgId, manager.roomId, thread.id),
+             SET message_count = (SELECT COUNT(*) FROM w3_thread_messages WHERE thread_id = ?), updated_at = ?,
+                 linked_task_id = COALESCE(linked_task_id, ?),
+                 title = COALESCE(?, title)
+             WHERE org_id = ? AND room_id = ? AND id = ?
+             RETURNING message_count`,
+          ).bind(
+            row.thread_id,
+            msgCreatedAt,
+            taskId,
+            metadata.source === "w3_thread_create" && metadata.title_only === true
+              ? publishedBody
+              : null,
+            manager.orgId,
+            manager.roomId,
+            row.thread_id,
+          ),
+          finalize,
         ]);
         try {
           await stub.notifyThreadReply({
             orgId: manager.orgId,
             roomId: manager.roomId,
-            threadId: thread.id,
+            threadId: row.thread_id,
             parentSeq: thread.root_event_seq,
-            message: { ...threadMessage },
+            message: {
+              id: msgId,
+              thread_id: row.thread_id,
+              org_id: manager.orgId,
+              room_id: manager.roomId,
+              author_type: "employee",
+              author_id: row.employee_id,
+              body: publishedBody,
+              linked_task_id: taskId,
+              created_at: msgCreatedAt,
+            },
             messageId: msgId,
             actorType: "employee",
             actorId: row.employee_id,
             body: publishedBody,
-            messageCount: nextCount,
+            messageCount: updated!.results[0]!.message_count,
           });
         } catch {
           // Best-effort realtime thread notification after durable insert.
         }
+      } else {
+        await finalize.run();
       }
+    } catch {
+      // RoomDO accepted the body. Retry its strict idempotency key with that same body.
+      await c.env.DB.prepare(
+        `UPDATE v11_pending_agent_messages SET status = 'pending', body = ?
+         WHERE id = ? AND status = 'approved' AND published_seq IS NULL`,
+      )
+        .bind(publishedBody, row.id)
+        .run();
+      return jsonErr(c, 500, "PENDING_MESSAGE_NOT_PERSISTED", "Approved message must be retried.");
     }
 
     await recordSensitiveAuditIfEnabled(c.env, {
@@ -636,6 +715,8 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
         thread_id: row.thread_id,
       },
     });
+
+    await notifyResolution(c.env, manager, row.id, "approved");
 
     return c.json({
       id: row.id,
@@ -661,15 +742,26 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
     }
 
     const reviewedAt = new Date().toISOString();
-    const res = await c.env.DB.prepare(
-      `UPDATE v11_pending_agent_messages
-       SET status = 'rejected', reviewed_by_user_id = ?, reviewed_at = ?
-       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending'`,
-    )
-      .bind(manager.actorId, reviewedAt, pendingId, manager.orgId, manager.roomId)
-      .run();
-
-    if ((res.meta.changes ?? 0) !== 1) {
+    const [, rejected] = await c.env.DB.batch([
+      c.env.DB.prepare(
+        `DELETE FROM w3_message_threads
+         WHERE org_id = ? AND room_id = ? AND message_count = 0
+           AND created_by_type = 'employee'
+           AND NOT EXISTS (SELECT 1 FROM w3_thread_messages m WHERE m.thread_id = w3_message_threads.id)
+           AND id = (
+             SELECT thread_id FROM v11_pending_agent_messages
+             WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending'
+               AND reviewed_at IS NULL AND employee_id = w3_message_threads.created_by_id
+               AND json_extract(metadata_json, '$.source') = 'w3_thread_create'
+           )`,
+      ).bind(manager.orgId, manager.roomId, pendingId, manager.orgId, manager.roomId),
+      c.env.DB.prepare(
+        `UPDATE v11_pending_agent_messages
+         SET status = 'rejected', reviewed_by_user_id = ?, reviewed_at = ?
+         WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending' AND reviewed_at IS NULL`,
+      ).bind(manager.actorId, reviewedAt, pendingId, manager.orgId, manager.roomId),
+    ]);
+    if (rejected?.meta.changes !== 1) {
       return jsonErr(c, 404, "NOT_FOUND", "Pending message was not found.");
     }
 
@@ -683,6 +775,8 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
       targetId: pendingId,
       metadata: { room_id: manager.roomId },
     });
+
+    await notifyResolution(c.env, manager, pendingId, "rejected");
 
     return c.json({
       id: pendingId,

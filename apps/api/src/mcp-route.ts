@@ -51,11 +51,7 @@ import { moderateEmployeeMessageIfNeeded } from "./v11-moderation";
 import { tryHandleW2ModernMcpRpc } from "./w2-mcp-a2a";
 import { normalizeMemoryTag, searchRoomMemoryWithFilters } from "./w2-memory-search";
 import { recordServerUsageMeters } from "./w7-metering-billing";
-import {
-  createGlassBoxElicitation,
-  emitGlassBoxAgentActivity,
-  verifyMcpGlassBoxEmployeeRoom,
-} from "./v9-glassbox-route";
+import { createGlassBoxElicitation, emitGlassBoxAgentActivity } from "./v9-glassbox-route";
 import {
   isDpopTaskTokenAuthorization,
   tryResolveDpopTaskTokenPrincipal,
@@ -3704,6 +3700,7 @@ function buildMcpServer(
     const mapGlassBoxErrorCode = (code: string, status: number): McpErrorCode => {
       if (code === "ROOM_PAUSED") return "ROOM_PAUSED";
       if (code === "AGENT_MUTED") return "AGENT_MUTED";
+      if (code === "AGENT_READ_ONLY") return "AGENT_READ_ONLY";
       if (code === "RATE_LIMITED" || code === "ELICITATION_LIMIT_EXCEEDED" || status === 429) {
         return "RATE_LIMITED";
       }
@@ -3741,15 +3738,6 @@ function buildMcpServer(
         const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
-        }
-        const roomCheck = await verifyMcpGlassBoxEmployeeRoom(
-          env,
-          employee.orgId,
-          args.room_id,
-          employee.employeeId,
-        );
-        if (!roomCheck.ok) {
-          return toolErr(roomCheck.code, roomCheck.message);
         }
         const emitted = await emitGlassBoxAgentActivity(
           env,
@@ -3811,15 +3799,6 @@ function buildMcpServer(
         const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
-        }
-        const roomCheck = await verifyMcpGlassBoxEmployeeRoom(
-          env,
-          employee.orgId,
-          args.room_id,
-          employee.employeeId,
-        );
-        if (!roomCheck.ok) {
-          return toolErr(roomCheck.code, roomCheck.message);
         }
         const created = await createGlassBoxElicitation(
           env,

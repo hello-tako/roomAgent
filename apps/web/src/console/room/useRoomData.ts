@@ -28,6 +28,8 @@ import { useRoomSocket, type RoomEphemeralEvent } from "../useRoomSocket";
 import type { IncomingThreadReply } from "./RoomThreadPanel";
 import {
   INITIAL_PAGE_LIMIT,
+  fetchPendingMessages,
+  pendingItems,
   fetchRoomBoardMeta,
   fetchRoomMemoryNotes,
   loadRoomSnapshot,
@@ -46,7 +48,6 @@ import {
   type RoomBoardTask,
   type TypingActor,
 } from "./room-utils";
-
 export function useRoomData(
   orgId: string,
   roomId: string,
@@ -81,13 +82,11 @@ export function useRoomData(
   const [incomingTaskComment, setIncomingTaskComment] = useState<TaskComment | null>(null);
   const [loading, setLoading] = useState(Boolean(roomId));
   const [loadError, setLoadError] = useState<string | null>(null);
-
   const reqIdRef = useRef(0);
   const lastReadSentRef = useRef(0);
   const readTimerRef = useRef<number | null>(null);
   const tRef = useRef(t);
   tRef.current = t;
-
   // Single cleanup timer only while someone is actively typing.
   useEffect(() => {
     if (typingMap.size === 0) return;
@@ -108,7 +107,6 @@ export function useRoomData(
     );
     return () => window.clearTimeout?.(timer);
   }, [typingMap]);
-
   const loadReactionsForSeqs = useCallback(
     async (seqs: number[]) => {
       const positive = seqs.filter((s) => s > 0).slice(-200);
@@ -126,7 +124,6 @@ export function useRoomData(
     },
     [orgId, roomId],
   );
-
   const refreshSidePanels = useCallback(async () => {
     if (!orgId || !roomId) return;
     const reqId = reqIdRef.current;
@@ -152,7 +149,20 @@ export function useRoomData(
       // Non-fatal.
     }
   }, [orgId, roomId]);
-
+  const pendingRevision = useRef(0);
+  const refreshPendingApprovals = useCallback(async () => {
+    if (!detail || detail.room.id !== roomId || detail.can_moderate === false) return;
+    const reqId = reqIdRef.current;
+    const revision = ++pendingRevision.current;
+    try {
+      const res = await fetchPendingMessages(orgId, roomId);
+      if (reqId === reqIdRef.current && revision === pendingRevision.current) {
+        setPendingApprovals(pendingItems(res, detail.members));
+      }
+    } catch {
+      // Retain the queue on a transient refresh failure.
+    }
+  }, [detail, orgId, roomId]);
   const loadRoom = useCallback(async () => {
     const reqId = ++reqIdRef.current;
     if (!orgId || !roomId) {
@@ -180,18 +190,7 @@ export function useRoomData(
       setReadReceipts(snap.readReceipts);
       setThreads(snap.threads);
       setElicitationAnswers(snap.elicitationAnswers);
-      const seenPending = new Set<string>();
-      const hydratedPending: PendingApprovalItem[] = [];
-      for (const item of [
-        ...snap.pendingMessages,
-        ...snap.events.filter(isPendingApprovalEvent).map(pendingFromEvent),
-      ]) {
-        if (!seenPending.has(item.id)) {
-          seenPending.add(item.id);
-          hydratedPending.push(item);
-        }
-      }
-      setPendingApprovals(hydratedPending);
+      setPendingApprovals(snap.pendingMessages);
       if (typeof document !== "undefined") document.title = `#${snap.detail.room.name} / Kumiro`;
       setLoadError(null);
       void loadReactionsForSeqs(snap.events.map((e) => e.seq));
@@ -202,7 +201,6 @@ export function useRoomData(
       if (reqIdRef.current === reqId) setLoading(false);
     }
   }, [loadReactionsForSeqs, orgId, roomId]);
-
   useEffect(() => {
     if (readTimerRef.current !== null) {
       window.clearTimeout?.(readTimerRef.current);
@@ -238,7 +236,6 @@ export function useRoomData(
       }
     };
   }, [loadRoom, orgId, roomId]);
-
   const handleLoadMore = useCallback(async () => {
     if (!orgId || !roomId || loadingMore || !hasMore) return;
     const oldest = events.reduce(
@@ -272,7 +269,6 @@ export function useRoomData(
       if (reqIdRef.current === reqId) setLoadingMore(false);
     }
   }, [events, hasMore, loadReactionsForSeqs, loadingMore, orgId, roomId]);
-
   const mergeIncomingEvents = useCallback((incoming: RoomEvent[]) => {
     const acts = incoming.filter(
       (ev) => ev.type === "agent.activity.thought" || ev.type === "agent.activity.tool_call",
@@ -281,8 +277,13 @@ export function useRoomData(
     const pending = incoming.filter(isPendingApprovalEvent).map(pendingFromEvent);
     if (pending.length > 0) {
       setPendingApprovals((prev) => {
-        const seen = new Set(prev.map((p) => p.id));
-        return [...prev, ...pending.filter((p) => !seen.has(p.id))];
+        const next = [...prev];
+        for (const item of pending) {
+          const index = next.findIndex((existing) => existing.id === item.id);
+          if (index < 0) next.push(item);
+          else next[index] = { ...next[index], ...item };
+        }
+        return next;
       });
     }
     const timeline = incoming.filter(
@@ -298,7 +299,10 @@ export function useRoomData(
       return fresh.length === 0 ? prev : [...prev, ...fresh].sort((a, b) => a.seq - b.seq);
     });
   }, []);
-
+  const removePendingApproval = useCallback((id: string) => {
+    pendingRevision.current++;
+    setPendingApprovals((prev) => prev.filter((item) => item.id !== id));
+  }, []);
   const handleEphemeralEvent = useCallback(
     (ev: RoomEphemeralEvent) => {
       if (ev.type === "typing") {
@@ -375,7 +379,19 @@ export function useRoomData(
         });
       } else if (ev.type === "message.pending_approval") {
         const d = ev.data;
+        if (typeof d.body !== "string") return void refreshPendingApprovals();
+        pendingRevision.current++;
         const id = String(d.id ?? d.draft_id ?? ev.event_id ?? `pend_${Date.now()}`);
+        const metadata =
+          d.metadata && typeof d.metadata === "object" && !Array.isArray(d.metadata)
+            ? (d.metadata as Record<string, unknown>)
+            : {};
+        const threadTitle =
+          typeof d.thread_title === "string"
+            ? d.thread_title.trim()
+            : typeof metadata.thread_title === "string"
+              ? metadata.thread_title.trim()
+              : "";
         const item: PendingApprovalItem = {
           id,
           seq: typeof d.seq === "number" ? d.seq : 0,
@@ -384,18 +400,27 @@ export function useRoomData(
           body: String(d.body ?? ""),
           created_at: String(d.created_at ?? ev.ts ?? new Date().toISOString()),
           ...(typeof d.thread_id === "string" ? { thread_id: d.thread_id } : {}),
+          ...(threadTitle ? { thread_title: threadTitle } : {}),
+          ...(d.title_only === true || metadata.title_only === true ? { title_only: true } : {}),
         };
-        setPendingApprovals((prev) => (prev.some((p) => p.id === id) ? prev : [...prev, item]));
+        setPendingApprovals((prev) => {
+          const index = prev.findIndex((existing) => existing.id === id);
+          if (index < 0) return [...prev, item];
+          const next = [...prev];
+          next[index] = { ...next[index], ...item };
+          return next;
+        });
+      } else if (ev.type === "message.pending_approval.resolved") {
+        removePendingApproval(ev.id);
       }
     },
-    [currentUserId, orgId, roomId],
+    [currentUserId, orgId, roomId, refreshPendingApprovals, removePendingApproval],
   );
-
   const lastSeq = useMemo(
-    () => events.reduce((max, ev) => (ev.seq > max ? ev.seq : max), 0),
-    [events],
+    () =>
+      detail?.room.id === roomId ? events.reduce((max, ev) => (ev.seq > max ? ev.seq : max), 0) : 0,
+    [detail?.room.id, events, roomId],
   );
-
   const {
     status: wsStatus,
     reconnectNow,
@@ -407,9 +432,9 @@ export function useRoomData(
     lastSeq,
     onEvents: mergeIncomingEvents,
     onStateChangeHint: () => void refreshSidePanels(),
+    onSyncPending: refreshPendingApprovals,
     onEphemeralEvent: handleEphemeralEvent,
   });
-
   const handleReadToBottom = useCallback(
     (seq: number) => {
       if (!orgId || !roomId || seq <= lastReadSentRef.current) return;
@@ -424,7 +449,6 @@ export function useRoomData(
     },
     [orgId, roomId],
   );
-
   const handleToggleReaction = useCallback(
     (seq: number, emoji: string) => {
       if (!orgId || !roomId) return;
@@ -547,7 +571,7 @@ export function useRoomData(
     setThreads,
     typingActors: [...typingMap.values()],
     pendingApprovals,
-    setPendingApprovals,
+    removePendingApproval,
     elicitationAnswers,
     incomingThreadReply,
     incomingTaskComment,

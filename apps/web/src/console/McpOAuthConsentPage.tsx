@@ -19,6 +19,7 @@ import {
 } from "../api/session";
 import { KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL } from "../shared/constants";
+import { useOptionalLocale, type Locale } from "../shared/i18n";
 import { ConvergenceRoomIcon, ProtocolMcpIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
 import { Badge } from "../shared/ui";
 
@@ -51,7 +52,153 @@ type DeviceLookupState =
   | { status: "idle" }
   | { status: "loading"; code: string }
   | { status: "ready"; code: string; info: DeviceGrantInfo }
-  | { status: "error"; code: string; message: string };
+  | {
+      status: "error";
+      code: string;
+      message: "featureDisabled" | "invalidInfo" | "networkLookup" | "invalidCode" | "lookupFailed";
+      http?: number;
+    };
+
+const DEVICE_COPY = {
+  en: {
+    title: "Authorize MCP Device",
+    subtitle: "Enter the code displayed by your CLI or headless agent.",
+    pageTitle: "Authorize MCP device | Kumiro",
+    badge: "Device Grant",
+    userCode: "User Code",
+    placeholder: "ABCD-1234",
+    lookup: "Look up",
+    checking: "Checking...",
+    lookupStatus: "Looking up device request…",
+    client: "Client",
+    verified: "Verified",
+    targetRoom: "Target room",
+    autoJoin: "Auto-join",
+    scopes: "Requested Scopes",
+    noScopes: "No scopes requested",
+    loadingEmployees: "Loading AI employees…",
+    noEmployees: "No AI employees found in this workspace yet.",
+    createAgent: "Create an agent",
+    enterExisting: "first, or enter an existing employee ID below.",
+    employee: "AI Employee",
+    manual: "Enter ID manually",
+    employeeId: "Employee ID",
+    loadFailed: "Could not load workspace agents. Enter an employee ID manually.",
+    retry: "Retry",
+    expires: "Expires",
+    deny: "Deny",
+    allow: "Allow",
+    authorizing: "Authorizing...",
+    redirecting: "Redirecting to sign in...",
+    checkingSession: "Checking session...",
+    enterCode: "Enter the device code shown by your client.",
+    verifyBeforeApprove: "Look up and verify the device code before approving.",
+    selectEmployee: "Select an AI employee or enter an employee ID.",
+    authorized: "Device authorized.",
+    denied: "Device request denied.",
+    networkLookup: "Network error while verifying device code.",
+    networkApprove: "Network error while approving device.",
+    featureDisabled: "Device authorization is unavailable in this workspace.",
+    invalidInfo: "The device response was invalid.",
+    invalidCode: "This device code is invalid or expired.",
+    lookupFailed: "Unable to verify the device code.",
+    submitFailed: "Unable to process the device request.",
+    chooseAgent: "Select an agent",
+    unexpectedResponse: "Unexpected response from server.",
+  },
+  vi: {
+    title: "Cấp quyền thiết bị MCP",
+    subtitle: "Nhập mã hiển thị trong CLI hoặc agent không giao diện.",
+    pageTitle: "Cấp quyền thiết bị MCP | Kumiro",
+    badge: "Cấp quyền thiết bị",
+    userCode: "Mã người dùng",
+    placeholder: "ABCD-1234",
+    lookup: "Kiểm tra",
+    checking: "Đang kiểm tra...",
+    lookupStatus: "Đang kiểm tra yêu cầu thiết bị…",
+    client: "Ứng dụng",
+    verified: "Đã xác minh",
+    targetRoom: "Phòng đích",
+    autoJoin: "Tự tham gia",
+    scopes: "Quyền yêu cầu",
+    noScopes: "Không yêu cầu quyền nào",
+    loadingEmployees: "Đang tải agent AI…",
+    noEmployees: "Chưa có agent AI trong workspace này.",
+    createAgent: "Tạo agent",
+    enterExisting: "trước, hoặc nhập ID nhân viên bên dưới.",
+    employee: "Nhân viên AI",
+    manual: "Nhập ID thủ công",
+    employeeId: "ID nhân viên",
+    loadFailed: "Không thể tải agent. Nhập ID nhân viên thủ công.",
+    retry: "Thử lại",
+    expires: "Hết hạn",
+    deny: "Từ chối",
+    allow: "Cho phép",
+    authorizing: "Đang cấp quyền...",
+    redirecting: "Đang chuyển tới đăng nhập...",
+    checkingSession: "Đang kiểm tra phiên...",
+    enterCode: "Nhập mã thiết bị hiển thị trong ứng dụng của bạn.",
+    verifyBeforeApprove: "Kiểm tra và xác minh mã thiết bị trước khi cấp quyền.",
+    selectEmployee: "Chọn agent AI hoặc nhập ID nhân viên.",
+    authorized: "Đã cấp quyền thiết bị.",
+    denied: "Đã từ chối yêu cầu thiết bị.",
+    networkLookup: "Lỗi mạng khi xác minh mã thiết bị.",
+    networkApprove: "Lỗi mạng khi cấp quyền thiết bị.",
+    featureDisabled: "Tính năng cấp quyền thiết bị chưa khả dụng trong workspace này.",
+    invalidInfo: "Phản hồi thiết bị không hợp lệ.",
+    invalidCode: "Mã thiết bị không hợp lệ hoặc đã hết hạn.",
+    lookupFailed: "Không thể xác minh mã thiết bị.",
+    submitFailed: "Không thể xử lý yêu cầu của thiết bị.",
+    chooseAgent: "Chọn agent",
+    unexpectedResponse: "Phản hồi bất ngờ từ máy chủ.",
+  },
+  ja: {
+    title: "MCP デバイスを認可",
+    subtitle: "CLI またはヘッドレスエージェントに表示されたコードを入力します。",
+    pageTitle: "MCP デバイスを認可 | Kumiro",
+    badge: "デバイス認可",
+    userCode: "ユーザーコード",
+    placeholder: "ABCD-1234",
+    lookup: "確認",
+    checking: "確認中...",
+    lookupStatus: "デバイス要求を確認しています…",
+    client: "クライアント",
+    verified: "確認済み",
+    targetRoom: "対象ルーム",
+    autoJoin: "自動参加",
+    scopes: "要求された権限",
+    noScopes: "要求された権限はありません",
+    loadingEmployees: "AI エージェントを読み込んでいます…",
+    noEmployees: "このワークスペースに AI エージェントはまだありません。",
+    createAgent: "エージェントを作成",
+    enterExisting: "するか、下に既存の従業員 ID を入力してください。",
+    employee: "AI エージェント",
+    manual: "ID を手動入力",
+    employeeId: "従業員 ID",
+    loadFailed: "エージェントを読み込めません。ID を手動入力してください。",
+    retry: "再試行",
+    expires: "有効期限",
+    deny: "拒否",
+    allow: "許可",
+    authorizing: "認可中...",
+    redirecting: "サインインへ移動しています...",
+    checkingSession: "セッションを確認しています...",
+    enterCode: "クライアントに表示されたデバイスコードを入力してください。",
+    verifyBeforeApprove: "許可する前にデバイスコードを確認してください。",
+    selectEmployee: "AI エージェントを選択するか、従業員 ID を入力してください。",
+    authorized: "デバイスを認可しました。",
+    denied: "デバイス要求を拒否しました。",
+    networkLookup: "デバイスコードの確認中にネットワークエラーが発生しました。",
+    networkApprove: "デバイスの認可中にネットワークエラーが発生しました。",
+    featureDisabled: "このワークスペースではデバイス認可を利用できません。",
+    invalidInfo: "デバイスの応答が無効です。",
+    invalidCode: "デバイスコードが無効または期限切れです。",
+    lookupFailed: "デバイスコードを確認できませんでした。",
+    submitFailed: "デバイスの要求を処理できませんでした。",
+    chooseAgent: "エージェントを選択",
+    unexpectedResponse: "サーバーから予期しない応答がありました。",
+  },
+} as const satisfies Record<Locale, Record<string, string>>;
 
 async function readJsonSafely<T>(res: Response): Promise<T | null> {
   try {
@@ -244,7 +391,7 @@ export function McpOAuthConsentPage() {
       })
       .catch((err: unknown) => {
         if (signal.aborted) return;
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && err.status === 401 && err.code !== "TOTP_REQUIRED") {
           void navigate(
             `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
             { replace: true },
@@ -568,6 +715,8 @@ export function McpOAuthConsentPage() {
 const MANUAL_EMPLOYEE_OPTION = "__manual__";
 
 export function McpDeviceApprovePage() {
+  const locale = useOptionalLocale();
+  const copy = DEVICE_COPY[locale] ?? DEVICE_COPY.en;
   const [params] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
@@ -582,7 +731,7 @@ export function McpDeviceApprovePage() {
   const [selectedOption, setSelectedOption] = useState("");
   const [manualEmployeeId, setManualEmployeeId] = useState("");
   const manualDirtyRef = useRef(false);
-  const [status, setStatus] = useState<string | null>(null);
+  const [status, setStatus] = useState<"approved" | "denied" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -590,6 +739,10 @@ export function McpDeviceApprovePage() {
   const sessionOrgId = session?.orgId ?? "";
   const authBearer = session ? session.token : "";
   const returnTarget = `${location.pathname}${location.search}`;
+
+  useEffect(() => {
+    if (typeof document !== "undefined") document.title = copy.pageTitle;
+  }, [copy.pageTitle]);
 
   useEffect(() => {
     if (authChecked && !session) {
@@ -626,12 +779,13 @@ export function McpDeviceApprovePage() {
         const json = await readJsonSafely<
           Partial<DeviceGrantInfo> & {
             error_description?: string;
+            code?: string;
             error?: string | { message?: string; code?: string };
           }
         >(res);
         if (controller.signal.aborted) return;
         const errorCode =
-          typeof json?.error === "object" && json.error ? json.error.code : undefined;
+          json?.code ?? (typeof json?.error === "object" ? json.error?.code : undefined);
         if (res.status === 401) {
           if (errorCode === "TOTP_REQUIRED") {
             notifyTotpRequired();
@@ -649,16 +803,16 @@ export function McpDeviceApprovePage() {
         }
         if (!res.ok) {
           inspectApiErrorResponse(res.status, json);
-          const fallbackErr =
-            typeof json?.error === "string"
-              ? json.error
-              : json?.error?.message ||
-                json?.error?.code ||
-                `Could not verify device code (HTTP ${res.status}).`;
           setDeviceLookup({
             status: "error",
             code: normalized,
-            message: json?.error_description || fallbackErr,
+            message:
+              errorCode === "FEATURE_DISABLED"
+                ? "featureDisabled"
+                : json?.error === "not_found"
+                  ? "invalidCode"
+                  : "lookupFailed",
+            http: res.status,
           });
           return;
         }
@@ -668,7 +822,8 @@ export function McpDeviceApprovePage() {
           setDeviceLookup({
             status: "error",
             code: normalized,
-            message: `Invalid device info response (HTTP ${res.status}).`,
+            message: "invalidInfo",
+            http: res.status,
           });
           return;
         }
@@ -706,7 +861,7 @@ export function McpDeviceApprovePage() {
         setDeviceLookup({
           status: "error",
           code: normalized,
-          message: "Network error while verifying device code.",
+          message: "networkLookup",
         });
       }
     },
@@ -715,6 +870,8 @@ export function McpDeviceApprovePage() {
 
   useEffect(() => {
     setUserCode(queryUserCode);
+    setError(null);
+    setStatus(null);
   }, [queryUserCode]);
 
   useEffect(() => {
@@ -736,21 +893,22 @@ export function McpDeviceApprovePage() {
     void allItems((after) => listEmployees(session.orgId, after), signal)
       .then((loaded) => {
         if (signal.aborted) return;
-        setEmployees(loaded);
+        const activeEmployees = loaded.filter((employee) => employee.status !== "suspended");
+        setEmployees(activeEmployees);
         setSelectedOption((prev) => {
           if (manualDirtyRef.current || prev === MANUAL_EMPLOYEE_OPTION) {
             return MANUAL_EMPLOYEE_OPTION;
           }
-          if (prev && loaded.some((emp) => emp.id === prev)) {
+          if (prev && activeEmployees.some((emp) => emp.id === prev)) {
             return prev;
           }
-          return loaded[0]?.id ?? MANUAL_EMPLOYEE_OPTION;
+          return activeEmployees.length === 1 ? (activeEmployees[0]?.id ?? "") : "";
         });
         setListStatus("ready");
       })
       .catch((err: unknown) => {
         if (signal.aborted) return;
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && err.status === 401 && err.code !== "TOTP_REQUIRED") {
           void navigate(
             `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
             { replace: true },
@@ -766,16 +924,16 @@ export function McpDeviceApprovePage() {
 
   if (!session) {
     return (
-      <div className="k-mesh-bg relative flex min-h-screen items-center justify-center overflow-x-clip bg-[var(--k-bg)] px-4 py-12">
+      <main className="k-mesh-bg relative flex min-h-screen items-center justify-center overflow-x-clip bg-[var(--k-bg)] px-4 py-12">
         <div
           aria-hidden="true"
           className="k-grid-bg pointer-events-none absolute inset-0 opacity-65"
         />
         <div className="relative z-10 flex items-center gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-6 py-5 text-[13.5px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-card)]">
           <Loader2 className="h-4 w-4 animate-spin text-[var(--k-accent)]" />
-          <span>{authChecked ? "Redirecting to sign in..." : "Checking session..."}</span>
+          <span>{authChecked ? copy.redirecting : copy.checkingSession}</span>
         </div>
-      </div>
+      </main>
     );
   }
 
@@ -787,8 +945,7 @@ export function McpDeviceApprovePage() {
   const useManualInput =
     selectedOption === MANUAL_EMPLOYEE_OPTION ||
     (listStatus !== "loading" && employees.length === 0);
-  const activeSelection = selectedOption || employees[0]?.id || "";
-  const resolvedEmployeeId = (useManualInput ? manualEmployeeId : activeSelection).trim();
+  const resolvedEmployeeId = (useManualInput ? manualEmployeeId : selectedOption).trim();
 
   async function submitDevice(decision: "approve" | "deny") {
     if (!session) {
@@ -798,16 +955,16 @@ export function McpDeviceApprovePage() {
       return;
     }
     if (!normalizedUserCode) {
-      setError("Enter the device code shown by your client.");
+      setError(copy.enterCode);
       return;
     }
     if (decision === "approve") {
       if (!deviceInfo) {
-        setError("Look up and verify the device code before approving.");
+        setError(copy.verifyBeforeApprove);
         return;
       }
       if (!resolvedEmployeeId) {
-        setError("Select an AI employee or enter an employee ID.");
+        setError(copy.selectEmployee);
         return;
       }
     }
@@ -835,9 +992,11 @@ export function McpDeviceApprovePage() {
       const json = await readJsonSafely<{
         status?: string;
         error_description?: string;
+        code?: string;
         error?: string | { message?: string; code?: string };
       }>(res);
-      const errorCode = typeof json?.error === "object" && json.error ? json.error.code : undefined;
+      const errorCode =
+        json?.code ?? (typeof json?.error === "object" ? json.error?.code : undefined);
       if (res.status === 401) {
         if (errorCode === "TOTP_REQUIRED") {
           notifyTotpRequired();
@@ -855,29 +1014,29 @@ export function McpDeviceApprovePage() {
       }
       if (!res.ok) {
         inspectApiErrorResponse(res.status, json);
-        const fallbackErr =
-          typeof json?.error === "string"
-            ? json.error
-            : json?.error?.message ||
-              json?.error?.code ||
-              `Could not process device code (HTTP ${res.status}).`;
-        setError(json?.error_description || fallbackErr);
+        const message =
+          errorCode === "FEATURE_DISABLED"
+            ? copy.featureDisabled
+            : json?.error === "invalid_grant"
+              ? copy.invalidCode
+              : copy.submitFailed;
+        setError(`${message} (HTTP ${res.status})`);
         return;
       }
-      if (!json) {
-        setError(`Unexpected response from server (HTTP ${res.status}).`);
+      if (json?.status !== (decision === "approve" ? "approved" : "denied")) {
+        setError(`${copy.unexpectedResponse} (HTTP ${res.status})`);
         return;
       }
-      setStatus(json.status === "denied" ? "Device request denied." : "Device authorized.");
+      setStatus(decision === "approve" ? "approved" : "denied");
     } catch {
-      setError("Network error while approving device.");
+      setError(copy.networkApprove);
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="k-mesh-bg relative flex min-h-screen flex-col items-center justify-center overflow-x-clip bg-[var(--k-bg)] px-4 py-10">
+    <main className="k-mesh-bg relative flex min-h-screen flex-col items-center justify-center bg-[var(--k-bg)] px-4 pt-16 pb-10">
       <div
         aria-hidden="true"
         className="k-grid-bg pointer-events-none absolute inset-0 opacity-70"
@@ -886,7 +1045,7 @@ export function McpDeviceApprovePage() {
       <div className="relative z-10 w-full max-w-[460px] space-y-5">
         <div className="flex items-center justify-between gap-3 px-1">
           <KumiroWordmark size={26} />
-          <Badge tone="violet">Device Grant</Badge>
+          <Badge tone="violet">{copy.badge}</Badge>
         </div>
 
         <div className="overflow-hidden rounded-[24px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-modal)]">
@@ -902,22 +1061,23 @@ export function McpDeviceApprovePage() {
               </span>
               <div>
                 <h1 className="text-[20px] leading-tight font-semibold tracking-[-0.025em] text-[var(--k-text)]">
-                  Authorize MCP Device
+                  {copy.title}
                 </h1>
                 <p className="mt-1 text-[13px] leading-relaxed text-[var(--k-text-secondary)]">
-                  Enter the code displayed by your CLI or headless agent.
+                  {copy.subtitle}
                 </p>
               </div>
             </div>
 
             <div className="mt-5 space-y-3.5">
               <div className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                <label htmlFor="device-user-code">User Code</label>
+                <label htmlFor="device-user-code">{copy.userCode}</label>
                 <div className="mt-1.5 flex items-center gap-2">
-                  <span className="relative block flex-1">
+                  <span className="relative block min-w-0 flex-1">
                     <KeyRound className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-accent)]" />
                     <input
                       id="device-user-code"
+                      disabled={busy}
                       value={userCode}
                       onChange={(e) => {
                         const next = e.target.value;
@@ -936,8 +1096,8 @@ export function McpDeviceApprovePage() {
                           void fetchDeviceInfo(userCode);
                         }
                       }}
-                      placeholder="ABCD-1234"
-                      className="min-h-[46px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2 pr-3.5 pl-10 font-mono text-[15px] font-semibold tracking-wider text-[var(--k-text)] uppercase outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
+                      placeholder={copy.placeholder}
+                      className="min-h-[46px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2 pr-3.5 pl-10 font-mono text-[16px] font-semibold tracking-wider text-[var(--k-text)] uppercase outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)] md:text-[14px]"
                     />
                   </span>
                   <button
@@ -946,7 +1106,7 @@ export function McpDeviceApprovePage() {
                     onClick={() => void fetchDeviceInfo(userCode)}
                     className="min-h-[46px] shrink-0 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-accent-border)] hover:text-[var(--k-accent)] disabled:opacity-50"
                   >
-                    {deviceLookup.status === "loading" ? "Checking..." : "Look up"}
+                    {deviceLookup.status === "loading" ? copy.checking : copy.lookup}
                   </button>
                 </div>
               </div>
@@ -957,7 +1117,7 @@ export function McpDeviceApprovePage() {
                   className="flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-text-secondary)]"
                 >
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--k-accent)]" />
-                  <span>Looking up device request…</span>
+                  <span>{copy.lookupStatus}</span>
                 </p>
               )}
 
@@ -968,7 +1128,10 @@ export function McpDeviceApprovePage() {
                   className="flex items-start gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
                 >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{deviceLookup.message}</span>
+                  <span>
+                    {copy[deviceLookup.message]}
+                    {deviceLookup.http && ` (HTTP ${deviceLookup.http})`}
+                  </span>
                 </div>
               )}
 
@@ -979,15 +1142,15 @@ export function McpDeviceApprovePage() {
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[var(--k-text-secondary)]">
-                      Client:{" "}
+                      {copy.client}:{" "}
                       <strong
                         translate="no"
-                        className="notranslate font-semibold text-[var(--k-text)]"
+                        className="notranslate wrap-anywhere font-semibold text-[var(--k-text)]"
                       >
                         {deviceInfo.client_name}
                       </strong>
                     </span>
-                    <Badge tone="success">Verified</Badge>
+                    <Badge tone="success">{copy.verified}</Badge>
                   </div>
 
                   {deviceInfo.target_room_id && (
@@ -1000,24 +1163,35 @@ export function McpDeviceApprovePage() {
                           size={16}
                           className="shrink-0 text-[var(--k-accent)]"
                         />
-                        <span className="truncate font-medium text-[var(--k-text)]">
-                          Target room:{" "}
+                        <span className="wrap-anywhere font-medium text-[var(--k-text)]">
+                          {copy.targetRoom}:{" "}
                           <strong
                             translate="no"
                             className="notranslate font-semibold text-[var(--k-accent)]"
                           >
-                            {deviceInfo.target_room_name || deviceInfo.target_room_id}
+                            {deviceInfo.target_room_name
+                              ? `#${deviceInfo.target_room_name}`
+                              : deviceInfo.target_room_id}
                           </strong>
                         </span>
                       </div>
-                      <Badge tone="accent">Auto-join</Badge>
+                      <Badge tone="accent">{copy.autoJoin}</Badge>
+                    </div>
+                  )}
+
+                  {Number.isFinite(Date.parse(deviceInfo.expires_at)) && (
+                    <div className="text-[var(--k-text-muted)]">
+                      {copy.expires}:{" "}
+                      <time dateTime={deviceInfo.expires_at}>
+                        {new Date(deviceInfo.expires_at).toLocaleString(locale)}
+                      </time>
                     </div>
                   )}
 
                   <div className="border-t border-[var(--k-border)] pt-2.5">
                     <div className="mb-1.5 flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-[var(--k-text-muted)]">
                       <ProtocolMcpIcon size={13} className="text-[var(--k-accent)]" />
-                      <span>Requested Scopes</span>
+                      <span>{copy.scopes}</span>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       {deviceInfo.scopes.length > 0 ? (
@@ -1029,7 +1203,7 @@ export function McpDeviceApprovePage() {
                           </Badge>
                         ))
                       ) : (
-                        <span className="text-[var(--k-text-secondary)]">No scopes requested</span>
+                        <span className="text-[var(--k-text-secondary)]">{copy.noScopes}</span>
                       )}
                     </div>
                   </div>
@@ -1042,7 +1216,7 @@ export function McpDeviceApprovePage() {
                   className="flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-3 text-[13px] text-[var(--k-text-secondary)]"
                 >
                   <Loader2 className="h-4 w-4 animate-spin text-[var(--k-accent)]" />
-                  <span>Loading AI employees…</span>
+                  <span>{copy.loadingEmployees}</span>
                 </p>
               )}
 
@@ -1052,40 +1226,43 @@ export function McpDeviceApprovePage() {
                   data-testid="device-no-employees-hint"
                   className="rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-[var(--k-warning)]"
                 >
-                  No AI employees found in this workspace yet.{" "}
+                  {copy.noEmployees}{" "}
                   <Link to={`${CONSOLE_URL}/agents`} className="font-semibold underline">
-                    Create an agent
+                    {copy.createAgent}
                   </Link>{" "}
-                  first, or enter an existing employee ID below.
+                  {copy.enterExisting}
                 </p>
               )}
 
               {employees.length > 0 && (
                 <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                  AI Employee
+                  {copy.employee}
                   <select
-                    aria-label="AI Employee"
-                    value={selectedOption || employees[0]!.id}
+                    aria-label={copy.employee}
+                    value={selectedOption}
                     onChange={(e) => {
                       const next = e.target.value;
                       setSelectedOption(next);
                       manualDirtyRef.current = next === MANUAL_EMPLOYEE_OPTION;
                     }}
-                    className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
+                    className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[16px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)] md:text-[13px]"
                   >
+                    <option value="" disabled>
+                      {copy.chooseAgent}
+                    </option>
                     {employees.map((emp) => (
                       <option key={emp.id} value={emp.id} translate="no" className="notranslate">
                         {emp.display_name} ({emp.id})
                       </option>
                     ))}
-                    <option value={MANUAL_EMPLOYEE_OPTION}>Enter ID manually</option>
+                    <option value={MANUAL_EMPLOYEE_OPTION}>{copy.manual}</option>
                   </select>
                 </label>
               )}
 
               {useManualInput && (
                 <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                  Employee ID
+                  {copy.employeeId}
                   <input
                     value={manualEmployeeId}
                     onChange={(e) => {
@@ -1094,7 +1271,7 @@ export function McpDeviceApprovePage() {
                       setManualEmployeeId(e.target.value);
                     }}
                     placeholder="emp_..."
-                    className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
+                    className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[16px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)] md:text-[13px]"
                   />
                 </label>
               )}
@@ -1104,13 +1281,13 @@ export function McpDeviceApprovePage() {
                   role="status"
                   className="flex items-center justify-between gap-2 text-[12px] text-[var(--k-text-muted)]"
                 >
-                  <span>Could not load workspace agents. Enter an employee ID manually.</span>
+                  <span>{copy.loadFailed}</span>
                   <button
                     type="button"
                     onClick={() => retry((n) => n + 1)}
                     className="shrink-0 font-semibold text-[var(--k-accent)] underline"
                   >
-                    Retry
+                    {copy.retry}
                   </button>
                 </p>
               )}
@@ -1131,7 +1308,7 @@ export function McpDeviceApprovePage() {
                 className="mt-4 flex items-center gap-2 rounded-xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--k-success)]"
               >
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>{status}</span>
+                <span>{status === "approved" ? copy.authorized : copy.denied}</span>
               </div>
             )}
           </div>
@@ -1143,7 +1320,7 @@ export function McpDeviceApprovePage() {
               onClick={() => void submitDevice("deny")}
               className="min-h-[42px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-danger-border)] hover:text-[var(--k-danger)] disabled:opacity-50"
             >
-              Deny
+              {copy.deny}
             </button>
             <button
               type="button"
@@ -1151,11 +1328,11 @@ export function McpDeviceApprovePage() {
               onClick={() => void submitDevice("approve")}
               className="min-h-[42px] rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
             >
-              Allow
+              {busy ? copy.authorizing : copy.allow}
             </button>
           </div>
         </div>
       </div>
-    </div>
+    </main>
   );
 }

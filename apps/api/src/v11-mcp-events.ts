@@ -106,13 +106,13 @@ function randomChallengeBase64Url(byteLength = 32): string {
 async function readBoundedResponseText(
   res: Response,
   maxBytes: number,
-  timeoutMs = CHALLENGE_TIMEOUT_MS,
+  deadline: number,
 ): Promise<string | null> {
   const declaredRaw = res.headers.get("content-length");
   if (declaredRaw !== null && declaredRaw.trim() !== "") {
     const declared = Number(declaredRaw);
     if (!Number.isFinite(declared) || declared < 0 || declared > maxBytes) {
-      await res.body?.cancel().catch(() => {});
+      void res.body?.cancel().catch(() => {});
       return null;
     }
   }
@@ -122,33 +122,31 @@ async function readBoundedResponseText(
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  const timeoutMarker = Symbol("timeout");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now()));
+  });
   try {
     while (true) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const result = (await Promise.race([
-        reader.read(),
-        new Promise<typeof timeoutMarker>((resolve) => {
-          timer = setTimeout(() => resolve(timeoutMarker), timeoutMs);
-        }),
-      ])) as ReadableStreamReadResult<Uint8Array> | typeof timeoutMarker;
-      if (timer !== undefined) clearTimeout(timer);
-      if (result === timeoutMarker) {
-        await reader.cancel().catch(() => {});
+      const result = await Promise.race([reader.read(), timeout]);
+      if (!result || Date.now() >= deadline) {
+        void reader.cancel().catch(() => {});
         return null;
       }
       const { value, done } = result;
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         return null;
       }
       chunks.push(value);
     }
   } catch {
-    await reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
     return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -187,7 +185,7 @@ function clampTtlSeconds(raw: number | undefined): number | null {
   return Math.min(MAX_TTL_SECONDS, Math.max(MIN_TTL_SECONDS, Math.floor(raw)));
 }
 
-function parseSubscriptionEvents(raw: string): string[] {
+export function parseSubscriptionEvents(raw: string): string[] {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -313,6 +311,7 @@ export async function subscribeMcpEvents(
 
   const challenge = randomChallengeBase64Url(32);
   const pinnedFetcher = createIpPinnedFetch(fetcher, pinned.hostname, pinned.pinnedIps, dnsFetcher);
+  const deadline = Date.now() + CHALLENGE_TIMEOUT_MS;
   let res: Response;
   try {
     res = await fetchWithTimeout(
@@ -340,7 +339,7 @@ export async function subscribeMcpEvents(
   }
 
   if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel().catch(() => {});
+    void res.body?.cancel().catch(() => {});
     return {
       ok: false,
       status: 400,
@@ -349,7 +348,7 @@ export async function subscribeMcpEvents(
     };
   }
   if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
+    void res.body?.cancel().catch(() => {});
     return {
       ok: false,
       status: 400,
@@ -358,17 +357,13 @@ export async function subscribeMcpEvents(
     };
   }
 
-  const responseText = await readBoundedResponseText(
-    res,
-    MAX_CHALLENGE_RESPONSE_BYTES,
-    CHALLENGE_TIMEOUT_MS,
-  );
+  const responseText = await readBoundedResponseText(res, MAX_CHALLENGE_RESPONSE_BYTES, deadline);
   if (responseText === null) {
     return {
       ok: false,
       status: 400,
       code: "CHALLENGE_FAILED",
-      message: "Callback verification response exceeded 4096 bytes.",
+      message: "Callback verification response exceeded its deadline or size limit.",
     };
   }
 

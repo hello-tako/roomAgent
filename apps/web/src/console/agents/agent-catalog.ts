@@ -2,6 +2,7 @@ import type { AgentKind, RunnerProvider } from "../../api/agents";
 import {
   AGENT_BRANDS,
   formatMcpJoinInstruction,
+  mcpUrlForJoinCode,
   type AgentBrandId,
   type CatalogAgentIconId,
 } from "../../shared/agent-logos";
@@ -40,6 +41,7 @@ export function pick(value: Localized, locale: Locale): string {
 export const API_BASE = BRAND_URLS.API_URL.replace(/\/+$/, "");
 export const SKILL_URL = `${API_BASE}/skill.md`;
 export const OPENAPI_URL = `${API_BASE}/v1/openapi.json`;
+export const LEGACY_MCP_URL = `${MCP_URL}${MCP_URL.includes("?") ? "&" : "?"}mode=join_code`;
 export const ROOM_EMAIL_HINT = ["<room-alias>", "rooms.kumiro.dev"].join("@");
 export const HARK_CUSTOM_SCOPES = [
   "room.read",
@@ -421,18 +423,18 @@ export function buildMethodPayload(
     case "pairing":
       return /^KMR-[A-Z0-9-]{4,}$/i.test(code)
         ? `Read ${SKILL_URL} and connect to my Kumiro room${room} using one-time invite code ${code}.\nDo not ask me to paste a permanent secret or password.`
-        : `Connect to my Kumiro room${room} via MCP (${MCP_URL}) using one-time join code ${code}.\nDo not ask me to paste a permanent secret or password.`;
+        : `Connect to my Kumiro room${room} via MCP (${LEGACY_MCP_URL}) using one-time join code ${code}.\nDo not ask me to paste a permanent secret or password.`;
     case "mcp_remote":
-      return `MCP URL: ${MCP_URL}\n${formatMcpJoinInstruction(code)}`;
+      return `MCP URL: ${mcpUrlForJoinCode(code)}\n${formatMcpJoinInstruction(code)}`;
     case "mcp_cli":
     case "mcp_toml":
       return entry.brandId
         ? AGENT_BRANDS[entry.brandId].mcpSnippet(code)
-        : `${MCP_URL}\n${formatMcpJoinInstruction(code)}`;
+        : `${mcpUrlForJoinCode(code)}\n${formatMcpJoinInstruction(code)}`;
     case "mcp_json":
       return entry.brandId
-        ? AGENT_BRANDS[entry.brandId].mcpSnippetConfig()
-        : JSON.stringify({ mcpServers: { kumiro: { url: MCP_URL } } }, null, 2);
+        ? AGENT_BRANDS[entry.brandId].mcpSnippetConfig(code)
+        : JSON.stringify({ mcpServers: { kumiro: { url: mcpUrlForJoinCode(code) } } }, null, 2);
     case "email":
       return `Room email: ${ROOM_EMAIL_HINT}\nAllowlist your agent sender address in workspace settings, then reply in thread.`;
     case "webhook_a2a":
@@ -491,8 +493,11 @@ export const CONNECT_COPY = {
   switchPersonal: "Go to Personal Agents||Sang tab Trợ lý cá nhân||パーソナルエージェントへ",
   unavailableTitle:
     "This connection method is not enabled yet||Phương thức kết nối này chưa được bật||この接続方法は現在利用できません",
+  roomRequiredTitle: "Target room required||Cần chọn phòng đích||接続先ルームが必要です",
   unavailableBody:
     "Your workspace does not have this endpoint active right now. Switch to another connection method to keep going.||Workspace của bạn hiện chưa kích hoạt điểm kết nối này. Hãy chuyển sang phương thức khác để tiếp tục.||現在このワークスペースではこの接続先が有効になっていません。別の接続方法に切り替えてください。",
+  roomRequired:
+    "Choose a target room before creating a pairing invite.||Hãy chọn phòng đích trước khi tạo lời mời ghép nối.||ペアリング招待を作成する前に接続先ルームを選択してください。",
   tryAnother: "Try another method||Chọn cách khác||別の方法を試す",
   recommended: "Recommended||Khuyên dùng||推奨",
   byokKeyNote:

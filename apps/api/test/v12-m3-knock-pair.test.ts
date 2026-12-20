@@ -1,7 +1,7 @@
 import { createId, sha256Hex } from "@ai-company/domain";
 import { env, exports } from "cloudflare:workers";
 import { Hono } from "hono";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveGatewayPrincipal } from "../src/gateway-auth";
 import { COOKIE_SESSION_NAME, CSRF_COOKIE_NAME } from "../src/http-principal";
 import { registerV11KnockPairRoutes } from "../src/v11-knock-pair";
@@ -24,6 +24,8 @@ function buildTestApp(): Hono<ApiVars> {
 }
 
 const app = buildTestApp();
+
+afterEach(() => vi.restoreAllMocks());
 
 function syntheticKek(tag = "default"): string {
   return ["test", "kms", "kek", tag, "0123456789abcdef"].join("-");
@@ -642,6 +644,13 @@ describe("V11 Knock & Pair (PKCE S256)", () => {
         "room.message.send",
       );
       expect(principal.decision).toBe("ALLOW");
+      const wrongRoom = await req(`/orgs/${org.id}/rooms/${createId("room")}/pair-claims`, {
+        headers: { authorization: `Bearer ${pickup.token}` },
+      });
+      expect(wrongRoom.status).toBe(403);
+      expect(await wrongRoom.json()).toMatchObject({
+        error: { code: "TOKEN_ROOM_SCOPE_MISMATCH" },
+      });
       const tokRow = await env.DB.prepare(
         `SELECT room_id, created_by_user_id FROM gateway_tokens WHERE token_hash = ?`,
       )
@@ -673,6 +682,147 @@ describe("V11 Knock & Pair (PKCE S256)", () => {
       memberWs.ws.close();
       empWs.ws.close();
     }
+  });
+
+  it("grants only the last available agent seat across concurrent approvals", async () => {
+    const { store, org, room, ownerAuth } = await setupRoom("kp-last-seat");
+    await hire(store, org.id, "Existing A");
+    await hire(store, org.id, "Existing B");
+    const base = `/orgs/${org.id}/rooms/${room.id}`;
+    const invite = await req(`${base}/invites`, {
+      method: "POST",
+      headers: ownerAuth.headers,
+      body: JSON.stringify({ max_uses: 2 }),
+    });
+    const { code } = await invite.json<{ code: string }>();
+    const ids: string[] = [];
+    for (const name of ["A", "B"]) {
+      const claim = await req("/v1/pair/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          code,
+          display_name: `Guest ${name}`,
+          agent_kind: "custom",
+          code_challenge: (await makePkcePair()).challenge,
+        }),
+      });
+      expect(claim.status).toBe(201);
+      ids.push((await claim.json<{ claim_id: string }>()).claim_id);
+    }
+    const bindings = makeEnv({ BILLING_ENABLED: "1" });
+    const results = await Promise.all(
+      ids.map((id) =>
+        req(
+          `${base}/pair-claims/${id}/approve`,
+          { method: "POST", headers: ownerAuth.headers, body: "{}" },
+          bindings,
+        ),
+      ),
+    );
+    expect(results.map((r) => r.status).sort()).toEqual([200, 402]);
+    const guests = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM employees WHERE org_id = ? AND is_guest = 1",
+    )
+      .bind(org.id)
+      .first<number>("n");
+    expect(guests).toBe(1);
+  });
+
+  it("recovers approval after a reserved guest employee survives a crash", async () => {
+    const { store, org, room, ownerAuth } = await setupRoom("kp-reservation-retry");
+    const base = `/orgs/${org.id}/rooms/${room.id}`;
+    const invite = await req(`${base}/invites`, {
+      method: "POST",
+      headers: ownerAuth.headers,
+      body: JSON.stringify({ max_uses: 2 }),
+    });
+    const { code } = await invite.json<{ code: string }>();
+
+    const reserved = await hire(store, org.id, "Recovered guest");
+    await env.DB.prepare(
+      `UPDATE employees SET is_guest = 1, moderation_mode = 'approve_before_post',
+         agent_kind = 'custom', client_kind = 'custom' WHERE org_id = ? AND id = ?`,
+    )
+      .bind(org.id, reserved.id)
+      .run();
+    const firstPkce = await makePkcePair();
+    const firstClaim = await req("/v1/pair/claim", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        code,
+        display_name: "Recovered guest",
+        agent_kind: "custom",
+        code_challenge: firstPkce.challenge,
+      }),
+    });
+    expect(firstClaim.status).toBe(201);
+    const firstClaimId = (await firstClaim.json<{ claim_id: string }>()).claim_id;
+    await env.DB.prepare(`UPDATE v11_pair_claims SET approved_employee_id = ? WHERE id = ?`)
+      .bind(reserved.id, firstClaimId)
+      .run();
+
+    // The pending guest already occupies the third and last Free seat.
+    await hire(store, org.id, "Cap Agent 2");
+    await hire(store, org.id, "Cap Agent 3");
+    const decision = { display_name: "Renamed guest", moderation_mode: "read_only" };
+    const billing = makeEnv({ BILLING_ENABLED: "1" });
+    const recovered = await req(
+      `${base}/pair-claims/${firstClaimId}/approve`,
+      { method: "POST", headers: ownerAuth.headers, body: JSON.stringify(decision) },
+      billing,
+    );
+    expect(recovered.status).toBe(200);
+    expect(await recovered.json()).toMatchObject({
+      employee_id: reserved.id,
+      status: "approved",
+      moderation_mode: "read_only",
+    });
+    const guest = await env.DB.prepare(
+      `SELECT display_name, moderation_mode FROM employees WHERE org_id = ? AND id = ?`,
+    )
+      .bind(org.id, reserved.id)
+      .first();
+    expect(guest).toEqual(decision);
+    const count = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM employees WHERE org_id = ? AND status = 'active'`,
+    )
+      .bind(org.id)
+      .first<number>("n");
+    expect(count).toBe(3);
+
+    const missingPkce = await makePkcePair();
+    const missingClaim = await req("/v1/pair/claim", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        code,
+        display_name: "Missing reservation",
+        agent_kind: "custom",
+        code_challenge: missingPkce.challenge,
+      }),
+    });
+    expect(missingClaim.status).toBe(201);
+    const missingClaimId = (await missingClaim.json<{ claim_id: string }>()).claim_id;
+    const missingEmployeeId = "emp_missing_retry";
+    await env.DB.prepare(`UPDATE v11_pair_claims SET approved_employee_id = ? WHERE id = ?`)
+      .bind(missingEmployeeId, missingClaimId)
+      .run();
+    const denied = await req(
+      `${base}/pair-claims/${missingClaimId}/approve`,
+      { method: "POST", headers: ownerAuth.headers, body: "{}" },
+      billing,
+    );
+    expect(denied.status).toBe(402);
+    const reseeded = await req(`${base}/pair-claims/${missingClaimId}/approve`, {
+      method: "POST",
+      headers: ownerAuth.headers,
+      body: "{}",
+    });
+    expect(reseeded.status).toBe(200);
+    const reseededBody = (await reseeded.json()) as { employee_id: string };
+    expect(reseededBody.employee_id).not.toBe(missingEmployeeId);
   });
 
   it("handles concurrent pair/status pickup race so exactly one returns 200 and one 410", async () => {
@@ -841,6 +991,16 @@ describe("V11 Knock & Pair (PKCE S256)", () => {
     );
 
     // read_only strips write scopes and expired pickup window clears ciphertext -> 410 PAIR_EXPIRED.
+    const noScope = await req(
+      `/orgs/${org.id}/rooms/${room.id}/pair-claims/${cKms.claim_id}/approve`,
+      {
+        method: "POST",
+        headers: ownerAuth.headers,
+        body: JSON.stringify({ moderation_mode: "read_only", scopes: ["task.update"] }),
+      },
+    );
+    expect(noScope.status).toBe(403);
+    expect(await noScope.json()).toMatchObject({ error: { code: "NO_SCOPE" } });
     const roRes = await req(
       `/orgs/${org.id}/rooms/${room.id}/pair-claims/${cKms.claim_id}/approve`,
       {
@@ -848,7 +1008,13 @@ describe("V11 Knock & Pair (PKCE S256)", () => {
         headers: ownerAuth.headers,
         body: JSON.stringify({
           moderation_mode: "read_only",
-          scopes: ["room.read", "room.message.send", "task.update", "task.read"],
+          scopes: [
+            "room.read",
+            "room.memory.read",
+            "room.message.send",
+            "task.update",
+            "task.read",
+          ],
         }),
       },
     );
@@ -858,6 +1024,28 @@ describe("V11 Knock & Pair (PKCE S256)", () => {
       .bind(roBody.employee_id)
       .first<{ scopes_json: string }>();
     expect(JSON.parse(roTok!.scopes_json)).toEqual(["room.read", "task.read"]);
+
+    // A transient KMS failure must not burn the one-time pickup token.
+    const pickupKmsFail = await req(
+      "/v1/pair/status",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ claim_id: cKms.claim_id, code_verifier: pkce.verifier }),
+      },
+      noKmsEnv,
+    );
+    expect(pickupKmsFail.status).toBe(503);
+    expect(((await pickupKmsFail.json()) as { error: { code: string } }).error.code).toBe(
+      "KMS_UNAVAILABLE",
+    );
+    const retryablePickup = await env.DB.prepare(
+      `SELECT status, issued_token_enc FROM v11_pair_claims WHERE id = ?`,
+    )
+      .bind(cKms.claim_id)
+      .first<{ status: string; issued_token_enc: string | null }>();
+    expect(retryablePickup?.status).toBe("approved");
+    expect(retryablePickup?.issued_token_enc).toMatch(/^enc:v2:/);
 
     // Move issued_at past 120s window.
     await env.DB.prepare(`UPDATE v11_pair_claims SET issued_at = ? WHERE id = ?`)
@@ -906,6 +1094,8 @@ describe("V11 Knock & Pair (PKCE S256)", () => {
   });
 
   it("enforces rate limits on invites (20/hr/org), claim (10/min/IP & 20/hr/invite), and status (30/min/IP)", async () => {
+    // Keep fixed-window assertions deterministic when the suite crosses a UTC minute boundary.
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-20T00:00:30.000Z"));
     const { org, room, ownerAuth } = await setupRoom("kp-rl");
     let lastCode = "";
     for (let i = 0; i < 20; i += 1) {

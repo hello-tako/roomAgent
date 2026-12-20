@@ -9,141 +9,141 @@
       "filename": "w6-design-system-375.png",
       "viewport": 375,
       "route": "/app/design-system",
-      "size_bytes": 67084,
-      "sha256": "9d8c78385f4300610e46e3ac1284a6e0c284b864002aaf27d069232b61c4db78"
+      "size_bytes": 86082,
+      "sha256": "94bc78e016a4213a90b7311eeabd25d7554931991750c5929c7a3caa8cd0a7a3"
     },
     {
       "filename": "w6-hub-375.png",
       "viewport": 375,
       "route": "/app/hub",
-      "size_bytes": 44189,
-      "sha256": "88386f73832c7de84bd1932bb2940512c411b9ceb53ac851b615c8fffb99996c"
+      "size_bytes": 86082,
+      "sha256": "94bc78e016a4213a90b7311eeabd25d7554931991750c5929c7a3caa8cd0a7a3"
     },
     {
       "filename": "w6-onboarding-v2-375.png",
       "viewport": 375,
       "route": "/app/onboarding-v2",
-      "size_bytes": 52574,
-      "sha256": "7d3ecaf80d0a3c05b37120f7201a5a7672740e7ecae764065ccc2d99adf355b6"
+      "size_bytes": 77185,
+      "sha256": "b3f47960247e5f5629e58498298f79e1ab67f3685f354703413971ccd7cce209"
     },
     {
       "filename": "w6-persona-creator-375.png",
       "viewport": 375,
       "route": "/for/creator",
-      "size_bytes": 50108,
-      "sha256": "bad650ddfd71d69d1eba75ebef0dd91549912f46c045c9ebf97075a7cd45a8df"
+      "size_bytes": 112810,
+      "sha256": "19e8611f7427ffdbe455d9310cdb6de37fbaa8e80692ab87f7139f90e942acc7"
     },
     {
       "filename": "w6-persona-dev-375.png",
       "viewport": 375,
       "route": "/for/dev",
-      "size_bytes": 49630,
-      "sha256": "78386bed0646a45611f679adbd0ba93e3344fa25e44417ab7311075b4b251af9"
+      "size_bytes": 107538,
+      "sha256": "97990d20354b711f1062c8b3171fe83e0dea2596dd6d91cf65476cee2c639618"
     },
     {
       "filename": "w6-design-system-390.png",
       "viewport": 390,
       "route": "/app/design-system",
-      "size_bytes": 67273,
-      "sha256": "d41c878f48e49a8b7a1a79a5b0631605482f11e4cdaddcde65eab30f9f33be4b"
+      "size_bytes": 85181,
+      "sha256": "ddbbf86e55474f7fb1238530ce98c35f74d45edcfc6a3f3163f691e33495d16b"
     },
     {
       "filename": "w6-hub-390.png",
       "viewport": 390,
       "route": "/app/hub",
-      "size_bytes": 44807,
-      "sha256": "fe943b7c601b80f9877dd92f02b17af6775e9bc2410b9a58c629c614e564643f"
+      "size_bytes": 85181,
+      "sha256": "ddbbf86e55474f7fb1238530ce98c35f74d45edcfc6a3f3163f691e33495d16b"
     },
     {
       "filename": "w6-onboarding-v2-390.png",
       "viewport": 390,
       "route": "/app/onboarding-v2",
-      "size_bytes": 53677,
-      "sha256": "2e2e357672c9be6d8ac948cf36157800969a643d69f9f6ba822c8084746aa898"
+      "size_bytes": 78245,
+      "sha256": "fef9f5b575f0d00716b28ceeb31669d54d85ce8d2a31db83fa0eb1cd2e72195b"
     },
     {
       "filename": "w6-persona-creator-390.png",
       "viewport": 390,
       "route": "/for/creator",
-      "size_bytes": 50278,
-      "sha256": "9a230b7be039d1334d58aca51ab7f07bdbae2fc57221b7763b51f300cd528ce1"
+      "size_bytes": 114848,
+      "sha256": "6f350a1e3ae71e280706342af189cad126183d4672c548892532016b0d0fbe5b"
     },
     {
       "filename": "w6-persona-dev-390.png",
       "viewport": 390,
       "route": "/for/dev",
-      "size_bytes": 49834,
-      "sha256": "f8915ae12559736580fc842ef21ff9430388a03f47db0183e495c4657d4fcf39"
+      "size_bytes": 107042,
+      "sha256": "4e60636aa245eaeeff9046022348ddd51b968541d9ed1818857157eab143fb21"
     },
     {
       "filename": "w6-design-system-430.png",
       "viewport": 430,
       "route": "/app/design-system",
-      "size_bytes": 70641,
-      "sha256": "653c37a393227df1cb5d6942f9c8e6df039fc9a20d55e0774b4d9bf5b0d8dce4"
+      "size_bytes": 87851,
+      "sha256": "0c8e41e5f9457d5ea37004159945ea4d58cbff52b5083b07a66a72b5c3c698aa"
     },
     {
       "filename": "w6-hub-430.png",
       "viewport": 430,
       "route": "/app/hub",
-      "size_bytes": 45001,
-      "sha256": "ba40af3fb20405ab14efc2c0a83ee27ff6fd1f28024588af0a68391ab1498d84"
+      "size_bytes": 87851,
+      "sha256": "0c8e41e5f9457d5ea37004159945ea4d58cbff52b5083b07a66a72b5c3c698aa"
     },
     {
       "filename": "w6-onboarding-v2-430.png",
       "viewport": 430,
       "route": "/app/onboarding-v2",
-      "size_bytes": 55056,
-      "sha256": "98b354b334d6bd08818367ef9007f67c6389a6584deaa4289000007096b6bfba"
+      "size_bytes": 80140,
+      "sha256": "7feff0f0341d8e22485bd3f6c3c877eb89462b3695543a80aef01c5a0b5f3720"
     },
     {
       "filename": "w6-persona-creator-430.png",
       "viewport": 430,
       "route": "/for/creator",
-      "size_bytes": 56045,
-      "sha256": "f708ef1ee33510e66aceaf682481e33992ea6cb1970ad6fdac15a6481ac82587"
+      "size_bytes": 107896,
+      "sha256": "ae33c7812776d445c9bb30522dc056fe00cff36a28b70f012c1f40b0a2ed13ce"
     },
     {
       "filename": "w6-persona-dev-430.png",
       "viewport": 430,
       "route": "/for/dev",
-      "size_bytes": 50080,
-      "sha256": "e5e5dd52742aa99b6a00eeb2f33ff37f31885053af715f8799d398e87e319c9d"
+      "size_bytes": 115857,
+      "sha256": "7815d01ddeebf7a3cdc01186830ea109c1e34d55c005252f7b900306e1155c0e"
     },
     {
       "filename": "w6-design-system-768.png",
       "viewport": 768,
       "route": "/app/design-system",
-      "size_bytes": 98595,
-      "sha256": "c4eb3b9a8752a4026a98e1cd14a9f1278a3d610a7bcb22c3fcad0592079fdea5"
+      "size_bytes": 108908,
+      "sha256": "a7f200949b816d406d66f0c183b50c9bd1200ad4968cd09edc7ae4c9177b4868"
     },
     {
       "filename": "w6-hub-768.png",
       "viewport": 768,
       "route": "/app/hub",
-      "size_bytes": 73342,
-      "sha256": "da5ff2f30b4a8b4c667381c137e280e3d519c352c999bd811465c421bdf38ea2"
+      "size_bytes": 108908,
+      "sha256": "a7f200949b816d406d66f0c183b50c9bd1200ad4968cd09edc7ae4c9177b4868"
     },
     {
       "filename": "w6-onboarding-v2-768.png",
       "viewport": 768,
       "route": "/app/onboarding-v2",
-      "size_bytes": 57066,
-      "sha256": "a1dd1ab091dbc5941059a024414de03316e6ba0a190425f11fb8533667634710"
+      "size_bytes": 101651,
+      "sha256": "7ba32de21a558c7d02ef3ca01b2faba66e2bbf454f2adba390afd8ce202b353c"
     },
     {
       "filename": "w6-persona-creator-768.png",
       "viewport": 768,
       "route": "/for/creator",
-      "size_bytes": 89187,
-      "sha256": "0211cd664ed096ebcdba1b1999b523cb72c1747a5f937ebbf23a0d4a4eb42e4e"
+      "size_bytes": 180583,
+      "sha256": "b0543cb282cc322040fa6d018240b7334ed69c4b5fcb2f4b9365489c15c14b03"
     },
     {
       "filename": "w6-persona-dev-768.png",
       "viewport": 768,
       "route": "/for/dev",
-      "size_bytes": 90036,
-      "sha256": "d6fa301af42e83a54a6da4f780ca18d2962661870fc1af64c4a87ecf845cb21f"
+      "size_bytes": 180909,
+      "sha256": "359955330cab87aa3b932e3ebfd2f0a0a5f2d031c93fc714399e07305dbfac76"
     },
     {
       "filename": "w6-design-system-1280.png",
@@ -156,29 +156,29 @@
       "filename": "w6-hub-1280.png",
       "viewport": 1280,
       "route": "/app/hub",
-      "size_bytes": 123185,
-      "sha256": "a378cabb0a7ec3ac9c247dd11907661251909e607433bda9c1a1bf74422fddc5"
+      "size_bytes": 126325,
+      "sha256": "b251a445d2790e79efe8e98f609ac8b4c8e111c2d5aa2fb58d7403676b48d961"
     },
     {
       "filename": "w6-onboarding-v2-1280.png",
       "viewport": 1280,
       "route": "/app/onboarding-v2",
-      "size_bytes": 92900,
-      "sha256": "d5c1599e5c05fe5e5f5082420e891b8a9281dfb700cf70204898825af5dc883f"
+      "size_bytes": 137015,
+      "sha256": "ee692930e7342401062bf93bbb205dbd207030e988e0255930cce031c4045e4a"
     },
     {
       "filename": "w6-persona-creator-1280.png",
       "viewport": 1280,
       "route": "/for/creator",
-      "size_bytes": 92346,
-      "sha256": "938f64d88e41be85288bd2c64e11d912463d340ce8ad445df9943c04529f2f50"
+      "size_bytes": 208937,
+      "sha256": "ba367f0b37f51676cdf59780119590163f6739eaf7046a093ba2201579a68014"
     },
     {
       "filename": "w6-persona-dev-1280.png",
       "viewport": 1280,
       "route": "/for/dev",
-      "size_bytes": 94092,
-      "sha256": "08851403e594098be4eab5a61ea7466cbe8e38892b61cf382d700eaa408a2c36"
+      "size_bytes": 213081,
+      "sha256": "c90abb17697c34b078276bd69305fa5308d94d86067186d082768b30c9aaeb16"
     }
   ]
 }

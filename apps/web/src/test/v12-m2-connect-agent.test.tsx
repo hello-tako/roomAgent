@@ -237,6 +237,51 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
     expect(hasId(host.container, "connect-agent-backdrop")).toBe(false);
   });
 
+  it("invalidates pending BYOK saves on preset change and modal close", async () => {
+    let resolveEmployee!: (response: Response) => void;
+    const onAgentConnected = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const path = new URL(input).pathname;
+        if (path === `/orgs/${ORG}/employees` && init?.method === "POST") {
+          return new Promise<Response>((resolve) => {
+            resolveEmployee = resolve;
+          });
+        }
+        return Response.json({ id: "emp_byok", display_name: "Neo", status: "active" });
+      }),
+    );
+
+    await render(
+      <UniversalConnectAgentModal
+        open
+        orgId={ORG}
+        roomId="room_1"
+        onClose={vi.fn()}
+        onAgentConnected={onAgentConnected}
+      />,
+    );
+    await click(byId(host.container, "connect-tab-byok"));
+    const byokKey = () => host.container.all().find((n) => n.attributes.id === "byok-api-key")!;
+    await setVal(byokKey(), "secret-one");
+    await submitForm(host.container.all().find((n) => n.tagName === "form")!);
+    await click(byId(host.container, "byok-preset-anthropic"));
+    expect(byokKey().attributes.value).toBe("");
+    await act(async () => {
+      resolveEmployee(Response.json({ id: "emp_byok", display_name: "Neo", status: "active" }));
+    });
+    await flush();
+    expect(host.container.text()).not.toContain("24/7 runner saved");
+    expect(onAgentConnected).not.toHaveBeenCalled();
+
+    await setVal(byokKey(), "secret-two");
+    await submitForm(host.container.all().find((n) => n.tagName === "form")!);
+    await click(byId(host.container, "connect-agent-backdrop"));
+    await flush();
+    expect(onAgentConnected).not.toHaveBeenCalled();
+  });
+
   it("disables copy while issuing, flips copied only after resolve, handles reject, and preserves connected state", async () => {
     let resolveCode!: (r: Response) => void;
     let presenceState = "offline";
@@ -885,9 +930,32 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
     expect(en).not.toContain("Settings -> Connectors");
     expect(viText).toContain("Tích hợp");
     expect(jaText).toContain("連携");
+
+    const muse = ALL_CATALOG_AGENTS.find((a) => a.id === "muse")!;
+    const legacyPairing = buildMethodPayload(muse, muse.primaryMethod, {
+      joinCode: "CODE-NR",
+      locale: "en",
+    })!;
+    expect(legacyPairing).toContain("?mode=join_code");
+    expect(legacyPairing).not.toContain("skill.md");
+
+    const cue = ALL_CATALOG_AGENTS.find((a) => a.id === "cue")!;
+    const legacyRemote = buildMethodPayload(cue, cue.primaryMethod, {
+      joinCode: "CODE-NR",
+      locale: "en",
+    })!;
+    expect(legacyRemote).toContain("https://api.kumiro.dev/mcp?mode=join_code");
+    expect(legacyRemote).not.toContain("https://api.kumiro.dev/mcp" + "\n");
+
+    const cursor = ALL_CATALOG_AGENTS.find((a) => a.id === "cursor")!;
+    const legacyJson = buildMethodPayload(cursor, cursor.primaryMethod, {
+      joinCode: "CODE-NR",
+      locale: "en",
+    })!;
+    expect(legacyJson).toContain("https://api.kumiro.dev/mcp?mode=join_code");
   });
 
-  it("polls listEmployees for roomless waiting invites, calls onProvisioned on close, and guards AgentsPage/TasksPage LOWs", async () => {
+  it("requires a room for pairing invites, calls onProvisioned on close, and guards AgentsPage/TasksPage LOWs", async () => {
     let online = false;
     vi.stubGlobal(
       "fetch",
@@ -972,9 +1040,10 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
     await click(byId(host.container, "agent-card-muse"));
     await click(byId(host.container, "issue-invite-btn"));
     await flush();
-    expect(byId(host.container, "connect-status-radar").text()).toContain("Connected!");
+    expect(byId(host.container, "connect-unavailable-banner").text()).toContain("target room");
+    expect(hasId(host.container, "connect-status-radar")).toBe(false);
     await click(byId(host.container, "connect-agent-backdrop"));
-    expect(onProvisioned).toHaveBeenCalledTimes(1);
+    expect(onProvisioned).not.toHaveBeenCalled();
 
     // Suspended agent hides Suspend button
     await render(<AgentsPage />, "/app/agents");

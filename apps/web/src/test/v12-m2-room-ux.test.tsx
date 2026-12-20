@@ -72,6 +72,7 @@ let lastSocketOpts: {
   orgId: string;
   roomId: string;
   enabled: boolean;
+  onSyncPending?: () => Promise<void>;
   onEphemeralEvent?: (ev: RoomEphemeralEvent) => void;
 } | null = null;
 const socketEnabledHistory: Array<{ roomId: string; enabled: boolean }> = [];
@@ -80,6 +81,7 @@ vi.mock("../console/useRoomSocket", () => ({
     orgId: string;
     roomId: string;
     enabled: boolean;
+    onSyncPending?: () => Promise<void>;
     onEphemeralEvent?: (ev: RoomEphemeralEvent) => void;
   }) => {
     lastSocketOpts = opts;
@@ -1067,6 +1069,43 @@ describe("M2 Room UX: layout, tabs, timer, header, composer, chat & governance",
     expect(host.container.text()).toContain("Spec.md");
   });
 
+  it("syncs pending messages on reconnect and ignores refreshes older than moderator decisions", async () => {
+    setupGlobals(1280);
+    const mock = createFetchMock();
+    const item = {
+      id: "pa_1",
+      body: "Review reply",
+      thread_id: "thr_1",
+      employee_id: "emp_1",
+      created_at: "2026-12-17T00:00:00Z",
+    };
+    let response: Promise<Response> = Promise.resolve(jsonRes({ items: [] }));
+    vi.stubGlobal("fetch", (url: RequestInfo | URL, init?: RequestInit) =>
+      String(url).endsWith("/pending-messages") ? response : mock.fn(url, init),
+    );
+    await renderRoom();
+    response = Promise.resolve(jsonRes({ items: [item] }));
+    await act(async () => {
+      await lastSocketOpts?.onSyncPending?.();
+    });
+    expect(byTestId(host.container, "pending-approval-pa_1").text()).toContain("Thread");
+    let finish!: (res: Response) => void;
+    response = new Promise((resolve) => {
+      finish = resolve;
+    });
+    const inFlight = lastSocketOpts?.onSyncPending?.();
+    await act(async () => {
+      lastSocketOpts?.onEphemeralEvent?.({
+        type: "message.pending_approval.resolved",
+        room_id: ROOM_ID,
+        id: item.id,
+      });
+      finish(jsonRes({ items: [item] }));
+      await inFlight;
+    });
+    expect(maybeTestId(host.container, "pending-approval-pa_1")).toBeUndefined();
+  });
+
   it("H6: upserts unseen thread.reply.created and replies into existing thread instead of forking createThread", async () => {
     setupGlobals(1280);
     const mock = createFetchMock();
@@ -1391,28 +1430,36 @@ describe("M2 Room UX: layout, tabs, timer, header, composer, chat & governance",
     await act(async () => host.root.unmount());
     host = mountHost();
     setupGlobals(1280);
-    await act(async () => {
-      host.root.render(
-        <I18nProvider>
-          <PendingApprovalCard
-            item={{
-              id: "pa_1",
-              seq: 1,
-              actor_id: "emp_1",
-              actor_name: "Muse",
-              body: "Original",
-              created_at: "2026-12-17T00:00:00Z",
-            }}
-            canModerate={true}
-            onDecide={async () => false}
-          />
-        </I18nProvider>,
-      );
-    });
+    const decidePending = vi.fn(async () => false);
+    const renderPending = (body: string) =>
+      act(async () => {
+        host.root.render(
+          <I18nProvider>
+            <PendingApprovalCard
+              item={{
+                id: "pa_1",
+                seq: 1,
+                actor_id: "emp_1",
+                actor_name: "Muse",
+                body,
+                created_at: "2026-12-17T00:00:00Z",
+              }}
+              canModerate={true}
+              onDecide={decidePending}
+            />
+          </I18nProvider>,
+        );
+      });
+    await renderPending("Original");
     await host.container.click("Edit");
     await host.container.click("Save & publish");
     await flush();
     expect(host.container.all().some((n) => n.tagName === "textarea")).toBe(true);
+    await host.container.click("Cancel");
+    await renderPending("Changed");
+    await host.container.click("Edit");
+    await host.container.click("Save & publish");
+    expect(decidePending).toHaveBeenLastCalledWith("pa_1", "approve", "Changed");
 
     // L17: actor_type check on comment delete
     await act(async () => host.root.unmount());

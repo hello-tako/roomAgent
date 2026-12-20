@@ -180,6 +180,48 @@ async function fetchInitialEvents(orgId: string, roomId: string) {
   return { events: fallback.events, hasMore: fallback.has_more };
 }
 
+export function fetchPendingMessages(orgId: string, roomId: string) {
+  return listPendingMessages(orgId, roomId).catch((err: unknown) => {
+    const status = typeof err === "object" && err && "status" in err ? err.status : undefined;
+    const code = typeof err === "object" && err && "code" in err ? err.code : undefined;
+    if (
+      (status === 404 && code === "FEATURE_DISABLED") ||
+      (status === 403 && code === "FORBIDDEN")
+    ) {
+      return { items: [] };
+    }
+    throw err;
+  });
+}
+
+export function pendingItems(
+  pendingRes: Awaited<ReturnType<typeof listPendingMessages>>,
+  members: RoomDetailResponse["members"],
+): PendingApprovalItem[] {
+  const memberNameById = new Map((members ?? []).map((m) => [m.employee_id, m.display_name]));
+  return (pendingRes.items ?? [])
+    .filter((item) => !item.status || item.status === "pending")
+    .map((item) => {
+      const metadata =
+        item.metadata && typeof item.metadata === "object" && !Array.isArray(item.metadata)
+          ? item.metadata
+          : {};
+      const threadTitle =
+        typeof metadata.thread_title === "string" ? metadata.thread_title.trim() : "";
+      return {
+        id: item.id,
+        seq: 0,
+        actor_id: item.employee_id,
+        actor_name: item.employee_name || memberNameById.get(item.employee_id) || item.employee_id,
+        body: item.body,
+        created_at: item.created_at,
+        ...(item.thread_id ? { thread_id: item.thread_id } : {}),
+        ...(threadTitle ? { thread_title: threadTitle } : {}),
+        ...(metadata.title_only === true ? { title_only: true } : {}),
+      };
+    });
+}
+
 export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<RoomSnapshot> {
   const [
     detail,
@@ -218,17 +260,7 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     }>(`/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/elicitations`).catch(
       () => ({ elicitations: [] }),
     ),
-    listPendingMessages(orgId, roomId).catch((err: unknown) => {
-      const status = typeof err === "object" && err && "status" in err ? err.status : undefined;
-      const code = typeof err === "object" && err && "code" in err ? err.code : undefined;
-      if (
-        (status === 404 && code === "FEATURE_DISABLED") ||
-        (status === 403 && code === "FORBIDDEN")
-      ) {
-        return { items: [] };
-      }
-      throw err;
-    }),
+    fetchPendingMessages(orgId, roomId),
   ]);
 
   const hasLinkedRepos = (repoRes.repositories ?? []).some((r) => !r.installation_revoked);
@@ -262,21 +294,6 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     }
   }
 
-  const memberNameById = new Map(
-    (detail.members ?? []).map((m) => [m.employee_id, m.display_name]),
-  );
-  const pendingMessages: PendingApprovalItem[] = (pendingRes.items ?? [])
-    .filter((item) => !item.status || item.status === "pending")
-    .map((item) => ({
-      id: item.id,
-      seq: 0,
-      actor_id: item.employee_id,
-      actor_name: item.employee_name || memberNameById.get(item.employee_id) || item.employee_id,
-      body: item.body,
-      created_at: item.created_at,
-      ...(item.thread_id ? { thread_id: item.thread_id } : {}),
-    }));
-
   return {
     detail,
     events: [...evRes.events].sort((a, b) => a.seq - b.seq),
@@ -291,7 +308,7 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     readReceipts: Array.isArray(receiptRes.items) ? receiptRes.items : [],
     threads: Array.isArray(threadRes.items) ? threadRes.items : [],
     elicitationAnswers,
-    pendingMessages,
+    pendingMessages: pendingItems(pendingRes, detail.members),
   };
 }
 

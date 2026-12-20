@@ -80,7 +80,10 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
   const scopeRef = useRef(scopeKey);
   const prevScopeRef = useRef(scopeKey);
   const harkModeRef = useRef(harkMode);
-  const issueSeqRef = useRef<Record<string, number>>({});
+  const issueSeqRef = useRef<Record<string, symbol>>({});
+  const byokSeqRef = useRef<symbol | null>(null);
+  const byokPresetRef = useRef(byok.presetId);
+  const mountedRef = useRef(false);
 
   useEffect(() => {
     refs.current = { onClose, onAgentConnected, onProvisioned };
@@ -89,6 +92,17 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
     harkModeRef.current = harkMode;
   }, [harkMode]);
   useEffect(() => {
+    byokPresetRef.current = byok.presetId;
+  }, [byok.presetId]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      issueSeqRef.current = {};
+      byokSeqRef.current = Symbol();
+    };
+  }, []);
+  useEffect(() => {
     if (pickedRoom !== validPickedRoom) setPickedRoom(validPickedRoom);
   }, [pickedRoom, validPickedRoom]);
   useEffect(() => {
@@ -96,13 +110,18 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
     if (prevScopeRef.current !== scopeKey) {
       prevScopeRef.current = scopeKey;
       issueSeqRef.current = {};
+      byokSeqRef.current = null;
       notified.current.clear();
       setConns({});
+      setByok((s) => ({ ...s, apiKey: "" }));
+      setBUi({ busy: false, err: null, off: false, saved: null });
       if (!visible) setSelectedId(null);
     }
   }, [scopeKey, visible]);
 
   const handleClose = () => {
+    issueSeqRef.current = {};
+    byokSeqRef.current = Symbol();
     if (provisionedAnyRef.current) {
       provisionedAnyRef.current = false;
       refs.current.onProvisioned?.();
@@ -170,7 +189,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
   const changeHarkMode = (next: cat.HarkModeId) => {
     if (next === harkMode) return;
     harkModeRef.current = next;
-    issueSeqRef.current.hark = (issueSeqRef.current.hark ?? 0) + 1;
+    delete issueSeqRef.current.hark;
     setHarkMode(next);
     setConns((p) => {
       if (!p.hark) return p;
@@ -184,13 +203,14 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
     if (!orgId) return;
     const reqScope = scopeKey;
     const reqHark = harkMode;
-    const reqSeq = (issueSeqRef.current[entry.id] ?? 0) + 1;
+    const reqSeq = Symbol();
     issueSeqRef.current[entry.id] = reqSeq;
     const cur = conns[entry.id];
     const existingId = (cur?.roomId ?? null) === effRoomId ? cur?.employeeId : undefined;
     const base = { employeeId: existingId, displayName, roomId: effRoomId };
     setConns((p) => ({ ...p, [entry.id]: { ...base, status: "issuing" } }));
     const stale = () =>
+      !mountedRef.current ||
       scopeRef.current !== reqScope ||
       issueSeqRef.current[entry.id] !== reqSeq ||
       (entry.id === "hark" && harkModeRef.current !== reqHark);
@@ -203,8 +223,8 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
         roomId: effRoomId,
         existingId,
       });
-      if (provisioned) provisionedAnyRef.current = true;
       if (stale()) return;
+      if (provisioned) provisionedAnyRef.current = true;
       setConns((p) => ({ ...p, [entry.id]: state }));
     } catch (err) {
       if (stale()) return;
@@ -222,6 +242,8 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
     entry: cat.AgentCatalogEntry,
     agent: { employee_id: string; display_name: string },
   ) => {
+    if (!mountedRef.current || !issueSeqRef.current[entry.id] || scopeRef.current !== scopeKey)
+      return;
     provisionedAnyRef.current = true;
     setConns((p) => ({
       ...p,
@@ -242,6 +264,15 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
       setBUi((u) => ({ ...u, err: L("errModelKey") }));
       return;
     }
+    const reqScope = scopeKey;
+    const reqToken = Symbol();
+    const reqPresetId = preset.id;
+    byokSeqRef.current = reqToken;
+    const stale = () =>
+      !mountedRef.current ||
+      scopeRef.current !== reqScope ||
+      byokSeqRef.current !== reqToken ||
+      byokPresetRef.current !== reqPresetId;
     setBUi((u) => ({ ...u, busy: true, err: null, off: false }));
     try {
       const role = cat.BYOK_ROLE_PRESETS.find((r) => r.id === byok.roleId);
@@ -254,6 +285,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
         systemPrompt: role?.prompt,
         roomId: effRoomId,
       });
+      if (stale()) return;
       provisionedAnyRef.current = true;
       setByok((s) => ({ ...s, apiKey: "" }));
       setBUi({
@@ -265,6 +297,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
       pushToast({ tone: "success", title: L("runnerSaved") });
       refs.current.onAgentConnected?.({ id, display_name: displayName });
     } catch (err) {
+      if (stale()) return;
       const off = isFeatureDisabledError(err);
       setBUi((u) => ({
         ...u,
@@ -276,11 +309,18 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
   };
 
   const pingByok = async () => {
-    if (!bUi.saved?.roomId) return;
+    const saved = bUi.saved;
+    if (!saved?.roomId || !byokSeqRef.current) return;
+    const reqScope = scopeKey;
+    const reqToken = byokSeqRef.current;
+    const stale = () =>
+      !mountedRef.current || scopeRef.current !== reqScope || byokSeqRef.current !== reqToken;
     try {
-      await api.sendAgentTestPing(orgId, bUi.saved.roomId, bUi.saved.name);
+      await api.sendAgentTestPing(orgId, saved.roomId, saved.name);
+      if (stale()) return;
       pushToast({ tone: "info", title: L("pingSent") });
     } catch (err) {
+      if (stale()) return;
       pushToast({ tone: "error", title: errorText(err, L("errTestPing")) });
     }
   };
@@ -343,14 +383,17 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
             data-testid={`byok-preset-${p.id}`}
             aria-pressed={p.id === preset.id}
             onClick={() => {
+              byokPresetRef.current = p.id;
+              byokSeqRef.current = Symbol();
               setByok((s) => ({
                 ...s,
                 presetId: p.id,
                 name: `${p.name} Agent`,
                 baseUrl: p.baseUrl ?? "",
                 model: p.defaultModel,
+                apiKey: "",
               }));
-              setBUi((u) => ({ ...u, err: null, off: false }));
+              setBUi({ busy: false, err: null, off: false, saved: null });
             }}
             className={p.id === preset.id ? C.presetOn : p.featured ? C.presetFeat : C.presetOff}
           >

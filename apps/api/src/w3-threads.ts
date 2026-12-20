@@ -4,6 +4,7 @@ import { randomHex } from "./gateway-auth";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
+import { moderateEmployeeMessageIfNeeded } from "./v11-moderation";
 import { w2RoomAccess } from "./w2-room-access";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -11,6 +12,14 @@ type Ctx = Context<EnvVars>;
 
 const THREAD_ID_RE = /^thr_[0-9a-f]{32}$/;
 const TASK_MENTION_RE = /\btask_[0-9a-f]{32}\b/g;
+const VISIBLE_THREADS = `SELECT * FROM w3_message_threads t
+  WHERE t.org_id = ? AND t.room_id = ?
+    AND NOT EXISTS (
+      SELECT 1 FROM v11_pending_agent_messages p
+      WHERE p.org_id = t.org_id AND p.room_id = t.room_id AND p.thread_id = t.id
+        AND p.published_seq IS NULL
+        AND json_extract(p.metadata_json, '$.source') = 'w3_thread_create'
+    )`;
 const MAX_TITLE_LEN = 200;
 const MAX_BODY_LEN = 16_000;
 const MAX_TASK_TITLE_LEN = 120;
@@ -54,7 +63,7 @@ export interface ThreadSummaryResult {
 
 function jsonErr(
   c: Ctx,
-  status: 400 | 401 | 403 | 404 | 409,
+  status: 400 | 401 | 403 | 404 | 409 | 429,
   code: string,
   message: string,
 ): Response {
@@ -360,6 +369,52 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
       updated_at: nowIso,
     };
 
+    if (actor.actorType === "employee") {
+      const moderation = await moderateEmployeeMessageIfNeeded(c.env, {
+        orgId: actor.orgId,
+        roomId: actor.roomId,
+        employeeId: actor.actorId,
+        body: initialBody ?? title,
+        threadId,
+        metadata: {
+          source: "w3_thread_create",
+          idempotency_key:
+            c.req.header("x-idempotency-key")?.trim() || `w3_thread_${randomHex(12)}`,
+          thread_title: title,
+          title_only: initialBody === null,
+          root_event_seq: rootEventSeq,
+          task_id: linkedTaskId,
+        },
+      });
+      if (moderation.action === "deny") {
+        return jsonErr(c, moderation.status, moderation.code, moderation.message);
+      }
+      if (moderation.action === "queued") {
+        const pendingThread = await c.env.DB.prepare(
+          `SELECT * FROM w3_message_threads WHERE org_id = ? AND room_id = ? AND id = ?`,
+        )
+          .bind(actor.orgId, actor.roomId, moderation.threadId)
+          .first<ThreadRow>();
+        if (!pendingThread) {
+          return jsonErr(c, 409, "THREAD_NOT_FOUND", "Thread is no longer awaiting approval.");
+        }
+        if (pendingThread.id === threadId) {
+          await recordRoomActivity(c.env.DB, actor, "thread.create.pending", pendingThread.id);
+        }
+        return c.json(
+          {
+            status: moderation.status,
+            pending_message_id: moderation.id,
+            created_at: moderation.created_at,
+            thread_id: pendingThread.id,
+            thread: pendingThread,
+            messages: [],
+          },
+          202,
+        );
+      }
+    }
+
     const statements: D1PreparedStatement[] = [
       c.env.DB.prepare(
         `INSERT INTO w3_message_threads (
@@ -456,9 +511,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
         return jsonErr(c, 400, "INVALID_INPUT", "root_event_seq must be a non-negative integer.");
       }
       const rows = await c.env.DB.prepare(
-        `SELECT * FROM w3_message_threads
-         WHERE org_id = ? AND room_id = ? AND root_event_seq = ?
-         ORDER BY updated_at DESC, rowid DESC
+        `${VISIBLE_THREADS} AND root_event_seq = ? ORDER BY updated_at DESC, rowid DESC
          LIMIT ?`,
       )
         .bind(actor.orgId, actor.roomId, seq, limit)
@@ -467,9 +520,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
     }
 
     const rows = await c.env.DB.prepare(
-      `SELECT * FROM w3_message_threads
-       WHERE org_id = ? AND room_id = ?
-       ORDER BY updated_at DESC, rowid DESC
+      `${VISIBLE_THREADS} ORDER BY updated_at DESC, rowid DESC
        LIMIT ?`,
     )
       .bind(actor.orgId, actor.roomId, limit)
@@ -487,9 +538,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
       return jsonErr(c, 404, "NOT_FOUND", "Thread was not found.");
     }
 
-    const thread = await c.env.DB.prepare(
-      `SELECT * FROM w3_message_threads WHERE org_id = ? AND room_id = ? AND id = ?`,
-    )
+    const thread = await c.env.DB.prepare(`${VISIBLE_THREADS} AND id = ?`)
       .bind(actor.orgId, actor.roomId, threadId)
       .first<ThreadRow>();
     if (!thread) {
@@ -542,9 +591,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
       );
     }
 
-    const existingThread = await c.env.DB.prepare(
-      `SELECT * FROM w3_message_threads WHERE org_id = ? AND room_id = ? AND id = ?`,
-    )
+    const existingThread = await c.env.DB.prepare(`${VISIBLE_THREADS} AND id = ?`)
       .bind(actor.orgId, actor.roomId, threadId)
       .first<ThreadRow>();
     if (!existingThread) {
@@ -568,7 +615,40 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
         return jsonErr(c, 404, "NOT_FOUND", "Linked task was not found in this room.");
       }
       resolvedTaskId = taskRow.id;
-    } else if (hasCreateTask) {
+    }
+
+    if (actor.actorType === "employee") {
+      const idempotencyKey =
+        c.req.header("x-idempotency-key")?.trim() || `w3_reply_${randomHex(12)}`;
+      const moderation = await moderateEmployeeMessageIfNeeded(c.env, {
+        orgId: actor.orgId,
+        roomId: actor.roomId,
+        employeeId: actor.actorId,
+        body: sanitizedBody,
+        threadId,
+        createsTask: hasCreateTask,
+        metadata: {
+          source: "w3_thread_reply",
+          task_id: resolvedTaskId,
+          idempotency_key: idempotencyKey,
+        },
+      });
+      if (moderation.action === "deny") {
+        return jsonErr(c, moderation.status, moderation.code, moderation.message);
+      }
+      if (moderation.action === "queued") {
+        return c.json(
+          {
+            status: moderation.status,
+            pending_message_id: moderation.id,
+            created_at: moderation.created_at,
+          },
+          202,
+        );
+      }
+    }
+
+    if (hasCreateTask) {
       const taskAccess = await w2RoomAccess(c, "task.create");
       if (taskAccess instanceof Response) return taskAccess;
 
@@ -808,9 +888,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
       return jsonErr(c, 404, "NOT_FOUND", "Thread was not found.");
     }
 
-    const thread = await c.env.DB.prepare(
-      `SELECT * FROM w3_message_threads WHERE org_id = ? AND room_id = ? AND id = ?`,
-    )
+    const thread = await c.env.DB.prepare(`${VISIBLE_THREADS} AND id = ?`)
       .bind(actor.orgId, actor.roomId, threadId)
       .first<ThreadRow>();
     if (!thread) {

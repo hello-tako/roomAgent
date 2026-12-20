@@ -60,6 +60,8 @@ export interface PendingApprovalItem {
   body: string;
   created_at: string;
   thread_id?: string | null;
+  thread_title?: string | null;
+  title_only?: boolean;
 }
 
 export interface NormalizedMemoryNote {
@@ -295,6 +297,17 @@ export function isApprovalEvent(ev: RoomEvent): boolean {
 
 export function pendingFromEvent(ev: RoomEvent): PendingApprovalItem {
   const d = ev.payload ?? {};
+  const metadata =
+    d.metadata && typeof d.metadata === "object" && !Array.isArray(d.metadata)
+      ? (d.metadata as Record<string, unknown>)
+      : {};
+  const threadTitle =
+    typeof d.thread_title === "string"
+      ? d.thread_title.trim()
+      : typeof metadata.thread_title === "string"
+        ? metadata.thread_title.trim()
+        : "";
+  const titleOnly = d.title_only === true || metadata.title_only === true;
   return {
     id: String(d.id ?? d.draft_id ?? ev.id),
     seq: ev.seq,
@@ -303,6 +316,8 @@ export function pendingFromEvent(ev: RoomEvent): PendingApprovalItem {
     body: ev.body ?? String(d.body ?? ""),
     created_at: ev.created_at,
     ...(typeof d.thread_id === "string" ? { thread_id: d.thread_id } : {}),
+    ...(threadTitle ? { thread_title: threadTitle } : {}),
+    ...(titleOnly ? { title_only: true } : {}),
   };
 }
 

@@ -313,6 +313,43 @@ describe("M3-E KnockPairRadar", () => {
 });
 
 describe("M3-E Modal, Drawer, Socket & Snapshot", () => {
+  it("ignores stale invite responses after reopening the same room", async () => {
+    const requests: Array<(res: Response) => void> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/invites"))
+        return new Promise<Response>((resolve) => requests.push(resolve));
+      return okJson({ items: [] });
+    });
+    const show = async (open: boolean) =>
+      act(async () =>
+        host.root.render(
+          <MemoryRouter>
+            <I18nProvider>
+              <ToastProvider>
+                <UniversalConnectAgentModal
+                  open={open}
+                  orgId={ORG}
+                  roomId={ROOM}
+                  onClose={vi.fn()}
+                />
+              </ToastProvider>
+            </I18nProvider>
+          </MemoryRouter>,
+        ),
+      );
+    for (let i = 0; i < 2; i++) {
+      if (i) await show(false);
+      await show(true);
+      await fire(byId(host.container, "agent-card-muse"), "click");
+      await fire(byId(host.container, "issue-invite-btn"), "click");
+    }
+    for (const i of [1, 0]) {
+      requests[i]!(okJson({ ...INVITE, id: INVITE.invite_id, prompt_text: `prompt ${i}` }, 201));
+      await flush(10);
+    }
+    expect(byId(host.container, "primary-payload-pre").text()).toBe("prompt 1");
+  });
+
   it("uses createRoomInvite for Meta Muse when enabled and falls back cleanly on 404 FEATURE_DISABLED", async () => {
     const inviteBodies: unknown[] = [];
     let inviteMode: "ok" | "disabled" | "err" = "ok";
@@ -584,6 +621,7 @@ describe("M3-E Modal, Drawer, Socket & Snapshot", () => {
         }),
       );
     });
+    expect(JSON.parse(ws1.sent[0]!).last_seen_seq).toBe(7);
     expect(knocks).toEqual([{ roomId: ROOM, data: { claim_id: "clm_k", display_name: "Muse" } }]);
 
     await act(async () => {

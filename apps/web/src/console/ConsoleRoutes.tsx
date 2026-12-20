@@ -207,7 +207,8 @@ function TotpRedirectBridge() {
   const location = useLocation();
   useEffect(() => {
     const redirectIfNeeded = () => {
-      if (AUTH_BYPASS_PATHS.has(location.pathname)) return;
+      const normalizedPath = location.pathname.replace(/\/+$/, "") || "/";
+      if (AUTH_BYPASS_PATHS.has(normalizedPath)) return;
       const current = `${location.pathname}${location.search}`;
       const target =
         current.startsWith(`${CONSOLE_URL}/`) && !current.startsWith(`${CONSOLE_URL}/auth/totp`)
@@ -234,11 +235,11 @@ function TotpRedirectBridge() {
 
 function StandaloneThemeShell({ children }: { children: ReactNode }) {
   return (
-    <div className="relative min-h-screen">
-      <div className="fixed top-4 right-4 z-30 flex items-center gap-2">
+    <div className="relative min-h-screen bg-[var(--k-bg)]">
+      <header className="absolute top-4 right-4 z-30 flex items-center gap-2">
         <LanguageSwitcher compact />
         <ThemeToggle compact />
-      </div>
+      </header>
       {children}
     </div>
   );
@@ -246,6 +247,15 @@ function StandaloneThemeShell({ children }: { children: ReactNode }) {
 
 function lazyRoute(element: ReactNode, label: string) {
   return <Suspense fallback={<RouteLoading label={label} />}>{element}</Suspense>;
+}
+
+export function StandaloneJoinPage() {
+  const locale = useOptionalLocale();
+  return (
+    <StandaloneThemeShell>
+      <main className="pt-16">{lazyRoute(<JoinPage />, LOADING_COPY[locale].join)}</main>
+    </StandaloneThemeShell>
+  );
 }
 
 export default function ConsoleRoutes() {
@@ -301,14 +311,7 @@ export default function ConsoleRoutes() {
             </StandaloneThemeShell>
           }
         />
-        <Route
-          path="join"
-          element={
-            <StandaloneThemeShell>
-              <main className="pt-16 md:pt-0">{lazyRoute(<JoinPage />, copy.join)}</main>
-            </StandaloneThemeShell>
-          }
-        />
+        <Route path="join" element={<StandaloneJoinPage />} />
 
         <Route element={<ConsoleLayout />}>
           <Route index element={<Navigate to="overview" replace />} />

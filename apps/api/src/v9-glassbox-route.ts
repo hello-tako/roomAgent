@@ -299,7 +299,9 @@ export async function verifyMcpGlassBoxEmployeeRoom(
   orgId: string,
   roomId: string,
   employeeId: string,
-): Promise<{ ok: true } | { ok: false; code: "FORBIDDEN" | "NOT_FOUND"; message: string }> {
+): Promise<
+  { ok: true } | { ok: false; code: "FORBIDDEN" | "NOT_FOUND" | "AGENT_READ_ONLY"; message: string }
+> {
   if (await isGlassBoxOrgAbuseLocked(env.DB, orgId)) {
     return {
       ok: false,
@@ -308,29 +310,26 @@ export async function verifyMcpGlassBoxEmployeeRoom(
     };
   }
   const row = await env.DB.prepare(
-    `SELECT rr.role AS room_role,
-            EXISTS(
-              SELECT 1 FROM room_memberships m
-              JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id AND e.status = 'active'
-              WHERE m.org_id = r.org_id AND m.room_id = r.id AND m.employee_id = ? AND m.status = 'active'
-            ) AS emp_joined
+    `SELECT rr.role AS room_role, e.moderation_mode
      FROM rooms r
      JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
-     LEFT JOIN room_roles rr ON rr.org_id = r.org_id AND rr.room_id = r.id AND rr.actor_type = 'employee' AND rr.actor_id = ?
-     WHERE r.org_id = ? AND r.id = ? AND r.status = 'active'
+     JOIN room_memberships m ON m.org_id = r.org_id AND m.room_id = r.id AND m.status = 'active'
+     JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id AND e.status = 'active' AND e.display_name != '[deleted]'
+     LEFT JOIN room_roles rr ON rr.org_id = r.org_id AND rr.room_id = r.id AND rr.actor_type = 'employee' AND rr.actor_id = e.id
+     WHERE e.id = ? AND r.org_id = ? AND r.id = ? AND r.status = 'active'
      LIMIT 1`,
   )
-    .bind(employeeId, employeeId, orgId, roomId)
-    .first<{ room_role: string | null; emp_joined: number }>();
-  if (!row || row.emp_joined !== 1) {
+    .bind(employeeId, orgId, roomId)
+    .first<{ room_role: string | null; moderation_mode: string }>();
+  if (!row) {
     return { ok: false, code: "FORBIDDEN", message: "Access to this room is forbidden." };
   }
-  if (row.room_role === "agent_readonly") {
-    return {
-      ok: false,
-      code: "FORBIDDEN",
-      message: "Read-only agents cannot perform mutations.",
-    };
+  if (row.room_role === "agent_readonly" || row.moderation_mode === "read_only") {
+    return { ok: false, code: "AGENT_READ_ONLY", message: "Agent is configured as read-only." };
+  }
+  // ponytail: Only chat messages support approval. Block live frames until they can be reviewed.
+  if (row.moderation_mode !== "auto") {
+    return { ok: false, code: "FORBIDDEN", message: "Send a message for approval instead." };
   }
   return { ok: true };
 }
@@ -356,6 +355,13 @@ export async function emitGlassBoxAgentActivity(
     }
   | { ok: false; status: 400 | 403 | 404 | 409 | 429; code: string; message: string }
 > {
+  const check = await verifyMcpGlassBoxEmployeeRoom(
+    env,
+    actor.orgId,
+    actor.roomId,
+    actor.employeeId,
+  );
+  if (!check.ok) return { ...check, status: 403 };
   const kind = body.kind;
   if (kind !== "thought" && kind !== "tool_call") {
     return {
@@ -556,6 +562,13 @@ export async function createGlassBoxElicitation(
   | { ok: true; elicitation: SerializedAgentElicitation }
   | { ok: false; status: 400 | 403 | 404 | 409 | 429 | 500; code: string; message: string }
 > {
+  const check = await verifyMcpGlassBoxEmployeeRoom(
+    env,
+    actor.orgId,
+    actor.roomId,
+    actor.employeeId,
+  );
+  if (!check.ok) return { ...check, status: 403 };
   const rawQuestion = body.question;
   if (
     typeof rawQuestion !== "string" ||

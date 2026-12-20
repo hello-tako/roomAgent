@@ -62,6 +62,7 @@ export interface PendingMessageRecord {
   employee_name: string | null;
   body: string;
   thread_id: string | null;
+  metadata?: Record<string, unknown> | null;
   status: "pending" | "approved" | "rejected";
   created_at: string;
 }

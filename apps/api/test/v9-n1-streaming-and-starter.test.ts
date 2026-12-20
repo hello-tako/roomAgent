@@ -825,6 +825,62 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
     expect(run51Body.remaining_runs).toBe(0);
   });
 
+  it("keeps Starter output private for approve_before_post and blocks read-only runs", async () => {
+    const ws = await seedWorkspace("N1 Starter Moderation");
+    const starterEnv = withEnv({
+      ENV: "test",
+      V9_STARTER_AGENT_ENABLED: "1",
+      W1_SECURITY_HARDENING_ENABLED: "1",
+    });
+    const bindRes = await api(
+      starterEnv,
+      `/orgs/${ws.org.id}/rooms/${ws.room.id}/starter-agent/activate`,
+      { token: ws.tok, method: "POST", json: {} },
+    );
+    expect(bindRes.status).toBe(200);
+    const binding = (await bindRes.json()) as { employee_id: string };
+    await env.DB.prepare(
+      `UPDATE employees SET moderation_mode = 'approve_before_post' WHERE id = ?`,
+    )
+      .bind(binding.employee_id)
+      .run();
+
+    const queuedRes = await api(
+      starterEnv,
+      `/orgs/${ws.org.id}/rooms/${ws.room.id}/starter-agent/activate`,
+      { token: ws.tok, method: "POST", json: { prompt: "Queue Starter output" } },
+    );
+    expect(queuedRes.status).toBe(200);
+    const queued = (await queuedRes.json()) as {
+      reply: { posted: boolean; pending_approval: boolean; pending_message_id: string };
+    };
+    expect(queued.reply).toMatchObject({ posted: false, pending_approval: true });
+    const pending = await env.DB.prepare(
+      `SELECT status FROM v11_pending_agent_messages WHERE id = ? AND employee_id = ?`,
+    )
+      .bind(queued.reply.pending_message_id, binding.employee_id)
+      .first<{ status: string }>();
+    expect(pending).toEqual({ status: "pending" });
+    expect(
+      (await ws.stub.history({ ...ws.owner, roomId: ws.room.id, limit: 20 })).events.some(
+        (event) => event.type === "message.created" && event.data.actor_id === binding.employee_id,
+      ),
+    ).toBe(false);
+
+    await env.DB.prepare(`UPDATE employees SET moderation_mode = 'read_only' WHERE id = ?`)
+      .bind(binding.employee_id)
+      .run();
+    const deniedRes = await api(
+      starterEnv,
+      `/orgs/${ws.org.id}/rooms/${ws.room.id}/starter-agent/activate`,
+      { token: ws.tok, method: "POST", json: { prompt: "Do not run" } },
+    );
+    expect(deniedRes.status).toBe(403);
+    expect(((await deniedRes.json()) as { error: { code: string } }).error.code).toBe(
+      "AGENT_READ_ONLY",
+    );
+  });
+
   it("gates Cloud Worktree Containers: rejects Free with 402 PLAN_UPGRADE_REQUIRED and allows Pro & Team active and 14-day trialing orgs", async () => {
     const ws = await seedWorkspace("N1 Cloud Worktree Gate");
     const gateEnv = withEnv({

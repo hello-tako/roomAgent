@@ -863,6 +863,51 @@ describe("Wave N2: Glass-Box Agent Thought, Tool-Call & 1-Tap Human Elicitation 
     expect(lockedBody.error?.code).toBe("ORG_ABUSE_LOCKED");
   });
 
+  it.each([
+    ["read_only", "AGENT_READ_ONLY"],
+    ["approve_before_post", "FORBIDDEN"],
+  ])("blocks %s live frames and prompts on both REST and MCP", async (mode, code) => {
+    const ws = await seedGlassBoxWorkspace("Moderated");
+    const e = withEnv({ V7_GATEWAY_ENABLED: "1", V9_GLASSBOX_STREAM_ENABLED: "1" });
+    const auth = { token: ws.agentSession.token, employeeId: ws.agent.id };
+    await env.DB.prepare("UPDATE employees SET moderation_mode = ? WHERE org_id = ? AND id = ?")
+      .bind(mode, ws.org.id, ws.agent.id)
+      .run();
+    for (const [path, name, json] of [
+      ["activity", "room_emit_activity", { kind: "thought", summary: "Unreviewed" }],
+      [
+        "elicitations",
+        "room_request_input",
+        { question: "Ready?", options: [{ id: "ok", label: "OK" }] },
+      ],
+    ] as const) {
+      const res = await api(e, `/orgs/${ws.org.id}/rooms/${ws.room.id}/${path}`, {
+        ...auth,
+        method: "POST",
+        json,
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: { code } });
+      const rpc = await mcpRpc(
+        e,
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: { room_id: ws.room.id, ...json } },
+        },
+        auth,
+      );
+      expect(rpc.status).toBe(200);
+      expect(rpc.json.result).toMatchObject({ isError: true, structuredContent: { code } });
+    }
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM v9_agent_elicitations WHERE org_id = ?")
+        .bind(ws.org.id)
+        .first("n"),
+    ).toBe(0);
+  });
+
   it("enforces MED-6 & MED-7 hardening: ROOM_PAUSED & AGENT_MUTED block activity + elicitations, answering while ROOM_PAUSED does not wake paused agents, cross-room task_id returns 404, pending elicitation cap (10 -> 429), inactive employee rejection, and limitedBody 413", async () => {
     const ws = await seedGlassBoxWorkspace("N2 Hardening");
     const gbEnv = withEnv({

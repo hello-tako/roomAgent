@@ -888,8 +888,8 @@ it("keeps employee-triggered agent wakes independent of outbound policy", async 
   const a = await setup();
   const id = crypto.randomUUID();
   await sql(
-    `INSERT INTO agent_push_targets (id,org_id,employee_id,kind,url,signing_secret,status,created_by_user_id,created_at,updated_at)
-    VALUES (?,?,?,'webhook','https://placeholder-agent.test','placeholder-key','active',?,datetime('now'),datetime('now'))`,
+    `INSERT INTO agent_push_targets (id,org_id,employee_id,kind,url,signing_secret,events_json,status,created_by_user_id,created_at,updated_at)
+    VALUES (?,?,?,'webhook','https://placeholder-agent.test','placeholder-key','["room.message.created"]','active',?,datetime('now'),datetime('now'))`,
     id,
     a.orgId,
     a.actorId,

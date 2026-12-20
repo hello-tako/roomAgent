@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ApiError,
   issueRoomSocketTicket,
@@ -29,6 +29,7 @@ interface UseRoomSocketOptions {
   enabled: boolean;
   lastSeq: number;
   onEvents: (incoming: RoomEvent[]) => void;
+  onSyncPending?: () => void;
   onStateChangeHint?: (eventType: string) => void;
   onEphemeralEvent?: (event: RoomEphemeralEvent) => void;
 }
@@ -39,6 +40,7 @@ export function useRoomSocket({
   enabled,
   lastSeq,
   onEvents,
+  onSyncPending,
   onStateChangeHint,
   onEphemeralEvent,
 }: UseRoomSocketOptions): {
@@ -51,10 +53,23 @@ export function useRoomSocket({
 
   const socketRef = useRef<WebSocket | null>(null);
   const lastTypingTrueSentAtRef = useRef(0);
-
-  const lastSeqRef = useRef(lastSeq);
-  lastSeqRef.current = Math.max(lastSeqRef.current, lastSeq);
+  const roomKey = enabled ? `${orgId}:${roomId}` : null;
   const roomKeyRef = useRef<string | null>(null);
+  const lastSeqRef = useRef(0);
+
+  // Invalidate the old socket at commit, before its passive cleanup runs.
+  useLayoutEffect(() => {
+    if (roomKeyRef.current !== roomKey) {
+      roomKeyRef.current = roomKey;
+      lastSeqRef.current = 0;
+      lastTypingTrueSentAtRef.current = 0;
+      socketRef.current = null;
+    }
+    if (enabled) lastSeqRef.current = Math.max(lastSeqRef.current, lastSeq);
+  }, [enabled, roomKey, lastSeq]);
+
+  const onSyncPendingRef = useRef(onSyncPending);
+  onSyncPendingRef.current = onSyncPending;
 
   const onEventsRef = useRef(onEvents);
   onEventsRef.current = onEvents;
@@ -66,20 +81,7 @@ export function useRoomSocket({
   onEphemeralRef.current = onEphemeralEvent;
 
   useEffect(() => {
-    const nextRoomKey = `${orgId}:${roomId}`;
-    if (roomKeyRef.current !== null && roomKeyRef.current !== nextRoomKey) {
-      lastSeqRef.current = Math.max(0, Math.floor(lastSeq));
-    }
-    roomKeyRef.current = nextRoomKey;
-    lastTypingTrueSentAtRef.current = 0;
-  }, [orgId, roomId]);
-
-  useEffect(() => {
     if (!enabled || !orgId || !roomId) return;
-    if (typeof WebSocket === "undefined") {
-      setStatus("fallback");
-      return;
-    }
 
     let closed = false;
     let socket: WebSocket | null = null;
@@ -88,6 +90,7 @@ export function useRoomSocket({
     let fallbackTimer: number | null = null;
     let backoffMs = 1000;
     let consecutiveFailures = 0;
+    const isCurrentRoom = () => !closed && roomKeyRef.current === roomKey;
 
     const clearTimers = () => {
       if (reconnectTimer !== null) {
@@ -103,10 +106,11 @@ export function useRoomSocket({
     const startFallbackPoll = () => {
       if (fallbackTimer !== null) return;
       fallbackTimer = window.setInterval(() => {
-        if (closed || document.hidden) return;
+        if (!isCurrentRoom() || document.hidden) return;
+        onSyncPendingRef.current?.();
         void listRoomEvents(orgId, roomId, lastSeqRef.current)
           .then((res) => {
-            if (closed || res.events.length === 0) return;
+            if (!isCurrentRoom() || res.events.length === 0) return;
             const maxSeq = res.events[res.events.length - 1]?.seq ?? lastSeqRef.current;
             lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq);
             onEventsRef.current(res.events);
@@ -123,7 +127,7 @@ export function useRoomSocket({
     };
 
     const handleDisconnect = () => {
-      if (closed) return;
+      if (!isCurrentRoom()) return;
       clearTimers();
       consecutiveFailures += 1;
       if (consecutiveFailures >= 3) {
@@ -140,7 +144,7 @@ export function useRoomSocket({
     };
 
     const connect = async () => {
-      if (closed) return;
+      if (!isCurrentRoom()) return;
       const human = getHuman();
       if (!human || human.orgId !== orgId) {
         setStatus("fallback");
@@ -154,7 +158,7 @@ export function useRoomSocket({
         try {
           helloToken = await issueRoomSocketTicket(orgId, roomId);
         } catch (err: unknown) {
-          if (closed) return;
+          if (!isCurrentRoom()) return;
           if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
             closed = true;
             clearTimers();
@@ -165,7 +169,7 @@ export function useRoomSocket({
           handleDisconnect();
           return;
         }
-        if (closed) return;
+        if (!isCurrentRoom()) return;
         if (!helloToken) {
           handleDisconnect();
           return;
@@ -184,7 +188,7 @@ export function useRoomSocket({
       socketRef.current = ws;
 
       ws.addEventListener("open", () => {
-        if (closed) {
+        if (!isCurrentRoom()) {
           ws.close();
           return;
         }
@@ -192,7 +196,7 @@ export function useRoomSocket({
       });
 
       ws.addEventListener("message", (ev) => {
-        if (closed || typeof ev.data !== "string") return;
+        if (!isCurrentRoom() || typeof ev.data !== "string") return;
         const parsed = parseRoomSocketFrame(ev.data, roomId);
         if (parsed.kind === "ready") {
           backoffMs = 1000;
@@ -200,8 +204,9 @@ export function useRoomSocket({
           stopFallbackPoll();
           setStatus("live");
           if (pingTimer === null) {
+            onSyncPendingRef.current?.();
             pingTimer = window.setInterval(() => {
-              if (ws.readyState === WebSocket.OPEN) {
+              if (isCurrentRoom() && ws.readyState === WebSocket.OPEN) {
                 ws.send(buildPingFrame());
               }
             }, 25_000);
@@ -268,7 +273,10 @@ export function useRoomSocket({
       });
     };
 
-    void connect();
+    if (typeof WebSocket === "undefined") {
+      setStatus("fallback");
+      startFallbackPoll();
+    } else void connect();
 
     return () => {
       closed = true;
@@ -284,7 +292,7 @@ export function useRoomSocket({
         socket.close(1000, "unmount");
       }
     };
-  }, [attemptEpoch, enabled, orgId, roomId]);
+  }, [attemptEpoch, enabled, orgId, roomId, roomKey]);
 
   const sendTyping = useCallback((isTyping: boolean) => {
     const ws = socketRef.current;

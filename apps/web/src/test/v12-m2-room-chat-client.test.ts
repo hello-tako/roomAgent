@@ -16,6 +16,7 @@ import {
   type TaskComment,
 } from "../api/room-chat";
 import { clearSession, saveSession } from "../api/session";
+import { PendingApprovalCard } from "../console/room/PendingApprovalCard";
 import {
   parseRoomSocketFrame,
   useRoomSocket,
@@ -411,6 +412,30 @@ describe("useRoomSocket ephemeral frames and sendTyping", () => {
     vi.unstubAllGlobals();
   });
 
+  it("shows a title-only moderated thread draft once", async () => {
+    await act(async () => {
+      host.root.render(
+        createElement(PendingApprovalCard, {
+          item: {
+            id: "pending_thread_title",
+            seq: 0,
+            actor_id: "emp_1",
+            actor_name: "Muse",
+            body: "Ship the release",
+            thread_title: "Ship the release",
+            title_only: true,
+            created_at: "2026-12-17T00:00:00Z",
+          },
+          canModerate: true,
+          onDecide: async () => true,
+        }),
+      );
+    });
+    const text = host.container.text();
+    expect(text).toContain("Ship the release");
+    expect(text.split("Ship the release").length - 1).toBe(1);
+  });
+
   it("parses all ephemeral frame types and ignores malformed payloads", () => {
     expect(
       parseRoomSocketFrame(
@@ -451,10 +476,31 @@ describe("useRoomSocket ephemeral frames and sendTyping", () => {
     ).toEqual({ kind: "ignore" });
   });
 
+  it("uses only the new room snapshot cursor, even when the previous snapshot renders during loading", async () => {
+    function Harness(props: { roomId: string; enabled: boolean; lastSeq: number }) {
+      useRoomSocket({ orgId: ORG_ID, ...props, onEvents: vi.fn() });
+      return null;
+    }
+    const show = async (roomId: string, enabled: boolean, lastSeq: number) =>
+      act(async () => host.root.render(createElement(Harness, { roomId, enabled, lastSeq })));
+    await show(ROOM_ID, true, 100);
+    sockets[0]!.dispatchEvent(new Event("open"));
+    expect(JSON.parse(sockets[0]!.sent[0]!).last_seen_seq).toBe(100);
+    await show("room_b", false, 100);
+    await show("room_b", false, 90);
+    await show("room_b", true, 7);
+    sockets[1]!.dispatchEvent(new Event("open"));
+    expect(JSON.parse(sockets[1]!.sent[0]!).last_seen_seq).toBe(7);
+    await show("room_c", true, 5);
+    sockets[2]!.dispatchEvent(new Event("open"));
+    expect(JSON.parse(sockets[2]!.sent[0]!).last_seen_seq).toBe(5);
+  });
+
   it("routes ephemeral frames without touching lastSeqRef or events, rate-limits sendTyping, and keeps revoked halt intact", async () => {
     const receivedEvents: unknown[] = [];
     const receivedEphemeral: RoomEphemeralEvent[] = [];
     const receivedHints: string[] = [];
+    const syncPending = vi.fn();
     let sendTypingFn: (isTyping: boolean) => void = () => {};
     let currentStatus: RoomSocketStatus = "connecting";
 
@@ -466,6 +512,7 @@ describe("useRoomSocket ephemeral frames and sendTyping", () => {
         lastSeq: 0,
         onEvents: (evts) => receivedEvents.push(...evts),
         onStateChangeHint: (hint) => receivedHints.push(hint),
+        onSyncPending: syncPending,
         onEphemeralEvent: (ev) => receivedEphemeral.push(ev),
       });
       sendTypingFn = api.sendTyping;
@@ -559,6 +606,11 @@ describe("useRoomSocket ephemeral frames and sendTyping", () => {
       },
       { v: 1, type: "pair.knock", data: { agent_name: "Claude" } },
       { v: 1, type: "message.pending_approval", data: { draft_id: "drf_1" } },
+      {
+        v: 1,
+        type: "message.pending_approval.resolved",
+        data: { id: "drf_1", status: "approved" },
+      },
     ];
 
     await act(async () => {
@@ -575,6 +627,7 @@ describe("useRoomSocket ephemeral frames and sendTyping", () => {
       "thread.reply.created",
       "pair.knock",
       "message.pending_approval",
+      "message.pending_approval.resolved",
     ]);
     expect(receivedEvents).toHaveLength(1);
     expect(receivedHints).toEqual([]);
@@ -614,6 +667,9 @@ describe("useRoomSocket ephemeral frames and sendTyping", () => {
     secondSocket.readyState = FakeWebSocket.OPEN;
     await act(async () => {
       secondSocket.dispatchEvent(new Event("open"));
+      secondSocket.dispatchEvent(
+        new MessageEvent("message", { data: JSON.stringify({ v: 1, type: "session.ready" }) }),
+      );
     });
     const hello = JSON.parse(secondSocket.sent[0] ?? "{}") as {
       type: string;
@@ -621,6 +677,7 @@ describe("useRoomSocket ephemeral frames and sendTyping", () => {
     };
     expect(hello.type).toBe("session.hello");
     expect(hello.last_seen_seq).toBe(12);
+    expect(syncPending).toHaveBeenCalledTimes(2);
 
     // session.revoked still halts cleanly and calls notifyUnauthorized once.
     const unauth = vi.fn();

@@ -360,6 +360,7 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     const cr = await api(eKey, `/orgs/${org.id}/agents/${emp.id}/push-targets`, tok, "POST", {
       kind: "webhook",
       url: "https://agent.kumiro.test/wake",
+      events: ["room.message.created"],
     });
     expect(cr.status).toBe(201);
     const created = (await cr.json()) as { id: string; signing_secret: string };
@@ -391,6 +392,7 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     const rebind = await api(eKey, `/orgs/${org.id}/agents/${emp.id}/push-targets`, tok, "POST", {
       kind: "webhook",
       url: "https://rebind.example.com/hook",
+      events: ["room.message.created"],
     });
     const rebindId = ((await rebind.json()) as { id: string }).id;
     let hookHit = false;
@@ -785,5 +787,94 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     ).deliveries.find((d) => d.employeeId === emp.id);
     expect(staleDeliv?.status).toBe("failed");
     expect(staleDeliv?.detail).toBe("RUNNER_STALE_TIMEOUT");
+  });
+
+  it("routes approve_before_post output through shared moderation without draft deltas", async () => {
+    const { org, owner, emp, tok, room, stub } = await seed("G2 Moderated Runner");
+    await env.DB.prepare(
+      `UPDATE employees SET moderation_mode = 'approve_before_post' WHERE id = ?`,
+    )
+      .bind(emp.id)
+      .run();
+    const rEnv = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      V9_STREAMING_ENABLED: "1",
+      ENV: "staging-kumiro",
+      WEBHOOK_ENCRYPTION_KEY: ENC,
+      BILLING_ENABLED: "0",
+      AGENT_DELIVERY: { send: async () => {} },
+      DEAD_LETTER: { send: async () => {} },
+    });
+    await api(rEnv, `/orgs/${org.id}/agents/${emp.id}/runner`, tok, "PUT", {
+      provider: "openai",
+      model: "gpt-4o-mini",
+      api_key: "sk-moderated-runner",
+      monthly_budget_cents: 500,
+    });
+    const trigger = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "Queue this reply",
+      idempotencyKey: "g2_moderated_trigger",
+      mentionsJson: JSON.stringify([emp.id]),
+    });
+    const job: HostedRunnerQueueJob = {
+      kind: "v7_hosted_runner",
+      org_id: org.id,
+      room_id: room.id,
+      employee_id: emp.id,
+      trigger_seq: trigger.event!.seq,
+      trigger_event_id: trigger.event!.event_id,
+      actor_type: "human",
+      actor_id: owner.actorId,
+      body: "Queue this reply",
+      attempt: 1,
+    };
+    let capturedBody: Record<string, unknown> = {};
+    const fetcher: typeof fetch = async (_input, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return Response.json({
+        choices: [{ message: { content: "Pending moderated reply" } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      });
+    };
+    const result = await executeHostedRunnerJob(rEnv, job, fetcher);
+    expect(result.outcome).toBe("queued");
+    expect(capturedBody?.stream).toBeUndefined();
+    const pending = await env.DB.prepare(
+      `SELECT body, status, metadata_json FROM v11_pending_agent_messages WHERE org_id = ? AND room_id = ? AND employee_id = ?`,
+    )
+      .bind(org.id, room.id, emp.id)
+      .first<{ body: string; status: string; metadata_json: string }>();
+    expect(pending).toMatchObject({ body: "Pending moderated reply", status: "pending" });
+    expect(JSON.parse(pending!.metadata_json)).toMatchObject({ source: "hosted_runner" });
+    expect(
+      (await stub.history({ ...owner, roomId: room.id, limit: 20 })).events.some(
+        (event) => event.type === "message.created" && event.data.actor_id === emp.id,
+      ),
+    ).toBe(false);
+    expect(
+      await env.DB.prepare(
+        `SELECT status FROM hosted_runner_runs WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ?`,
+      )
+        .bind(org.id, room.id, emp.id, trigger.event!.seq)
+        .first<{ status: string }>(),
+    ).toEqual({ status: "completed" });
+    expect(
+      (
+        await stub.listDeliveries({ ...owner, roomId: room.id, seq: trigger.event!.seq })
+      ).deliveries.find((delivery) => delivery.employeeId === emp.id),
+    ).toMatchObject({ status: "done", detail: "PENDING_APPROVAL" });
+
+    await env.DB.prepare(`UPDATE employees SET moderation_mode = 'read_only' WHERE id = ?`)
+      .bind(emp.id)
+      .run();
+    let providerHit = false;
+    const skipped = await executeHostedRunnerJob(rEnv, job, async () => {
+      providerHit = true;
+      return Response.json({ choices: [{ message: { content: "must not run" } }] });
+    });
+    expect(skipped).toEqual({ outcome: "skipped", reason: "AGENT_READ_ONLY" });
+    expect(providerHit).toBe(false);
   });
 });

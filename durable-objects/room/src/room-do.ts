@@ -4843,7 +4843,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
       const wantBridges = v7Enabled && options?.includeBridges !== false && body.trim().length > 0;
       const wantWakes = v7Enabled && options?.allowAgentWakes !== false && targets.length > 0;
       const wantMcpEvents =
-        mcpEventsEnabled && options?.includeMcpEvents === true && Boolean(this.env.DB);
+        mcpEventsEnabled &&
+        options?.allowAgentWakes !== false &&
+        options?.includeMcpEvents === true &&
+        Boolean(this.env.DB);
       if (!wantBridges && !wantWakes && !wantMcpEvents) {
         return;
       }
@@ -5011,11 +5014,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
               .bind(orgId, roomId, orgId)
               .first<{ ok: number }>();
             isSpeculative = specRow?.ok === 1;
-          } catch (err) {
-            isSpeculative = !/no such table:\s*v10_room_branches/i.test(String(err));
+          } catch {
+            isSpeculative = true;
+            console.warn("mcp_events.branch_check_unavailable");
           }
           if (!isSpeculative) {
-            const allowMcpWakes = options?.allowAgentWakes !== false;
             const payloadJson = JSON.stringify({
               room_id: roomId,
               seq,
@@ -5039,7 +5042,6 @@ export class RoomDO extends DurableObject<RoomEnv> {
                 subscribed = [];
               }
               if (
-                allowMcpWakes &&
                 mentionSet.has(sub.employee_id) &&
                 subscribed.includes("room.message.mentioned")
               ) {

@@ -15,6 +15,7 @@ import {
   parseLimits,
   planForProduct,
   productForPlan,
+  uniqueDodoProductAssignment,
 } from "../../../apps/api/src/billing-plans";
 import {
   BILLING_CURRENCY,
@@ -344,5 +345,47 @@ describe("canonical plan catalog (packages/domain/src/plans.ts)", () => {
     expect(productForPlan(env, "team_yearly")).toBeNull();
     expect(planForProduct(env, "pdt_placeholderPro01")).toBe("pro_monthly");
     expect(planForProduct(env, "pdt_unknownProduct99")).toBeNull();
+  });
+
+  it("disables checkout and webhook mapping only for conflicting Dodo products", () => {
+    const env = {
+      DODO_PRODUCT_PRO_MONTHLY: "pdt_duplicate01",
+      DODO_PRODUCT_TEAM_YEARLY: " pdt_duplicate01 ",
+      DODO_PRODUCT_PRO_YEARLY: " pdt_uniqueYearly ",
+    };
+    expect(productForPlan(env, "pro_monthly")).toBeNull();
+    expect(productForPlan(env, "team_yearly")).toBeNull();
+    expect(planForProduct(env, "pdt_duplicate01")).toBeNull();
+    expect(productForPlan(env, "pro_yearly")).toBe("pdt_uniqueYearly");
+    expect(planForProduct(env, "pdt_uniqueYearly")).toBe("pro_yearly");
+  });
+
+  it("fails closed for malformed Dodo environment input", () => {
+    expect(productForPlan(null, "pro_monthly")).toBeNull();
+    expect(planForProduct(null, "pdt_validProduct1")).toBeNull();
+    expect(productForPlan("invalid", "pro_monthly")).toBeNull();
+    expect(planForProduct("invalid", "pdt_validProduct1")).toBeNull();
+  });
+
+  it("keeps standard and extended Dodo products one-to-one", () => {
+    const env = {
+      DODO_PRODUCT_PRO_MONTHLY: "pdt_shared01",
+      DODO_PRODUCT_BUSINESS_MONTHLY: " pdt_shared01 ",
+      DODO_PRODUCT_BUSINESS_YEARLY: "pdt_businessYear01",
+    };
+
+    expect(uniqueDodoProductAssignment(env, "pdt_shared01")).toBeNull();
+    expect(productForPlan(env, "pro_monthly")).toBeNull();
+    expect(planForProduct(env, "pdt_shared01")).toBeNull();
+    expect(uniqueDodoProductAssignment(env, "pdt_businessYear01")).toMatchObject({
+      planCode: "business_yearly",
+      tier: "business",
+      interval: "yearly",
+    });
+    const duplicateExtendedEnv = {
+      DODO_PRODUCT_BUSINESS_MONTHLY: "pdt_extendedDup01",
+      DODO_PRODUCT_ENTERPRISE_YEARLY: "pdt_extendedDup01",
+    };
+    expect(uniqueDodoProductAssignment(duplicateExtendedEnv, "pdt_extendedDup01")).toBeNull();
   });
 });

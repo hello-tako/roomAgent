@@ -16,9 +16,11 @@ import {
   PLAN_LIMITS,
   TEAM_MAX_SEATS,
   TEAM_MIN_SEATS,
+  configuredDodoProductAssignments,
   isPaidPlan,
-  planForProduct,
   productForPlan,
+  uniqueDodoProductAssignment,
+  type DodoProductAssignment,
   type PaidPlanCode,
   type PlanCode,
 } from "./billing-plans";
@@ -430,6 +432,30 @@ export function isExtendedTier(tier: ExtendedPlanTier): tier is "business" | "en
   return tier === "business" || tier === "enterprise";
 }
 
+type ProductAssignment = {
+  productId: DodoProductAssignment["productId"];
+  planCode: DodoProductAssignment["planCode"];
+  tier: ExtendedPlanTier;
+  interval: BillingInterval;
+  dbPlanCode: PaidPlanCode;
+};
+
+function uniqueProductAssignment(env: BillingEnv, productId: string): ProductAssignment | null {
+  const assignment = uniqueDodoProductAssignment(env, productId);
+  if (!assignment) return null;
+  const tier = assignment.tier as ExtendedPlanTier;
+  const interval = assignment.interval as BillingInterval;
+  return {
+    ...assignment,
+    tier,
+    interval,
+    dbPlanCode:
+      tier === "pro" || tier === "team"
+        ? (assignment.planCode as PaidPlanCode)
+        : (toDbPlanCode(tier, interval) as PaidPlanCode),
+  };
+}
+
 export function parseExtendedTier(raw: unknown): ExtendedPlanTier | null {
   if (typeof raw !== "string") return null;
   const s = raw.trim().toLowerCase();
@@ -476,19 +502,12 @@ export function resolveProductIdForTier(
   tier: ExtendedPlanTier,
   interval: BillingInterval,
 ): string | null {
-  if (tier === "pro" || tier === "team") {
-    const code = `${tier}_${interval}`;
-    if (isPaidPlan(code)) return productForPlan(env, code);
-    return null;
-  }
-  if (isExtendedTier(tier)) {
-    const envKey = `DODO_PRODUCT_${tier.toUpperCase()}_${interval.toUpperCase()}`;
-    const raw = (env as unknown as Record<string, unknown>)[envKey];
-    return typeof raw === "string" && /^pdt_[A-Za-z0-9_-]{8,64}$/.test(raw.trim())
-      ? raw.trim()
-      : null;
-  }
-  return null;
+  const planCode = `${tier}_${interval}`;
+  const assignment = configuredDodoProductAssignments(env).find(
+    (candidate) => candidate.planCode === planCode,
+  );
+  if (!assignment || uniqueProductAssignment(env, assignment.productId) === null) return null;
+  return assignment.productId;
 }
 
 export function resolvePlanForProductId(
@@ -504,30 +523,15 @@ export function resolvePlanForProductId(
   if (typeof productId !== "string") return null;
   const trimmed = productId.trim();
   if (!trimmed) return null;
-  const std = planForProduct(env, trimmed);
-  if (std) {
-    const tier: PlanTier = std.startsWith("team_") ? "team" : "pro";
-    const interval: BillingInterval = std.endsWith("_yearly") ? "yearly" : "monthly";
-    return { dbPlanCode: std, planCode: std, tier, interval };
-  }
+  const assignment = uniqueProductAssignment(env, trimmed);
+  if (!assignment) return null;
   if (
-    options.allowExtended !== false &&
-    isUltraFlagEnabled(env, "BILLING_EXTENDED_PLANS_ENABLED")
+    isExtendedTier(assignment.tier) &&
+    (options.allowExtended === false || !isUltraFlagEnabled(env, "BILLING_EXTENDED_PLANS_ENABLED"))
   ) {
-    for (const tier of ["business", "enterprise"] as const) {
-      for (const interval of ["monthly", "yearly"] as const) {
-        if (resolveProductIdForTier(env, tier, interval) === trimmed) {
-          return {
-            dbPlanCode: interval === "yearly" ? "team_yearly" : "team_monthly",
-            planCode: `${tier}_${interval}`,
-            tier,
-            interval,
-          };
-        }
-      }
-    }
+    return null;
   }
-  return null;
+  return assignment;
 }
 
 function envNonNegInt(raw: unknown, fallback: number): number {

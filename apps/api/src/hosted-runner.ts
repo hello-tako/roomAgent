@@ -22,6 +22,7 @@ import { saveParticipantMode } from "./sse-stream";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { recordServerUsageMeters } from "./w7-metering-billing";
+import { getEmployeeModerationMode, moderateEmployeeMessageIfNeeded } from "./v11-moderation";
 import {
   WebhookKeyMissingError,
   assertSafeWebhookUrl,
@@ -871,8 +872,6 @@ export async function executeHostedRunnerJob(
     return { outcome: "skipped" as const };
   if (job.actor_type === "employee" && job.actor_id === job.employee_id)
     return { outcome: "skipped" as const };
-  if (await isRoomReadonly(env, job.org_id, job.room_id, job.employee_id))
-    return { outcome: "skipped" as const, reason: "NO_PERMISSION" };
   const threadTriggerMessageId =
     typeof job.trigger_message_id === "string" && job.trigger_message_id.length > 0
       ? job.trigger_message_id
@@ -921,6 +920,13 @@ export async function executeHostedRunnerJob(
       })
       .catch(() => {});
   };
+
+  const roomRoleReadonly = await isRoomReadonly(env, job.org_id, job.room_id, job.employee_id);
+  const moderationMode = await getEmployeeModerationMode(env.DB, job.org_id, job.employee_id);
+  if (roomRoleReadonly || moderationMode === "read_only") {
+    await emitSkip("AGENT_READ_ONLY", "Agent is configured as read-only.");
+    return { outcome: "skipped" as const, reason: "AGENT_READ_ONLY" };
+  }
 
   const runner = await env.DB.prepare(SQL.getActive).bind(job.org_id, job.employee_id).first<{
     id: string;
@@ -1241,7 +1247,10 @@ export async function executeHostedRunnerJob(
   await ack("working", `Running ${runner.provider}/${runner.model}`);
 
   const runnerStartedAtMs = Date.now();
-  const streamingEnabled = isUltraFlagEnabled(env, "V9_STREAMING_ENABLED");
+  // Draft deltas are only safe in auto mode. Queued/read-only modes must keep the
+  // generated body private until shared moderation has allowed publication.
+  const streamingEnabled =
+    moderationMode === "auto" && isUltraFlagEnabled(env, "V9_STREAMING_ENABLED");
   const streamId = makeG2Id("strm");
   const emitDelta =
     streamingEnabled && !summary && !isThreadReply
@@ -1326,7 +1335,54 @@ export async function executeHostedRunnerJob(
   let errMsg = redactSecrets(res.error),
     httpStatus = res.status;
 
-  if (res.ok) {
+  const outputIdempotencyKey = isThreadReply
+    ? `hrun_t_${String(-runTriggerSeq)}_${job.employee_id.slice(-16)}`
+    : `hrun_${job.trigger_seq}_${job.employee_id.slice(-16)}`;
+  const outputBody = redactSecrets(res.ok ? res.reply : "").slice(0, 3800);
+  let moderationDenied = false;
+
+  if (res.ok && !summary && moderationMode === "approve_before_post") {
+    const moderation = await moderateEmployeeMessageIfNeeded(env, {
+      orgId: job.org_id,
+      roomId: job.room_id,
+      employeeId: job.employee_id,
+      body: outputBody,
+      ...(isThreadReply ? { threadId } : {}),
+      metadata: {
+        source: "hosted_runner",
+        idempotency_key: outputIdempotencyKey,
+        ...(job.trigger_seq > 0 ? { reply_to_seq: job.trigger_seq } : {}),
+      },
+    });
+    if (moderation.action === "queued") {
+      await env.DB.prepare(SQL.settleRun)
+        .bind(
+          "completed",
+          res.pt,
+          res.ct,
+          settledCost - reservedCents,
+          null,
+          new Date().toISOString(),
+          ...runKey,
+          nowIso,
+        )
+        .run();
+      await ack("done", "PENDING_APPROVAL");
+      await beat(0);
+      return {
+        outcome: "queued" as const,
+        pending_message_id: moderation.id,
+        cost_cents: settledCost,
+      };
+    }
+    if (moderation.action === "deny") {
+      moderationDenied = true;
+      errMsg = `${moderation.code}: ${moderation.message}`;
+      httpStatus = moderation.status;
+    }
+  }
+
+  if (res.ok && !moderationDenied) {
     const posted = summary
       ? await stub.note({
           ...actor,
@@ -1336,10 +1392,8 @@ export async function executeHostedRunnerJob(
         })
       : await stub.postMessage({
           ...actor,
-          body: redactSecrets(res.reply).slice(0, 3800),
-          idempotencyKey: isThreadReply
-            ? `hrun_t_${String(-runTriggerSeq)}_${job.employee_id.slice(-16)}`
-            : `hrun_${job.trigger_seq}_${job.employee_id.slice(-16)}`,
+          body: outputBody,
+          idempotencyKey: outputIdempotencyKey,
           replyToSeq: isThreadReply
             ? job.trigger_seq > 0
               ? job.trigger_seq
@@ -1389,6 +1443,11 @@ export async function executeHostedRunnerJob(
     )
     .run();
   const nonRetryableErr =
+    moderationDenied ||
+    redactedErrMsg.startsWith("AGENT_READ_ONLY") ||
+    redactedErrMsg.startsWith("NOT_MEMBER") ||
+    redactedErrMsg.startsWith("INVALID_INPUT") ||
+    redactedErrMsg.startsWith("RATE_LIMITED") ||
     redactedErrMsg.startsWith("SSRF_BLOCKED") ||
     redactedErrMsg === "MISSING_BASE_URL" ||
     redactedErrMsg === "INVALID_URL" ||

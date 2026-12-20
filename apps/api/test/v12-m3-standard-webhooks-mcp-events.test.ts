@@ -1,4 +1,5 @@
 import { buildTaskEvent, createId } from "@ai-company/domain";
+import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { handleQueue } from "../src/events/consumer";
@@ -333,6 +334,34 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
       ).status,
     ).toBe(400);
 
+    for (const kind of ["standard_webhooks", "mcp_event"]) {
+      const conflict = await api(
+        bindings,
+        `/orgs/${org.id}/agents/${emp.id}/push-targets`,
+        bearer,
+        "POST",
+        {
+          kind,
+          signature_format: "kumiro_v1",
+          url: "https://hooks.kumiro.test/bad-sig",
+        },
+      );
+      expect(conflict.status).toBe(400);
+    }
+
+    const missingKms = await api(
+      withEnv({
+        V7_GATEWAY_ENABLED: "1",
+        KMS_MASTER_KEK: "short",
+        WEBHOOK_ENCRYPTION_KEY: makeKmsMaterial(),
+      }),
+      `/orgs/${org.id}/agents/${emp.id}/push-targets`,
+      bearer,
+      "POST",
+      { kind: "standard_webhooks", url: "https://hooks.kumiro.test/strict-kms" },
+    );
+    expect(missingKms.status).toBe(503);
+
     const std = await createTarget({
       kind: "standard_webhooks",
       url: "https://hooks.kumiro.test/std",
@@ -503,8 +532,9 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
       message: { body: "hello" },
     });
 
-    // 6. legacy webhook: backward compatible with room.message.created mention wake & kumiro_v1
-    const legRes = await deliver(legacy.id, "room.message.created");
+    // RoomDO now distinguishes a targeted mention from an ordinary message.
+    expect((await deliver(legacy.id, "room.message.created")).called).toBe(false);
+    const legRes = await deliver(legacy.id, "room.message.mentioned");
     expect(legRes.outcome).toEqual({ outcome: "delivered", httpStatus: 200 });
     expect(
       await verifyWebhookSignature(
@@ -515,7 +545,7 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
     ).toBe(true);
     expect(JSON.parse(legRes.rawBody)).toMatchObject({
       id: legRes.job.event_id,
-      type: "room.message.created",
+      type: "room.message.mentioned",
       data: { body: "hello" },
     });
   });
@@ -633,6 +663,32 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
     }
     expect(await countSubs()).toBe(0);
 
+    // A valid echo that arrives after the shared fetch/body deadline must be rejected.
+    const clock = vi.spyOn(Date, "now");
+    try {
+      const delayed = await subscribeMcpEvents(
+        bindings,
+        {
+          orgId: org.id,
+          roomId: room.id,
+          employeeId: emp.id,
+          events: ["task.assigned"],
+          callbackUrl: "https://hooks.example.com/cb",
+        },
+        {
+          fetcher: echoChallengeFetcher((challenge) => {
+            clock.mockReturnValue(Date.now() + 5_001);
+            return Response.json({ challenge });
+          }),
+          dnsFetcher: publicDns,
+        },
+      );
+      expect(delayed).toMatchObject({ ok: false, code: "CHALLENGE_FAILED" });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await countSubs()).toBe(0);
+
     // Fail-closed when KMS KEK is missing
     const kmsFail = await subscribeMcpEvents(
       noKms,
@@ -736,6 +792,91 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
       subscriptionId: created.subscription_id,
     });
     expect(revokedAgain).toMatchObject({ ok: false, status: 404 });
+  });
+
+  it("suppresses MCP wakes for disabled bridges, inbound webhooks, system events and unavailable branch state", async () => {
+    const { org, owner, room, emp } = await seedWorkspace("MCP wakes");
+    const scope = { orgId: org.id, roomId: room.id };
+    const sub = await subscribeMcpEvents(
+      withEnv({ KMS_MASTER_KEK: makeKmsMaterial() }),
+      {
+        ...scope,
+        employeeId: emp.id,
+        events: ["room.message.created", "room.message.mentioned"],
+        callbackUrl: "https://agent.example.com/events",
+      },
+      { fetcher: echoChallengeFetcher(), dnsFetcher: publicDns },
+    );
+    expect(sub.ok).toBe(true);
+    const stub = roomStub(org.id, room.id);
+    const events: string[] = [];
+    let unavailable = false;
+    await runInDurableObject(stub, (instance) => {
+      const original = (instance as unknown as { env: Env }).env;
+      const DB = Object.create(original.DB, {
+        prepare: {
+          value: (sql: string) => {
+            if (unavailable && sql.includes("v10_room_branches"))
+              throw new Error("no such table: v10_room_branches");
+            return original.DB.prepare(sql);
+          },
+        },
+      });
+      Object.defineProperty(instance, "env", {
+        configurable: true,
+        value: Object.create(original, {
+          DB: { value: DB },
+          AGENT_DELIVERY: {
+            value: {
+              send: async (job: McpEventQueueJob) => {
+                events.push(job.event_type);
+              },
+            },
+          },
+        }),
+      });
+    });
+    const message = { ...scope, body: "External", mentionsJson: JSON.stringify([emp.id]) };
+    const fromBridge = (allowAgentTrigger: boolean) =>
+      stub.postExternalBridgeMessage({
+        ...message,
+        employeeId: emp.id,
+        bridgeId: "fixture",
+        platform: "telegram",
+        externalSender: "fixture",
+        allowAgentTrigger,
+        idempotencyKey: crypto.randomUUID(),
+      });
+    expect((await fromBridge(false)).decision).toBe("ALLOW");
+    expect(
+      (
+        await stub.postInboundWebhookMessage({
+          ...message,
+          hookId: "fixture",
+          hookName: "Fixture",
+          createdBy: owner.actorId,
+          idempotencyKey: crypto.randomUUID(),
+        })
+      ).decision,
+    ).toBe("ALLOW");
+    expect(
+      (
+        await stub.emitSystemEvent({
+          ...scope,
+          type: "task.updated",
+          data: {},
+          wakeEmployeeIds: [emp.id],
+          wakeBody: "Private",
+        })
+      ).decision,
+    ).toBe("ALLOW");
+    expect(events).toEqual([]);
+    unavailable = true;
+    expect((await fromBridge(true)).decision).toBe("ALLOW");
+    expect(events).toEqual([]);
+    unavailable = false;
+    expect((await fromBridge(true)).decision).toBe("ALLOW");
+    expect(events.sort()).toEqual(["room.message.created", "room.message.mentioned"]);
   });
 
   it("delivers signed MCP event notifications via queue, retries 5xx to DEAD_LETTER, and filters mentions & speculative branches", async () => {
@@ -945,6 +1086,25 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
       ].sort(),
     );
 
+    queued.length = 0;
+    const muted = makeBatch(
+      DOMAIN_EVENTS_QUEUE,
+      [
+        { source: "inbound_webhook" },
+        { bridge_allow_agent_trigger: false },
+        { agent_turn_paused: true },
+      ].map((payload) => ({
+        event_id: createId("evt"),
+        org_id: org.id,
+        room_id: room.id,
+        type: "message.created",
+        payload: { ...payload, mentions: [emp.id] },
+      })),
+    );
+    await handleQueue(muted.batch, bindings);
+    expect(muted.acked).toEqual([0, 1, 2]);
+    expect(queued).toEqual([]);
+
     // 5. Speculative branch room is skipped
     const specRoom = await store.createRoom(org.id, { name: "Speculative", departmentId: null });
     await roomStub(org.id, specRoom.id).join({ ...owner, roomId: specRoom.id, employeeId: emp.id });
@@ -1024,6 +1184,15 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
       attempt: 1,
     };
     const ssrfFetch = vi.fn<typeof fetch>();
+    const noDns = vi.fn<typeof fetch>();
+    expect(
+      await executeMcpEventJob(
+        bindings,
+        { ...ssrfJob, replay: true, event_type: "room.message.created" },
+        { dnsFetcher: noDns },
+      ),
+    ).toEqual({ outcome: "skipped" });
+    expect(noDns).not.toHaveBeenCalled();
     const ssrfRes = await executeMcpEventJob(bindings, ssrfJob, {
       fetcher: ssrfFetch,
       dnsFetcher: privateDns,
