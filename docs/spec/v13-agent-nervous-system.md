@@ -59,6 +59,12 @@ only `POST /wake` with `X-Kumiro-Signature: t=<unix>,v1=<hmac_sha256>` over
 `<timestamp>.<raw_body>`, rejects payloads older than five minutes and caps
 payloads at 1 MiB. Configure `webhook_server.secret_env` to enable it.
 
+The native backend path remains AgentDO stream delivery plus the existing
+`AGENT_DELIVERY` queue. A RoomDO-owned webhook outbox and public
+`wake_configure` / `breaker_reset` routes are outside this commit. They require
+an explicit production rollout design for encrypted webhook credentials and
+Queue consumer wiring.
+
 ## Orchestration contract
 
 Use the existing DAG and workflow primitives for `plan → execute → test → review → fix`. Every run must carry a task id, dependency set, lease paths, deadline, budget and maximum rounds. `LOOP_GUARD`, `TIMEOUT`, `INSTANCE_FAILED` and budget holds require the existing governance path. Merge, production deploy, secret changes and destructive operations remain explicit policy gates.
