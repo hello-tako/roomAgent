@@ -353,8 +353,15 @@ function decomposeGoalToNodes(
     },
   ];
 
+  let implementer: string | null = null;
   return templates.map((tpl, idx) => {
-    const matched = matchBestAgent(candidates, tpl.keywords, idx);
+    const matched = matchBestAgent(
+      candidates,
+      tpl.keywords,
+      idx,
+      tpl.key === "step_3_verify" ? implementer : null,
+    );
+    if (tpl.key === "step_2_implement") implementer = matched?.employee_id ?? null;
     return {
       key: tpl.key,
       title: tpl.title,
@@ -1083,8 +1090,8 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       let finalAssignee: string | null = null;
       let persistedNodeAssignee: string | null = node.assignee_id;
 
-      // Initial nodes with no unresolved blockers get assigned immediately in TaskDO.
-      if (node.depends_on.length === 0 && node.assignee_id) {
+      // TaskDO keeps dependent nodes BLOCKED until their last parent completes.
+      if (node.assignee_id && (creatorEmployeeId || node.depends_on.length === 0)) {
         const assigned = await taskStub.execute({
           orgId: actor.orgId,
           actorType: assignActorType,

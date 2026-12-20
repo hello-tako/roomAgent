@@ -2972,10 +2972,19 @@ export class TaskDO extends DurableObject<TaskEnv> {
     data: Record<string, string | number | boolean | null>,
   ): Promise<void> {
     try {
+      const review =
+        type === "task.assigned" &&
+        typeof data.task_id === "string" &&
+        this.ctx.storage.sql
+          .exec(
+            "SELECT 1 FROM dag_nodes WHERE task_id=? AND node_key IN ('review','step_3_verify')",
+            data.task_id,
+          )
+          .toArray().length > 0;
       await this.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).pushStreamEvent({
         orgId,
         employeeId,
-        type,
+        type: review ? "review.requested" : type,
         data,
       });
     } catch {

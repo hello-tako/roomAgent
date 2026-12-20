@@ -770,6 +770,7 @@ describe("Wave W2 runtime & interoperability", () => {
     for (const key of ["spec", "impl_be", "impl_ui", "qa_run", "release_note"]) {
       const t = byKey.get(key)!;
       const [assignee, provider, model] = taskProviders[key]!;
+      expect(t.assignee_id).toBe(assignee);
       const costRes = await checkAndRecordTaskCost(onEnv, {
         orgId: org.id,
         roomId: room.id,
