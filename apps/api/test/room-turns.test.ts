@@ -38,6 +38,18 @@ async function setup() {
       ),
       env,
     );
+  const wakeApi = (bearer = auth) =>
+    worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${orgId}/rooms/${roomId}/ops/wake/breaker-reset`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+          body: "{}",
+        },
+      ),
+      env,
+    );
   let index = 0;
   const say = (i: number, to: number) =>
     room.postMessage({
@@ -49,7 +61,7 @@ async function setup() {
       mentionsJson: JSON.stringify([ids[to]]),
       idempotencyKey: `placeholder-turn-${++index}`,
     });
-  return { room, owner, roomId, ids, api, say, other };
+  return { room, owner, roomId, ids, api, wakeApi, say, other };
 }
 
 it("delivers a four-agent chain beyond depth two and stops on the configured turn", async () => {
@@ -80,7 +92,7 @@ it("delivers a four-agent chain beyond depth two and stops on the configured tur
 });
 
 it("blocks alternating agents independently of the cap and allows only owner resume", async () => {
-  const { api, say, other } = await setup();
+  const { api, say, other, wakeApi } = await setup();
   for (let i = 0; i < 6; i++) expect((await say(i % 2, 1 - (i % 2))).decision).toBe("ALLOW");
   expect((await say(0, 1)).reason).toBe("TURN_CAP");
   expect(await (await api()).json()).toMatchObject({
@@ -95,6 +107,8 @@ it("blocks alternating agents independently of the cap and allows only owner res
     reason: null,
     cooldown_until: null,
   });
+  const wakeReset = await wakeApi();
+  expect(wakeReset.status).toBe(200);
   expect((await say(0, 1)).decision).toBe("ALLOW");
 });
 

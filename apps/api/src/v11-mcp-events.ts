@@ -12,10 +12,14 @@ import {
 } from "./webhooks-route";
 
 export const MCP_EVENT_TYPES = [
+  "message.created",
+  "mention.created",
   "room.message.created",
   "room.message.mentioned",
   "task.assigned",
   "task.updated",
+  "review.requested",
+  "lease.expiring",
   "approval.requested",
 ] as const;
 
