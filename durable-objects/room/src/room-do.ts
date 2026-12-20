@@ -2289,12 +2289,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (typeof event.data.bridge_allow_agent_trigger === "boolean") {
       payload.bridge_allow_agent_trigger = event.data.bridge_allow_agent_trigger;
     }
+    // messageAudience already restricted targets to eligible recipients.
     const deliveries = await Promise.allSettled(
       targets.map((employeeId) =>
         this.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).pushStreamEvent({
           orgId,
           employeeId,
-          type: "room.message",
+          eventId: event.event_id,
+          type: payload.mentions_json ? "mention.created" : "message.created",
           data: payload,
         }),
       ),
