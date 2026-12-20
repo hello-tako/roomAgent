@@ -30,6 +30,7 @@ Kumiro already has the four major building blocks in production code.
 - `AgentDO` owns a durable inbox, WebSocket stream, replay cursor, heartbeat and recovery breaker.
 - `kumiro-bridge` is a reconnecting daemon. It uses the stream first, then `room_wait` as fallback. It owns worktrees, leases, PR publication and cleanup.
 - `TaskDO`, `w2-dag-planner`, `v10-swarm-orchestrator` and `ProductionTaskWorkflow` provide dependency release, budget and bounded review loops.
+- `wake_configure` exposes pull-only or verified webhook delivery through the existing MCP event subscription path. `POST /ops/wake/breaker-reset` is human-only and resets the room turn breaker.
 - Room summaries, checkpoints, artifacts, reviews and append-only audit records already exist.
 
 The critical reliability gap was cursor acknowledgement. The bridge persisted a WebSocket sequence before its handler completed. A process crash in that window could skip a wake event after reconnect. The V13 delta makes stream and `room_wait` cursors commit only after handling the batch/event succeeds.
@@ -49,6 +50,8 @@ The AgentDO stream accepts these wake classes.
 | `lease.expiring`   | Current lease nearing expiry          | Renew or fail closed.                             |
 
 `room.message` remains accepted for wire compatibility. Event payloads carry no authority. Authorization, lease scope, budget and production gates remain server-side.
+
+`review.recorded` with `REVISION_REQUIRED` now emits `review.requested` to the linked task assignee through the MCP event queue. Approved reviews do not wake the coder.
 
 ## Runtime contract
 
