@@ -53,6 +53,13 @@ export const configSchema = z.object({
     })
     .default({}),
   reviewer_by_room: z.record(z.string()).default({}),
+  webhook_server: z
+    .object({
+      host: z.string().min(1).default("127.0.0.1"),
+      port: z.number().int().min(1).max(65535).default(8788),
+      secret_env: z.string().min(1).default("KUMIRO_WAKE_WEBHOOK_SECRET"),
+    })
+    .optional(),
   agents: z
     .array(
       z

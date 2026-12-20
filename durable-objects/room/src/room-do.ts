@@ -190,7 +190,7 @@ export interface RoomDeliveryRecord {
 
 type Rec = Record<string, unknown>;
 type RoomHeartbeatCommand = ActorCommand & {
-  state?: "online" | "idle" | "offline" | "overloaded";
+  state?: "online" | "busy" | "idle" | "offline" | "overloaded";
   activeWorkCount?: number;
   deliveryMode?: DeliveryMode;
   nowMs?: number;
@@ -274,7 +274,7 @@ interface AppliedEvent {
   envelope: RoomEnvelope;
 }
 
-type Presence = "online" | "idle" | "away" | "offline" | "overloaded";
+type Presence = "online" | "busy" | "idle" | "away" | "offline" | "overloaded";
 
 const DELIVERY_RANK: Record<DeliveryStatus, number> = {
   delivered: 0,
@@ -2296,7 +2296,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           orgId,
           employeeId,
           eventId: event.event_id,
-          type: payload.mentions_json ? "mention.created" : "message.created",
+          type: "room.message",
           data: payload,
         }),
       ),

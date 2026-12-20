@@ -114,11 +114,12 @@ export function idempotencyKey(value: unknown): string | null {
   return value;
 }
 
-export type ClientPresenceState = "online" | "idle" | "away" | "offline" | "overloaded";
+export type ClientPresenceState = "online" | "busy" | "idle" | "away" | "offline" | "overloaded";
 
 export function presenceState(value: unknown): ClientPresenceState | null {
   if (
     value === "online" ||
+    value === "busy" ||
     value === "idle" ||
     value === "away" ||
     value === "offline" ||

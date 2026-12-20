@@ -8,6 +8,7 @@ import { LlmApiAdapter } from "./adapters/llm-api.js";
 import { CliProcessAdapter } from "./adapters/cli-process.js";
 import { WebhookAgentAdapter } from "./adapters/webhook-agent.js";
 import type { AgentRunnerAdapter } from "./dispatcher.js";
+import { createWakeWebhookServer, type WakeWebhookPayload } from "./webhook-server.js";
 export * from "./config.js";
 export * from "./mcp-client.js";
 export * from "./store.js";
@@ -15,6 +16,7 @@ export * from "./dispatcher.js";
 export * from "./poller.js";
 export * from "./ssrf.js";
 export * from "./adapters/adapter.js";
+export * from "./webhook-server.js";
 export { LlmApiAdapter, CliProcessAdapter, WebhookAgentAdapter };
 function adapter(config: WakeDaemonConfig["agents"][number]["adapter"]): AgentRunnerAdapter {
   if (config.kind === "llm_api")
@@ -46,6 +48,7 @@ export async function startDaemon(raw: unknown, signal?: AbortSignal): Promise<v
     string,
     { client: McpClient; adapter: AgentRunnerAdapter; name: string }
   >();
+  const roomDispatchers = new Map<string, WakeDispatcher>();
   for (const agent of config.agents) {
     const client = new McpClient({
       mcpUrl: config.mcp_url,
@@ -72,6 +75,7 @@ export async function startDaemon(raw: unknown, signal?: AbortSignal): Promise<v
       max_coalesce_delay_ms: config.max_coalesce_delay_ms,
       breakers: config.breakers,
     });
+    roomDispatchers.set(roomId, dispatcher);
     return pollRoom(observerClient, store, roomId, observer.employee_id, {
       signal,
       onEvents: (events, state, nextSeq) =>
@@ -91,8 +95,51 @@ export async function startDaemon(raw: unknown, signal?: AbortSignal): Promise<v
         ),
     }).finally(() => dispatcher.stop());
   });
-  await Promise.all(pollers);
-  store.close();
+  const heartbeat = [...rooms.entries()].flatMap(([roomId, agents]) =>
+    agents.map(async (agent) => {
+      const client = clients.get(agent.employee_id)!;
+      while (!signal?.aborted) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 30_000));
+        if (signal?.aborted) break;
+        const busy = store.checkpoint(roomId, agent.employee_id).in_flight_turn_id !== null;
+        await client
+          .callTool("room_heartbeat", {
+            room_id: roomId,
+            state: busy ? "busy" : "online",
+            active_work_count: busy ? 1 : 0,
+            delivery_mode: "stream",
+          })
+          .catch(() => {});
+      }
+    }),
+  );
+  const webhookOptions = config.webhook_server;
+  const webhookSecret = webhookOptions ? process.env[webhookOptions.secret_env] : undefined;
+  const webhook =
+    webhookSecret && webhookOptions
+      ? createWakeWebhookServer({
+          secret: webhookSecret,
+          host: webhookOptions.host,
+          port: webhookOptions.port,
+          async onPayload(payload: WakeWebhookPayload) {
+            if (!payload.room_id || !Array.isArray(payload.trigger_events)) return;
+            const dispatcher = roomDispatchers.get(payload.room_id);
+            if (!dispatcher) return;
+            dispatcher.ingest(
+              payload.trigger_events,
+              {},
+              "webhook",
+              Math.max(...payload.trigger_events.map((e) => e.seq), 0),
+            );
+          },
+        })
+      : undefined;
+  try {
+    await Promise.all([...pollers, ...heartbeat]);
+  } finally {
+    webhook?.close();
+    store.close();
+  }
 }
 export async function loadConfigFile(path: string): Promise<WakeDaemonConfig> {
   return loadConfig(JSON.parse(await readFile(path, "utf8")));

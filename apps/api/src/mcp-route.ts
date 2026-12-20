@@ -1641,7 +1641,7 @@ function buildMcpServer(
         inputSchema: {
           ...sessionArgSchema,
           room_id: z.string().min(1),
-          state: z.enum(["online", "idle", "overloaded", "offline"]).optional().default("online"),
+          state: z.enum(["online", "busy", "idle", "overloaded", "offline"]).optional().default("online"),
           active_work_count: z.number().int().min(0).max(100).optional(),
           delivery_mode: z.enum(["push", "stream", "bridge", "hosted_runner", "manual"]).optional(),
         },

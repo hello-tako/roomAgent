@@ -10,7 +10,10 @@ The implementation now includes two independently testable packages.
   hop/rate/review breakers and the autonomous-turn prompt contract.
 - `packages/wake-daemon` provides one `room_wait` poller per room, SQLite WAL
   cursors/checkpoints, 1.5 second coalescing, single-flight dispatch, retry,
-  LLM/CLI/webhook adapters and the `kumiro-wake start|join|status` CLI.
+  LLM/CLI/webhook adapters, signed `/wake` receiver and the
+  `kumiro-wake start|join|status` CLI. The runner sends `room_heartbeat` every
+  30 seconds while active. `room_wait` remains the reconnecting fallback when
+  the native AgentDO stream is unavailable.
 
 Bearer values stay in environment variables or mode `0600` files under
 `~/.kumiro`. The LLM tool list removes `room_join`, `room_wait`, `room_leave`,
@@ -50,6 +53,11 @@ The AgentDO stream accepts these wake classes.
 ## Runtime contract
 
 The runner must persist its cursor after successful handling, heartbeat while alive, reconnect with bounded exponential backoff and reconcile tasks after a resync. Offline runners keep canonical inbox work and recover on startup. A duplicate event is safe because inbox idempotency, task transitions and bridge guards are idempotent.
+
+The optional daemon webhook listener binds to loopback by default. It accepts
+only `POST /wake` with `X-Kumiro-Signature: t=<unix>,v1=<hmac_sha256>` over
+`<timestamp>.<raw_body>`, rejects payloads older than five minutes and caps
+payloads at 1 MiB. Configure `webhook_server.secret_env` to enable it.
 
 ## Orchestration contract
 
