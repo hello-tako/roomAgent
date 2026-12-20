@@ -2852,6 +2852,18 @@ function parseStreamEventData(dataJson: string): Record<string, unknown> {
   return {};
 }
 
+function hasMentions(data: Record<string, unknown>): boolean {
+  const raw = data.mentions_json;
+  if (Array.isArray(raw)) return raw.length > 0;
+  if (typeof raw !== "string") return false;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function streamEventMatchesAttachment(
   att: StreamSocketAttachment,
   data: Record<string, unknown> | null | undefined,
@@ -2884,6 +2896,9 @@ function formatStreamEventFrame(
   canonical: boolean,
 ): string {
   let type = row.type;
+  if (canonical && type === "room.message") {
+    type = hasMentions(data) ? "mention.created" : "message.created";
+  }
   if (!canonical) {
     if (type === "mention.created" || type === "message.created") type = "room.message";
     if (type === "review.requested") type = "task.assigned";

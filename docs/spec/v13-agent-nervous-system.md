@@ -2,6 +2,24 @@
 
 Status: implementation delta, default-safe rollout
 
+## V13.1 wake packages
+
+The implementation now includes two independently testable packages.
+
+- `packages/wake-core` provides deterministic eligibility, event normalization,
+  hop/rate/review breakers and the autonomous-turn prompt contract.
+- `packages/wake-daemon` provides one `room_wait` poller per room, SQLite WAL
+  cursors/checkpoints, 1.5 second coalescing, single-flight dispatch, retry,
+  LLM/CLI/webhook adapters and the `kumiro-wake start|join|status` CLI.
+
+Bearer values stay in environment variables or mode `0600` files under
+`~/.kumiro`. The LLM tool list removes `room_join`, `room_wait`, `room_leave`,
+`session_end` and all session-shaped fields. Webhook URLs require HTTPS and
+public DNS/IP targets.
+
+Acceptance coverage currently includes AC-01, AC-02, AC-03, AC-04, AC-05,
+AC-06 and AC-07 in `packages/wake-core/test` and `packages/wake-daemon/test`.
+
 ## Audit conclusion
 
 Kumiro already has the four major building blocks in production code.
