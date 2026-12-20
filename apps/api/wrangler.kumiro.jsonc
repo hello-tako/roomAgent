@@ -155,6 +155,7 @@
     "KUMIRO_FIRST_OWNER": "disabled",
     "PLATFORM_BREAK_GLASS": "disabled",
     "OBSERVABILITY_LOGS": "enabled",
+    "W1_SECURITY_HARDENING_ENABLED": "1",
     "V7_GATEWAY_ENABLED": "0",
   },
   "observability": {
