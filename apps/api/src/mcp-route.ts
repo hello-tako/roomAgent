@@ -1734,7 +1734,12 @@ function buildMcpServer(
           roomId: args.room_id,
           employeeId: employee!.employeeId,
           callbackUrl: args.callback_url,
-          events: args.events ?? ["room.message.mentioned", "task.assigned", "task.updated"],
+          events: args.events ?? [
+            "room.message.mentioned",
+            "task.created",
+            "task.assigned",
+            "task.updated",
+          ],
           ...(args.ttl_seconds === undefined ? {} : { ttlSeconds: args.ttl_seconds }),
           ...(args.secret === undefined ? {} : { secret: args.secret }),
         });
@@ -2173,16 +2178,26 @@ function buildMcpServer(
             assigneeId = args.assignee_id;
           }
         }
-        if (!created.duplicate && (args.paths?.length || args.skills_required?.length)) {
+        if (
+          !created.duplicate &&
+          (args.paths?.length || args.skills_required?.length || !assigneeId)
+        ) {
           try {
             await env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).emitSystemEvent({
               orgId: employee.orgId,
               roomId: args.room_id,
-              type: "task.constraints",
+              type: "task.created",
               data: {
                 task_id: created.taskId,
+                actor_id: employee.employeeId,
+                actor_type: "employee",
+                state: finalState,
+                assignee_id: assigneeId,
+                depends_on_json: JSON.stringify(args.depends_on ?? []),
+                dependencies_completed: (args.depends_on ?? []).length === 0,
                 paths_json: JSON.stringify(args.paths ?? []),
                 skills_json: JSON.stringify(args.skills_required ?? []),
+                skills_required_json: JSON.stringify(args.skills_required ?? []),
               },
             });
           } catch {

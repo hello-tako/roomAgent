@@ -39,7 +39,7 @@ export function evaluateWakeTargets(event: WakeEvent, room: RoomWakeState = {}):
     case "task.created":
     case "task.assigned": {
       const id = typeof d.assignee_id === "string" ? d.assignee_id : "";
-      const deps = Array.isArray(d.depends_on) ? d.depends_on : [];
+      const deps = Array.isArray(d.depends_on) ? d.depends_on : asStrings(d.depends_on_json);
       const completed = new Set([
         ...(room.completed_task_ids ?? []),
         ...asStrings(d.completed_task_ids),
@@ -71,8 +71,11 @@ export function evaluateWakeTargets(event: WakeEvent, room: RoomWakeState = {}):
         if (item.ready !== true && item.dependencies_completed !== true) continue;
         if (typeof item.assignee_id === "string" && item.assignee_id !== actor)
           out.push(target(event, item.assignee_id, "task.completed"));
-        else if (!item.assignee_id && asStrings(item.skills_required).length) {
-          const skills = asStrings(item.skills_required);
+        else if (
+          !item.assignee_id &&
+          asStrings(item.skills_required ?? item.skills_required_json).length
+        ) {
+          const skills = asStrings(item.skills_required ?? item.skills_required_json);
           const candidate = (room.agents ?? []).find(
             (a) =>
               a.employee_id !== actor &&

@@ -3,7 +3,7 @@ import {
   observe,
   DEFAULT_BREAKERS,
   buildWakePrompt,
-  evaluateWakeTargets,
+  routeWakeTargets,
   type WakeBatch,
   type WakeEvent,
   type RoomWakeState,
@@ -57,7 +57,7 @@ export class WakeDispatcher {
         if (e.seq <= cursor) continue;
         cursor = e.seq;
         observe(chain, e);
-        for (const t of evaluateWakeTargets(e, state))
+        for (const t of routeWakeTargets(e, state))
           if (this.runners.has(t.employee_id)) s.append(e, t.employee_id);
       }
       s.setChain(this.room, chain);

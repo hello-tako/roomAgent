@@ -52,6 +52,7 @@ The AgentDO stream accepts these wake classes.
 `room.message` remains accepted for wire compatibility. Event payloads carry no authority. Authorization, lease scope, budget and production gates remain server-side.
 
 `review.recorded` with `REVISION_REQUIRED` now emits `review.requested` to the linked task assignee through the MCP event queue. Approved reviews do not wake the coder.
+Unassigned tasks created with `skills_required` now emit `task.created`; the daemon routes them to one eligible idle agent using priority, current load and employee ID tie-breaks.
 
 ## Runtime contract
 

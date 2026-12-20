@@ -22,7 +22,10 @@ export interface WakeEvent {
 export interface AgentProfile {
   employee_id: string;
   skills?: string[];
+  role?: string;
   status?: "online" | "busy" | "idle" | "offline";
+  active_work_count?: number;
+  priority?: number;
 }
 
 export interface RoomWakeState {

@@ -86,7 +86,10 @@ export async function startDaemon(raw: unknown, signal?: AbortSignal): Promise<v
             reviewer_employee_id: config.reviewer_by_room[roomId],
             agents: agents.map((a) => ({
               employee_id: a.employee_id,
+              role: a.role,
               skills: a.auto_claim_skills,
+              priority: a.priority,
+              active_work_count: store.checkpoint(roomId, a.employee_id).in_flight_turn_id ? 1 : 0,
               status: store.checkpoint(roomId, a.employee_id).in_flight_turn_id ? "busy" : "idle",
             })),
           },

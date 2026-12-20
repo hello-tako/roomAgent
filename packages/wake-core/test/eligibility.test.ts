@@ -33,6 +33,16 @@ describe("wake eligibility", () => {
       ),
     ).toEqual([]);
     expect(
+      evaluateWakeTargets(
+        e("task.created", {
+          state: "CREATED",
+          assignee_id: "b",
+          depends_on: [],
+          dependencies_completed: true,
+        }),
+      ),
+    ).toMatchObject([{ employee_id: "b", reason: "task.created" }]);
+    expect(
       evaluateWakeTargets(e("review.submitted", { verdict: "approved", assignee_id: "a" })),
     ).toEqual([]);
     expect(

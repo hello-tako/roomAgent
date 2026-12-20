@@ -66,6 +66,8 @@ export const configSchema = z.object({
         .object({
           name: z.string().min(1),
           employee_id: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+          role: z.string().min(1).optional(),
+          priority: z.number().int().min(-100).max(100).default(0),
           auto_claim_skills: z.array(z.string()).default([]),
           bearer_env: z.string().min(1),
           rooms: z.array(z.string().min(1)).min(1),

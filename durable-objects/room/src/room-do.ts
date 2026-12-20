@@ -1427,6 +1427,26 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
     await this.project(input.orgId, input.roomId, applied);
     this.broadcast(applied.envelope);
+    if (input.type === "task.created" && this.currentRoomState() !== "paused") {
+      this.ctx.waitUntil(
+        this.enqueueAgentWakes(
+          input.orgId,
+          input.roomId,
+          [],
+          applied.envelope.seq,
+          applied.envelope.event_id,
+          "system",
+          "system",
+          "",
+          {
+            allowAgentWakes: true,
+            includeMcpEvents: true,
+            mcpEventType: input.type,
+            mcpEventData: input.data,
+          },
+        ),
+      );
+    }
     const roomPaused = this.currentRoomState() === "paused";
     if (
       !roomPaused &&
@@ -4831,6 +4851,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
       triggerMessageId?: string | null;
       includeMcpEvents?: boolean;
       mentionTargets?: readonly string[];
+      mcpEventType?: string;
+      mcpEventData?: RoomData;
     },
   ): Promise<void> {
     const v7Enabled = this.env.V7_GATEWAY_ENABLED === "1" || this.env.V7_GATEWAY_ENABLED === "true";
@@ -5028,6 +5050,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
               actor_type: actorType,
               actor_id: actorId,
               body: body.slice(0, 1500),
+              ...(options?.mcpEventData ?? {}),
               ...(options?.threadId ? { thread_id: options.threadId } : {}),
             });
             let mcpQueued = 0;
@@ -5042,6 +5065,21 @@ export class RoomDO extends DurableObject<RoomEnv> {
                 }
               } catch {
                 subscribed = [];
+              }
+              const customEvent = options?.mcpEventType;
+              if (customEvent && subscribed.includes(customEvent)) {
+                jobs.push({
+                  kind: "v11_mcp_event_delivery",
+                  org_id: orgId,
+                  room_id: roomId,
+                  employee_id: sub.employee_id,
+                  subscription_id: sub.id,
+                  event_id: eventId,
+                  event_type: customEvent,
+                  payload_json: payloadJson,
+                  attempt: 1,
+                });
+                mcpQueued += 1;
               }
               if (
                 mentionSet.has(sub.employee_id) &&

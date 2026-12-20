@@ -17,6 +17,7 @@ export const MCP_EVENT_TYPES = [
   "room.message.created",
   "room.message.mentioned",
   "task.assigned",
+  "task.created",
   "task.updated",
   "review.requested",
   "lease.expiring",
