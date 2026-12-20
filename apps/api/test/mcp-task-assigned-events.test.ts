@@ -98,11 +98,8 @@ describe("V2.2 room_wait task.assigned, cancel, and artifact.merged events", () 
     expect(
       [
         "task.created",
-        "task.assigned",
-        "task.updated",
         "review.requested",
         "lease.expiring",
-        "approval.requested",
       ].every(isMcpWakeEventType),
     ).toBe(true);
     expect(isMcpWakeEventType("room.internal.note")).toBe(false);

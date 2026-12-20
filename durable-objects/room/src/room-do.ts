@@ -77,11 +77,8 @@ type EventActorType = RoomActorType | "system" | "external_chat";
 // tight so internal timeline notes never become unsolicited agent executions.
 const MCP_WAKE_EVENT_TYPES = new Set([
   "task.created",
-  "task.assigned",
-  "task.updated",
   "review.requested",
   "lease.expiring",
-  "approval.requested",
 ]);
 
 export function isMcpWakeEventType(type: string): boolean {

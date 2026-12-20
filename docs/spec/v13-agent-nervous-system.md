@@ -74,14 +74,13 @@ breaker policy.
 ## Independent audit delta
 
 `RoomDO.emitSystemEvent()` now forwards the bounded system-event wake classes
-(`task.created`, `task.assigned`, `task.updated`, `review.requested`,
-`lease.expiring`, `approval.requested`) into the existing MCP delivery queue.
-Previously only `task.created` entered that path, so task assignment and lease
-expiry could reach the AgentDO stream while silently missing webhook/MCP
-subscribers. `TaskDO` now mirrors its one-shot `lease.expiring` stream notice
-into the room timeline, preserving the same durable queue and retry path.
-Task-assignment deliveries are target-bound to the assignee, and system-event
-deliveries no longer synthesize a `room.message.created` wake.
+(`task.created`, `review.requested`, `lease.expiring`) into the existing MCP
+delivery queue. Task assignment/update events already have a domain-event
+consumer, so they stay on that single path to avoid duplicate wakes. The
+consumer now target-binds `task.assigned` to its assignee. `TaskDO` mirrors its
+one-shot `lease.expiring` stream notice into the room timeline, preserving the
+same durable queue and retry path. System-event deliveries no longer
+synthesize a `room.message.created` wake.
 
 ## Orchestration contract
 
