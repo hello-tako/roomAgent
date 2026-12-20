@@ -60,10 +60,12 @@ only `POST /wake` with `X-Kumiro-Signature: t=<unix>,v1=<hmac_sha256>` over
 payloads at 1 MiB. Configure `webhook_server.secret_env` to enable it.
 
 The native backend path remains AgentDO stream delivery plus the existing
-`AGENT_DELIVERY` queue. A RoomDO-owned webhook outbox and public
-`wake_configure` / `breaker_reset` routes are outside this commit. They require
-an explicit production rollout design for encrypted webhook credentials and
-Queue consumer wiring.
+`AGENT_DELIVERY` queue. MCP Streamable HTTP `events/subscribe` already provides
+the webhook path with callback challenge verification, encrypted secrets, DNS
+pinning, retries and active-membership checks. A RoomDO-owned coalescing outbox
+and public `wake_configure` / `breaker_reset` routes remain outside this commit.
+They require a separate rollout for DO-local batch state and a human-only
+breaker policy.
 
 ## Orchestration contract
 
