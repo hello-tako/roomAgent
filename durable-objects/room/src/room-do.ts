@@ -75,11 +75,7 @@ type EventActorType = RoomActorType | "system" | "external_chat";
 
 // System events that have a first-class MCP wake contract. Keep this allowlist
 // tight so internal timeline notes never become unsolicited agent executions.
-const MCP_WAKE_EVENT_TYPES = new Set([
-  "task.created",
-  "review.requested",
-  "lease.expiring",
-]);
+const MCP_WAKE_EVENT_TYPES = new Set(["task.created", "review.requested", "lease.expiring"]);
 
 export function isMcpWakeEventType(type: string): boolean {
   return MCP_WAKE_EVENT_TYPES.has(type);

@@ -95,13 +95,9 @@ async function joinEmployee(
 
 describe("V2.2 room_wait task.assigned, cancel, and artifact.merged events", () => {
   it("keeps the native system-event wake contract explicit", () => {
-    expect(
-      [
-        "task.created",
-        "review.requested",
-        "lease.expiring",
-      ].every(isMcpWakeEventType),
-    ).toBe(true);
+    expect(["task.created", "review.requested", "lease.expiring"].every(isMcpWakeEventType)).toBe(
+      true,
+    );
     expect(isMcpWakeEventType("room.internal.note")).toBe(false);
   });
 
