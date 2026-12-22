@@ -784,3 +784,52 @@ test("sanitizeD1SqlDump strips room_message_search_index (0133) shadow tables wi
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("0136 agent_memories_fts trigram standalone index survives sanitize and restore (EN/VI/JA)", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "kumiro-agent-mem-fts-"));
+  try {
+    const dump = [
+      "PRAGMA foreign_keys = OFF;",
+      "BEGIN TRANSACTION;",
+      "CREATE TABLE agent_memories (id TEXT PRIMARY KEY, org_id TEXT NOT NULL, employee_id TEXT NOT NULL, title TEXT NOT NULL, content_md TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active');",
+      "INSERT INTO agent_memories VALUES ('amem_1', 'org_1', 'emp_1', 'Quy chuẩn phát hành', 'Luôn chạy pnpm format và kiểm tra リリース手順 trước khi gửi PR.', 'active');",
+      "CREATE VIRTUAL TABLE agent_memories_fts USING fts5(title, content_md, tokenize='trigram');",
+      "CREATE TABLE agent_memories_fts_data(id INTEGER PRIMARY KEY, block BLOB);",
+      "INSERT INTO agent_memories_fts_data VALUES(1, X'0102');",
+      "CREATE TABLE agent_memories_fts_idx(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;",
+      "CREATE TABLE agent_memories_fts_content(id INTEGER PRIMARY KEY, c0, c1);",
+      "INSERT INTO agent_memories_fts_content VALUES(1, 'Quy chuẩn phát hành', 'Luôn chạy pnpm format và kiểm tra リリース手順 trước khi gửi PR.');",
+      "CREATE TABLE agent_memories_fts_docsize(id INTEGER PRIMARY KEY, sz BLOB);",
+      "CREATE TABLE agent_memories_fts_config(k PRIMARY KEY, v) WITHOUT ROWID;",
+      "COMMIT;",
+    ].join("\n");
+    const sanitized = sanitizeD1SqlDump(dump);
+    for (const sfx of ["_config", "_content", "_data", "_docsize", "_idx"]) {
+      assert.equal(sanitized.sql.includes(`agent_memories_fts${sfx}`), false);
+    }
+    const cleanPath = join(workDir, "agent-mem-clean.sql");
+    writeFileSync(cleanPath, sanitized.sql, "utf8");
+    const restoredDb = join(workDir, "agent-mem-restored.sqlite");
+    const restored = restoreSqliteWithFtsRebuild(cleanPath, restoredDb, { engine: "node" });
+    assert.equal(restored.ok, true);
+    const conn = new DatabaseSync(restoredDb, { readOnly: true });
+    try {
+      const viHits = conn
+        .prepare(
+          "SELECT rowid FROM agent_memories_fts WHERE agent_memories_fts MATCH '\"phát hành\"'",
+        )
+        .all();
+      assert.equal(viHits.length, 1);
+      const jaHits = conn
+        .prepare(
+          "SELECT rowid FROM agent_memories_fts WHERE agent_memories_fts MATCH '\"リリース手順\"'",
+        )
+        .all();
+      assert.equal(jaHits.length, 1);
+    } finally {
+      conn.close();
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

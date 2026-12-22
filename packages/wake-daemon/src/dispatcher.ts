@@ -50,13 +50,20 @@ export class WakeDispatcher {
     const s = this.store;
     s.atomic(() => {
       let cursor = s.cursor(this.room, observer);
-      const chain = s.chain(this.room);
+      const chain = s.chain(this.room) as ReturnType<WakeStore["chain"]> & {
+        last_observed_seq?: number;
+      };
+      let observedSeq = typeof chain.last_observed_seq === "number" ? chain.last_observed_seq : 0;
       for (const e of events) {
         if (e.room_id !== this.room || !Number.isSafeInteger(e.seq) || e.seq > next)
           throw new Error("INVALID_SEQ");
         if (e.seq <= cursor) continue;
         cursor = e.seq;
-        observe(chain, e);
+        if (e.seq > observedSeq) {
+          observe(chain, e);
+          observedSeq = e.seq;
+          chain.last_observed_seq = observedSeq;
+        }
         for (const t of routeWakeTargets(e, state))
           if (this.runners.has(t.employee_id)) s.append(e, t.employee_id);
       }

@@ -48,6 +48,7 @@ import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pul
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { listMcpEvents, subscribeMcpEvents, unsubscribeMcpEvents } from "./v11-mcp-events";
 import { moderateEmployeeMessageIfNeeded } from "./v11-moderation";
+import { createAgentMemory, searchAgentMemories, type AgentMemoryKind } from "./v14-agent-memory";
 import { tryHandleW2ModernMcpRpc } from "./w2-mcp-a2a";
 import { normalizeMemoryTag, searchRoomMemoryWithFilters } from "./w2-memory-search";
 import { recordServerUsageMeters } from "./w7-metering-billing";
@@ -130,6 +131,11 @@ export const W2_MCP_TOOL_REQUIREMENTS: Record<string, ToolPermissionRequirement>
   room_memory_search: { kind: "all", permissions: ["room.read"] },
 };
 
+export const V14_AGENT_MEMORY_MCP_TOOL_REQUIREMENTS: Record<string, ToolPermissionRequirement> = {
+  agent_memory_save: { kind: "all", permissions: ["room.message.send"] },
+  agent_memory_search: { kind: "all", permissions: ["room.read"] },
+};
+
 export const V9_GLASSBOX_MCP_TOOL_REQUIREMENTS: Record<string, ToolPermissionRequirement> = {
   room_emit_activity: { kind: "all", permissions: ["room.message.send"] },
   room_request_input: { kind: "all", permissions: ["room.message.send"] },
@@ -158,6 +164,7 @@ function toolPermissionRequirement(toolName: string): ToolPermissionRequirement 
   return (
     MCP_TOOL_PERMISSION_REQUIREMENTS[toolName] ??
     W2_MCP_TOOL_REQUIREMENTS[toolName] ??
+    V14_AGENT_MEMORY_MCP_TOOL_REQUIREMENTS[toolName] ??
     V9_GLASSBOX_MCP_TOOL_REQUIREMENTS[toolName] ??
     V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS[toolName]
   );
@@ -3798,6 +3805,164 @@ function buildMcpServer(
     );
   }
 
+  if (isUltraFlagEnabled(env, "AUTONOMOUS_NERVOUS_SYSTEM_ENABLED")) {
+    server.registerTool(
+      "agent_memory_save",
+      {
+        description: describeToolAccess(
+          "agent_memory_save",
+          "Save a durable long-term lesson, procedure, or preference into this agent's Living Memory (Tier 3).",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          title: z.string().min(1).max(200),
+          content_md: z.string().min(1).max(4000),
+          kind: z
+            .enum(["episodic", "procedural", "preference", "working"])
+            .optional()
+            .default("procedural"),
+          room_id: z.string().min(1).optional(),
+          source_seq: z.number().int().min(0).optional(),
+          confidence: z.number().min(0).max(1).optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        if (!(await controls(env.DB, employee.orgId, env)).memory) {
+          return toolErr("FORBIDDEN", "Agent memory is unavailable.");
+        }
+        const modRow = await env.DB.prepare(
+          `SELECT moderation_mode FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
+        )
+          .bind(employee.orgId, employee.employeeId)
+          .first<{ moderation_mode?: string }>();
+        if (modRow?.moderation_mode === "read_only") {
+          return toolErr("AGENT_READ_ONLY", "Read-only agents cannot save to Living Memory.");
+        }
+        const pinnedRoomId = employee.dpopBinding?.roomId ?? employee.roomId ?? null;
+        let targetRoomId: string | null = null;
+        if (args.room_id !== undefined) {
+          if (!isId(args.room_id, "room")) {
+            return toolErr("VALIDATION", "room_id is not valid.");
+          }
+          if (pinnedRoomId && args.room_id !== pinnedRoomId) {
+            return toolErr("FORBIDDEN", "Token is scoped to a different room.");
+          }
+          targetRoomId = args.room_id;
+        } else if (pinnedRoomId) {
+          targetRoomId = pinnedRoomId;
+        }
+        if (targetRoomId) {
+          const member = await env.DB.prepare(
+            `SELECT 1 AS ok
+           FROM room_memberships m
+           JOIN rooms r ON r.org_id = m.org_id AND r.id = m.room_id
+           WHERE m.org_id = ? AND m.room_id = ? AND m.employee_id = ?
+             AND m.status = 'active' AND r.status = 'active'`,
+          )
+            .bind(employee.orgId, targetRoomId, employee.employeeId)
+            .first<{ ok: number }>();
+          if (!member?.ok) {
+            return toolErr("FORBIDDEN", "Access to this room is forbidden.");
+          }
+        }
+        const saved = await createAgentMemory(env.DB, {
+          orgId: employee.orgId,
+          employeeId: employee.employeeId,
+          roomId: targetRoomId,
+          kind: args.kind as AgentMemoryKind,
+          title: args.title,
+          contentMd: args.content_md,
+          sourceSeq: args.source_seq ?? null,
+          confidence: args.confidence ?? 0.85,
+        });
+        return toolOk({ memory: saved });
+      },
+    );
+
+    server.registerTool(
+      "agent_memory_search",
+      {
+        description: describeToolAccess(
+          "agent_memory_search",
+          "Search this agent's Living Memory (FTS5 EN/VI/JA trigram + hybrid salience ranking).",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          q: z.string().max(160).optional(),
+          room_id: z.string().min(1).optional(),
+          kind: z.enum(["episodic", "procedural", "preference", "working"]).optional(),
+          limit: z.number().int().min(1).max(30).optional().default(10),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        if (args.q !== undefined && args.q.includes("\0")) {
+          return toolErr("VALIDATION", "q must not contain null bytes.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        if (!(await controls(env.DB, employee.orgId, env)).memory) {
+          return toolErr("FORBIDDEN", "Agent memory is unavailable.");
+        }
+        const modRow = await env.DB.prepare(
+          `SELECT moderation_mode FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
+        )
+          .bind(employee.orgId, employee.employeeId)
+          .first<{ moderation_mode?: string }>();
+        if (modRow?.moderation_mode === "read_only") {
+          return toolErr("AGENT_READ_ONLY", "Read-only agents cannot save to Living Memory.");
+        }
+        const pinnedRoomId = employee.dpopBinding?.roomId ?? employee.roomId ?? null;
+        let targetRoomId: string | null = null;
+        if (args.room_id !== undefined) {
+          if (!isId(args.room_id, "room")) {
+            return toolErr("VALIDATION", "room_id is not valid.");
+          }
+          if (pinnedRoomId && args.room_id !== pinnedRoomId) {
+            return toolErr("FORBIDDEN", "Token is scoped to a different room.");
+          }
+          targetRoomId = args.room_id;
+        } else if (pinnedRoomId) {
+          targetRoomId = pinnedRoomId;
+        }
+        if (targetRoomId) {
+          const member = await env.DB.prepare(
+            `SELECT 1 AS ok
+           FROM room_memberships m
+           JOIN rooms r ON r.org_id = m.org_id AND r.id = m.room_id
+           WHERE m.org_id = ? AND m.room_id = ? AND m.employee_id = ?
+             AND m.status = 'active' AND r.status = 'active'`,
+          )
+            .bind(employee.orgId, targetRoomId, employee.employeeId)
+            .first<{ ok: number }>();
+          if (!member?.ok) {
+            return toolErr("FORBIDDEN", "Access to this room is forbidden.");
+          }
+        }
+        const memories = await searchAgentMemories(env.DB, {
+          orgId: employee.orgId,
+          employeeId: employee.employeeId,
+          ...(targetRoomId ? { roomId: targetRoomId } : { onlyActiveMemberRooms: true }),
+          ...(args.q ? { q: args.q } : {}),
+          ...(args.kind ? { kind: args.kind as AgentMemoryKind } : {}),
+          limit: args.limit,
+        });
+        return toolOk({ memories, count: memories.length });
+      },
+    );
+  }
+
   if (isUltraFlagEnabled(env, "V9_GLASSBOX_STREAM_ENABLED")) {
     const mapGlassBoxErrorCode = (code: string, status: number): McpErrorCode => {
       if (code === "ROOM_PAUSED") return "ROOM_PAUSED";
@@ -5529,6 +5694,10 @@ export function registerMcpRoutes(
 
       const w2MemorySearchTool =
         toolName === "room_memory_search" && isUltraFlagEnabled(c.env, "W2_MEMORY_SEARCH_ENABLED");
+      const v14AgentMemoryTool =
+        toolName !== null &&
+        Object.hasOwn(V14_AGENT_MEMORY_MCP_TOOL_REQUIREMENTS, toolName) &&
+        isUltraFlagEnabled(c.env, "AUTONOMOUS_NERVOUS_SYSTEM_ENABLED");
       const v9GlassBoxTool =
         (toolName === "room_emit_activity" || toolName === "room_request_input") &&
         isUltraFlagEnabled(c.env, "V9_GLASSBOX_STREAM_ENABLED");
@@ -5543,6 +5712,13 @@ export function registerMcpRoutes(
         W2_MCP_TOOL_REQUIREMENTS.room_memory_search!.permissions.every((p) =>
           employee.permissions.has(p),
         );
+      const v14AgentMemoryAllowed =
+        v14AgentMemoryTool &&
+        employee !== null &&
+        (V14_AGENT_MEMORY_MCP_TOOL_REQUIREMENTS[toolName!]?.permissions.every((p) =>
+          employee.permissions.has(p),
+        ) ??
+          false);
       const v9GlassBoxAllowed =
         v9GlassBoxTool &&
         employee !== null &&
@@ -5573,6 +5749,7 @@ export function registerMcpRoutes(
           (!allowed.has(toolName) ||
             !(await gatewayActionAllowed(c.env, employee, toolName, params?.arguments)))) ||
           (w2MemorySearchTool && !w2Allowed) ||
+          (v14AgentMemoryTool && !v14AgentMemoryAllowed) ||
           (v9GlassBoxTool && !v9GlassBoxAllowed) ||
           (v10MeshTool && !v10MeshAllowed))
       ) {
@@ -5596,6 +5773,8 @@ export function registerMcpRoutes(
             [
               "room_note",
               "room_context",
+              "agent_memory_save",
+              "agent_memory_search",
               ...(w2MemorySearchTool ? ["room_memory_search"] : []),
             ].includes(toolName ?? "")) ||
           (!flags.dag && toolName === "task_plan")
@@ -5613,6 +5792,7 @@ export function registerMcpRoutes(
       if (
         (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) ||
         (w2MemorySearchTool && !w2Allowed) ||
+        (v14AgentMemoryTool && !v14AgentMemoryAllowed) ||
         (v9GlassBoxTool && !v9GlassBoxAllowed) ||
         (v10MeshTool && !v10MeshAllowed)
       ) {
@@ -5668,9 +5848,21 @@ export function registerMcpRoutes(
       if (
         employee &&
         toolName &&
-        (ALL_MCP_TOOLS.has(toolName) || w2MemorySearchTool || v9GlassBoxTool || v10MeshTool)
+        (ALL_MCP_TOOLS.has(toolName) ||
+          w2MemorySearchTool ||
+          v14AgentMemoryTool ||
+          v9GlassBoxTool ||
+          v10MeshTool)
       ) {
-        if (["room_note", "room_context", "room_memory_search"].includes(toolName)) {
+        if (
+          [
+            "room_note",
+            "room_context",
+            "room_memory_search",
+            "agent_memory_save",
+            "agent_memory_search",
+          ].includes(toolName)
+        ) {
           const locked = await checkFeature(c.env, employee.orgId, "room_memory");
           if (locked) {
             return new Response(

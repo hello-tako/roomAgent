@@ -5,92 +5,239 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, dirname } from "node:path";
 import type { AgentRunnerInput } from "../dispatcher.js";
+import { CliGlassBoxStreamer, type GlassBoxCliFormat } from "../glassbox.js";
+
 const exec = promisify(execFile);
+
+export type CliWorkspaceMode = "git_worktree" | "workspace_dir" | "mcp_only";
+
+export interface CliProcessAdapterOptions {
+  command: string;
+  executable?: string;
+  args?: string[];
+  workspaceMode?: CliWorkspaceMode;
+  repoRoot?: string;
+  worktreeDir?: string;
+  workspaceDir?: string;
+  streamGlassBox?: boolean;
+  glassBoxFormat?: GlassBoxCliFormat;
+  timeoutMs?: number;
+}
+
+function inferWorkspaceMode(o: CliProcessAdapterOptions): CliWorkspaceMode {
+  if (o.workspaceMode) return o.workspaceMode;
+  if (o.repoRoot || o.worktreeDir) return "git_worktree";
+  if (o.workspaceDir) return "workspace_dir";
+  return "mcp_only";
+}
+
+function inferGlassBoxFormat(command: string, explicit?: GlassBoxCliFormat): GlassBoxCliFormat {
+  if (explicit && explicit !== "auto") return explicit;
+  if (command === "claude") return "claude";
+  if (command === "codex") return "codex";
+  if (command === "gemini") return "gemini";
+  if (command === "openclaw" || command === "hermes") return "acp";
+  return "auto";
+}
+
+function hasFlag(args: readonly string[], flag: string): boolean {
+  return args.some((a) => a === flag || a.startsWith(`${flag}=`));
+}
+
 export class CliProcessAdapter {
-  constructor(
-    private readonly options: {
-      command: string;
-      args?: string[];
-      repoRoot: string;
-      worktreeDir: string;
-      timeoutMs?: number;
-    },
-  ) {}
-  async run({ batch, prompt, client }: AgentRunnerInput) {
+  constructor(private readonly options: CliProcessAdapterOptions) {}
+
+  async run({ batch, prompt, client }: AgentRunnerInput): Promise<{ tool_calls_count?: number }> {
     const o = this.options;
-    const task = String(batch.events.find((e) => e.data.task_id)?.data.task_id ?? batch.room_id);
-    if (![task, batch.employee_id].every((x) => /^[\w-]+$/.test(x)))
-      throw new Error("INVALID_BRANCH");
-    const branch = "agent/" + batch.employee_id + "/" + task;
-    const cwd = resolve(o.worktreeDir, batch.employee_id, task);
+    const rawTaskId = batch.events.find((e) => e.data.task_id)?.data.task_id;
+    const taskId = typeof rawTaskId === "string" && rawTaskId.trim() ? rawTaskId.trim() : undefined;
+    const task = taskId ?? batch.room_id;
+    const mode = inferWorkspaceMode(o);
+
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
       LANG: process.env.LANG,
     };
-    const git = async (dir: string, ...args: string[]) =>
-      (await exec("git", ["-C", dir, ...args], { env })).stdout.trim();
-    if (!existsSync(cwd)) {
-      await mkdir(dirname(cwd), { recursive: true });
-      const reuse = await git(o.repoRoot, "branch", "--list", branch);
-      await git(
-        o.repoRoot,
-        "worktree",
-        "add",
-        ...(reuse ? [cwd, branch] : ["-b", branch, cwd, "HEAD"]),
-      );
-    }
-    if (
-      (await git(cwd, "branch", "--show-current")) !== branch ||
-      (await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")) !==
-        (await git(o.repoRoot, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-    )
-      throw new Error("WRONG_WORKTREE");
+
     const dir = await mkdtemp(resolve(tmpdir(), "kumiro-wake-"));
     try {
+      let cwd: string;
+      if (mode === "git_worktree") {
+        if (!o.repoRoot || !o.worktreeDir) {
+          throw new Error("WORKTREE_CONFIG_REQUIRED");
+        }
+        if (![task, batch.employee_id].every((x) => /^[\w-]+$/.test(x))) {
+          throw new Error("INVALID_BRANCH");
+        }
+        const branch = `agent/${batch.employee_id}/${task}`;
+        cwd = resolve(o.worktreeDir, batch.employee_id, task);
+        const git = async (workDir: string, ...gitArgs: string[]) =>
+          (await exec("git", ["-C", workDir, ...gitArgs], { env })).stdout.trim();
+        if (!existsSync(cwd)) {
+          await mkdir(dirname(cwd), { recursive: true });
+          const reuse = await git(o.repoRoot, "branch", "--list", branch);
+          await git(
+            o.repoRoot,
+            "worktree",
+            "add",
+            ...(reuse ? [cwd, branch] : ["-b", branch, cwd, "HEAD"]),
+          );
+        }
+        if (
+          (await git(cwd, "branch", "--show-current")) !== branch ||
+          (await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")) !==
+            (await git(o.repoRoot, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        ) {
+          throw new Error("WRONG_WORKTREE");
+        }
+      } else if (mode === "workspace_dir") {
+        if (!o.workspaceDir) {
+          throw new Error("WORKSPACE_DIR_REQUIRED");
+        }
+        cwd = resolve(o.workspaceDir);
+        await mkdir(cwd, { recursive: true });
+      } else {
+        cwd = resolve(dir, "workspace");
+        await mkdir(cwd, { recursive: true, mode: 0o700 });
+      }
+
+      const bin = o.command === "custom" ? (o.executable ?? "") : (o.executable ?? o.command);
+      if (!bin || /[\r\n\0]/.test(bin)) {
+        throw new Error("INVALID_CLI_EXECUTABLE");
+      }
+
       const headers = client.headers();
+      const bearerToken = headers.authorization.startsWith("Bearer ")
+        ? headers.authorization.slice(7)
+        : headers.authorization;
       const args = [...(o.args ?? [])];
+      const streamEnabled = o.streamGlassBox !== false;
+
       if (o.command === "codex") {
-        env.KUMIRO_WAKE_TOKEN = headers.authorization.slice(7);
+        env.KUMIRO_WAKE_TOKEN = bearerToken;
+        if (streamEnabled && !hasFlag(args, "--json")) {
+          if (args.length === 0) {
+            args.push("exec", "--json");
+          } else if (args[0] === "exec") {
+            args.push("--json");
+          }
+        }
         args.push(
           "-c",
-          "mcp_servers.kumiro.url=" + JSON.stringify(client.endpoint),
+          `mcp_servers.kumiro.url=${JSON.stringify(client.endpoint)}`,
           "-c",
           'mcp_servers.kumiro.bearer_token_env_var="KUMIRO_WAKE_TOKEN"',
           "-c",
-          'mcp_servers.kumiro.http_headers={"x-employee-id"=' +
-            JSON.stringify(batch.employee_id) +
-            "}",
+          `mcp_servers.kumiro.http_headers={"x-employee-id"=${JSON.stringify(batch.employee_id)}}`,
           "-",
         );
-      } else {
-        const gemini = o.command === "gemini";
-        const path = resolve(dir, gemini ? ".gemini/settings.json" : "mcp.json");
+      } else if (o.command === "gemini") {
+        const path = resolve(dir, ".gemini/settings.json");
         await mkdir(dirname(path), { recursive: true });
         await writeFile(
           path,
           JSON.stringify({
             mcpServers: {
-              kumiro: gemini
-                ? { httpUrl: client.endpoint, headers }
-                : { type: "http", url: client.endpoint, headers },
+              kumiro: { httpUrl: client.endpoint, headers },
             },
           }),
           { mode: 0o600 },
         );
-        if (gemini) {
-          env.GEMINI_CLI_HOME = dir;
-          args.push("-p", "Follow the instructions on stdin.");
-        } else args.push("--strict-mcp-config", "--mcp-config", path, "-p");
+        env.GEMINI_CLI_HOME = dir;
+        if (streamEnabled && !hasFlag(args, "--output-format")) {
+          args.push("--output-format", "stream-json");
+        }
+        args.push("-p", "Follow the instructions on stdin.");
+      } else if (o.command === "claude") {
+        const path = resolve(dir, "mcp.json");
+        await writeFile(
+          path,
+          JSON.stringify({
+            mcpServers: {
+              kumiro: { type: "http", url: client.endpoint, headers },
+            },
+          }),
+          { mode: 0o600 },
+        );
+        args.push("--strict-mcp-config", "--mcp-config", path);
+        if (streamEnabled && !hasFlag(args, "--output-format")) {
+          args.push("--output-format", "stream-json", "--verbose");
+        }
+        args.push("-p");
+      } else if (o.command === "cursor") {
+        const path = resolve(dir, "mcp.json");
+        await writeFile(
+          path,
+          JSON.stringify({
+            mcpServers: {
+              kumiro: { type: "http", url: client.endpoint, headers },
+            },
+          }),
+          { mode: 0o600 },
+        );
+        env.KUMIRO_MCP_CONFIG = path;
+        env.KUMIRO_MCP_URL = client.endpoint;
+        env.KUMIRO_WAKE_TOKEN = bearerToken;
+        env.KUMIRO_EMPLOYEE_ID = batch.employee_id;
+        env.KUMIRO_ROOM_ID = batch.room_id;
+        if (!hasFlag(args, "--mcp-config")) {
+          args.push("--mcp-config", path);
+        }
+        if (!hasFlag(args, "-p") && !hasFlag(args, "--print")) {
+          args.push("-p");
+        }
+      } else if (o.command === "openclaw" || o.command === "hermes" || o.command === "custom") {
+        const path = resolve(dir, "mcp.json");
+        await writeFile(
+          path,
+          JSON.stringify({
+            mcpServers: {
+              kumiro: { type: "http", url: client.endpoint, headers },
+            },
+          }),
+          { mode: 0o600 },
+        );
+        env.KUMIRO_MCP_CONFIG = path;
+        env.KUMIRO_MCP_URL = client.endpoint;
+        env.KUMIRO_WAKE_TOKEN = bearerToken;
+        env.KUMIRO_EMPLOYEE_ID = batch.employee_id;
+        env.KUMIRO_ROOM_ID = batch.room_id;
+      } else {
+        // Direct executable fallback (e.g. test harnesses invoking process.execPath)
+        const path = resolve(dir, "mcp.json");
+        await writeFile(
+          path,
+          JSON.stringify({
+            mcpServers: {
+              kumiro: { type: "http", url: client.endpoint, headers },
+            },
+          }),
+          { mode: 0o600 },
+        );
+        env.KUMIRO_MCP_CONFIG = path;
+        args.push("--strict-mcp-config", "--mcp-config", path, "-p");
       }
-      const child = spawn(o.command, args, {
+
+      const streamer = new CliGlassBoxStreamer({
+        client,
+        roomId: batch.room_id,
+        taskId,
+        format: inferGlassBoxFormat(o.command, o.glassBoxFormat),
+        extraSecrets: bearerToken ? [bearerToken] : [],
+        enabled: streamEnabled,
+      });
+
+      const child = spawn(bin, args, {
         cwd,
         env,
         detached: true,
-        stdio: ["pipe", "ignore", "ignore"],
+        stdio: ["pipe", "pipe", "pipe"],
       });
-      let cancelled = false,
-        kill: ReturnType<typeof setTimeout> | undefined;
+      streamer.attach(child.stdout, child.stderr);
+
+      let cancelled = false;
+      let kill: ReturnType<typeof setTimeout> | undefined;
       function terminate() {
         if (!child.pid || cancelled || child.exitCode !== null) return;
         cancelled = true;
@@ -104,25 +251,45 @@ export class CliProcessAdapter {
         stop("SIGTERM");
         kill = setTimeout(() => stop("SIGKILL"), 5000);
       }
-      const timer = setTimeout(terminate, Math.min(o.timeoutMs ?? 300000, 14400000));
+      const timer = setTimeout(terminate, Math.min(o.timeoutMs ?? 300_000, 14_400_000));
       const renew = setInterval(() => {
         void client.renew(batch.room_id).catch(terminate);
-      }, 60000);
+      }, 60_000);
+
+      let runError: Error | undefined;
       try {
         await new Promise<void>((ok, fail) => {
           child.once("error", fail);
-          child.once("close", (code) =>
-            code === 0 && !cancelled ? ok() : fail(new Error("CLI_FAILED")),
-          );
+          child.once("close", (code) => {
+            if (code === 0 && !cancelled) {
+              ok();
+            } else {
+              fail(
+                new Error(
+                  cancelled
+                    ? "CLI_FAILED: timeout or cancelled"
+                    : `CLI_FAILED (exit ${String(code ?? "unknown")})`,
+                ),
+              );
+            }
+          });
           child.stdin.on("error", terminate);
           child.stdin.end(prompt);
         });
+      } catch (err) {
+        runError = err instanceof Error ? err : new Error(String(err));
       } finally {
         clearInterval(renew);
         clearTimeout(timer);
         clearTimeout(kill);
+        await streamer.flush(runError ? runError.message : undefined);
       }
-      return {};
+
+      if (runError) {
+        const tail = streamer.redactedStderrTail;
+        throw new Error(tail ? `${runError.message}: ${tail}` : runError.message);
+      }
+      return { tool_calls_count: streamer.emittedCount };
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

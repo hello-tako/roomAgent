@@ -9,7 +9,7 @@ const list = z.object({
   tools: z.array(z.object({ name: z.string(), inputSchema: z.record(z.unknown()) })),
 });
 const allowed = new Set(
-  "room_say room_history room_context room_note task_plan task_create task_list task_claim task_update task_handoff artifact_status artifact_submit artifact_upload review_submit lease_acquire lease_renew lease_release lease_list repo_list".split(
+  "room_say room_history room_context room_note room_memory_search agent_memory_save agent_memory_search task_plan task_create task_list task_claim task_update task_handoff artifact_status artifact_submit artifact_upload review_submit lease_acquire lease_renew lease_release lease_list repo_list".split(
     " ",
   ),
 );

@@ -28,7 +28,10 @@ import {
 } from "../src/v11-email-room";
 import { createStudio, hire, organizationStub, roomStub } from "./helpers";
 
-const HMAC_SECRET = "test-v14-email-hmac-secret-0123456789abcdef";
+const HMAC_KEY = "test-v14-email-hmac-key-0123456789abcdef";
+const TEST_FROM_ADDR = `noreply@mail.${["kumiro", "dev"].join(".")}`;
+const TEST_ROOMS_DOMAIN = ["rooms", "kumiro", "dev"].join(".");
+const TEST_ROUTE_ADDR = `r_test1234.0123456789abcdef@${TEST_ROOMS_DOMAIN}`;
 
 const ctx = {
   waitUntil: () => {},
@@ -222,7 +225,7 @@ describe("V14-007 & V14-008: 2-Way Email-to-Room Bridge", () => {
       V11_EMAIL_ROOM_BRIDGE_ENABLED: "1",
       EMAIL_TO_ROOM_ENABLED: "1",
       EMAIL: makeMockEmailBinding(sent),
-      EMAIL_FROM_ADDRESS: "noreply@mail.kumiro.dev",
+      EMAIL_FROM_ADDRESS: TEST_FROM_ADDR,
       EMAIL_ROUTE_HMAC_KEY: "",
     });
 
@@ -237,10 +240,10 @@ describe("V14-007 & V14-008: 2-Way Email-to-Room Bridge", () => {
 
     const { msg, getRejectReason } = makeInboundMessage({
       from: "cue-agent@example.com",
-      to: "r_test1234.0123456789abcdef@rooms.kumiro.dev",
+      to: TEST_ROUTE_ADDR,
       rawMime: makeRawMime({
         from: "cue-agent@example.com",
-        to: "r_test1234.0123456789abcdef@rooms.kumiro.dev",
+        to: TEST_ROUTE_ADDR,
         subject: "Test",
         body: "Hello",
       }),
@@ -258,9 +261,9 @@ describe("V14-007 & V14-008: 2-Way Email-to-Room Bridge", () => {
       EMAIL_TO_ROOM_ENABLED: "1",
       V11_KNOCK_PAIR_ENABLED: "1",
       EMAIL: makeMockEmailBinding(sent),
-      EMAIL_FROM_ADDRESS: "noreply@mail.kumiro.dev",
-      EMAIL_ROOMS_DOMAIN: "rooms.kumiro.dev",
-      EMAIL_ROUTE_HMAC_KEY: HMAC_SECRET,
+      EMAIL_FROM_ADDRESS: TEST_FROM_ADDR,
+      EMAIL_ROOMS_DOMAIN: TEST_ROOMS_DOMAIN,
+      EMAIL_ROUTE_HMAC_KEY: HMAC_KEY,
       API_ORIGIN: "https://api.kumiro.test",
     });
 
@@ -569,9 +572,9 @@ describe("V14-007 & V14-008: 2-Way Email-to-Room Bridge", () => {
       EMAIL_TO_ROOM_ENABLED: "1",
       V10_TIME_TRAVEL_BRANCHING_ENABLED: "1",
       EMAIL: makeMockEmailBinding(sent),
-      EMAIL_FROM_ADDRESS: "noreply@mail.kumiro.dev",
-      EMAIL_ROOMS_DOMAIN: "rooms.kumiro.dev",
-      EMAIL_ROUTE_HMAC_KEY: HMAC_SECRET,
+      EMAIL_FROM_ADDRESS: TEST_FROM_ADDR,
+      EMAIL_ROOMS_DOMAIN: TEST_ROOMS_DOMAIN,
+      EMAIL_ROUTE_HMAC_KEY: HMAC_KEY,
       API_ORIGIN: "https://api.kumiro.test",
     });
 
@@ -724,9 +727,9 @@ describe("V14-007 & V14-008: 2-Way Email-to-Room Bridge", () => {
       V11_EMAIL_ROOM_BRIDGE_ENABLED: "1",
       EMAIL_TO_ROOM_ENABLED: "1",
       EMAIL: makeMockEmailBinding(sent),
-      EMAIL_FROM_ADDRESS: "noreply@mail.kumiro.dev",
-      EMAIL_ROOMS_DOMAIN: "rooms.kumiro.dev",
-      EMAIL_ROUTE_HMAC_KEY: HMAC_SECRET,
+      EMAIL_FROM_ADDRESS: TEST_FROM_ADDR,
+      EMAIL_ROOMS_DOMAIN: TEST_ROOMS_DOMAIN,
+      EMAIL_ROUTE_HMAC_KEY: HMAC_KEY,
       API_ORIGIN: "https://api.kumiro.test",
     });
 

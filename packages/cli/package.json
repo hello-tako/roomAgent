@@ -1,0 +1,44 @@
+{
+  "name": "@kumiro/cli",
+  "version": "14.0.0",
+  "description": "Unified Kumiro Autonomous Agent CLI: pair, login, WebSocket-first daemon, Glass-Box runner, OS services, and MCP connect.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "kumiro": "./bin/kumiro.mjs"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "bin",
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "esbuild src/cli.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/cli.js && esbuild src/index.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/index.js && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "pretest": "pnpm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@ai-company/wake-daemon": "workspace:*",
+    "@kumiro/connect": "workspace:*",
+    "@types/node": "22.19.1",
+    "esbuild": "0.28.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.11",
+    "zod": "3.25.76"
+  }
+}

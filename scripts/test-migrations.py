@@ -2455,6 +2455,112 @@ class M3Migration0134Tests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_0136_agent_os_profiles_memory_and_missions(self) -> None:
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in MIGRATIONS[:135] if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in MIGRATIONS[:135] if int(m.name[:4]) > 10])
+
+            apply(db, [MIGRATIONS[135]])
+
+            db.execute(
+                "INSERT INTO agent_operating_profiles "
+                "(employee_id, org_id, domain, role_title, charter_md, skills_json, autonomy_mode, "
+                " ambient_threshold, priority, allowed_tools_json, max_steps_per_turn, wake_channel, "
+                " updated_by, updated_at) "
+                "VALUES ('emp_existing', 'org_existing', 'research', 'Lead Researcher', "
+                " 'Verify all citations.', '[\"research\",\"fact-check\"]', 'proactive_ambient', "
+                " 75, 80, '[\"room_say\",\"web_search\"]', 20, 'cloud_autopilot', "
+                " 'usr_existing', '2026-12-23T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO room_autopilot_configs "
+                "(org_id, room_id, autopilot_mode, max_idle_chatter_turns, max_mission_hops, "
+                " max_review_rounds, max_wakes_per_min, updated_by, updated_at) "
+                "VALUES ('org_existing', 'room_existing', 'guided', 3, 24, 3, 30, "
+                " 'usr_existing', '2026-12-23T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO agent_memories "
+                "(id, org_id, employee_id, room_id, kind, title, content_md, source_seq, confidence, "
+                " status, created_at, updated_at) "
+                "VALUES ('amem_1', 'org_existing', 'emp_existing', 'room_existing', 'procedural', "
+                " 'Quy chuẩn kiểm định Tiếng Việt', 'Luôn chạy pnpm format và kiểm tra 日本語 báo cáo', "
+                " 12, 0.9, 'active', '2026-12-23T00:01:00Z', '2026-12-23T00:01:00Z')"
+            )
+            # Verify FTS5 trigram trigger indexed EN + VI + JA text
+            fts_vi = db.execute(
+                "SELECT rowid FROM agent_memories_fts WHERE agent_memories_fts MATCH '\"Tiếng Việt\"'"
+            ).fetchall()
+            fts_ja = db.execute(
+                "SELECT rowid FROM agent_memories_fts WHERE agent_memories_fts MATCH '\"日本語\"'"
+            ).fetchall()
+            self.assertEqual(len(fts_vi), 1)
+            self.assertEqual(len(fts_ja), 1)
+            # Archiving removes from FTS5 index via AU trigger
+            db.execute("UPDATE agent_memories SET status = 'archived' WHERE id = 'amem_1'")
+            self.assertEqual(
+                db.execute(
+                    "SELECT rowid FROM agent_memories_fts WHERE agent_memories_fts MATCH '\"日本語\"'"
+                ).fetchall(),
+                [],
+            )
+            # Reactivating re-indexes
+            db.execute("UPDATE agent_memories SET status = 'active' WHERE id = 'amem_1'")
+            self.assertEqual(len(db.execute("SELECT rowid FROM agent_memories_fts").fetchall()), 1)
+
+            db.execute(
+                "INSERT INTO agent_working_state "
+                "(org_id, room_id, employee_id, task_id, scratchpad_md, checklist_json, updated_at) "
+                "VALUES ('org_existing', 'room_existing', 'emp_existing', 'task_existing', "
+                " 'Checking step 2', '[\"step1\"]', '2026-12-23T00:02:00Z')"
+            )
+            db.execute(
+                "INSERT INTO mission_runs "
+                "(id, org_id, room_id, title, goal_md, lead_employee_id, autopilot_mode, status, "
+                " budget_cap_cents, spent_cents, hops_used, created_by, created_at, updated_at) "
+                "VALUES ('mis_1', 'org_existing', 'room_existing', 'Launch Research', 'Analyze Q4', "
+                " 'emp_existing', 'guided', 'running', 500, 12.5, 2, 'usr_existing', "
+                " '2026-12-23T00:03:00Z', '2026-12-23T00:03:00Z')"
+            )
+            db.execute(
+                "INSERT INTO v14_ambient_eval_log "
+                "(org_id, room_id, employee_id, message_seq, score, threshold, decision, reason, "
+                " model, latency_ms, created_at) "
+                "VALUES ('org_existing', 'room_existing', 'emp_existing', 7, 88, 75, 'wake', "
+                " 'Matches research charter', 'Qwen3-32B', 142, '2026-12-23T00:04:00Z')"
+            )
+
+            # Reject invalid CHECK constraints
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_operating_profiles "
+                    "(employee_id, org_id, autonomy_mode, updated_by, updated_at) "
+                    "VALUES ('emp_existing', 'org_existing', 'rogue_mode', 'usr_existing', '2026-12-23T00:00:00Z')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_memories "
+                    "(id, org_id, employee_id, kind, title, content_md, confidence, created_at, updated_at) "
+                    "VALUES ('amem_bad', 'org_existing', 'emp_existing', 'episodic', 'Bad', 'Body', 1.5, "
+                    " '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO mission_runs "
+                    "(id, org_id, room_id, title, goal_md, status, created_by, created_at, updated_at) "
+                    "VALUES ('mis_bad', 'org_existing', 'room_existing', 'Bad', 'Goal', 'bogus', "
+                    " 'usr_existing', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')"
+                )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[136])
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

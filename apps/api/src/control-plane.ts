@@ -10,6 +10,7 @@ import {
   resolveEntitlement,
 } from "./entitlements";
 import { isUltraFlagEnabled } from "./ultra-flags";
+import { normalizeSkills, routeTaskBySkillsToRoom } from "./v14-agent-os";
 import { evaluateW7ResourceCreation, resolveW7HistoryDays } from "./w7-metering-billing";
 import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import {
@@ -1091,6 +1092,24 @@ async function deleteEmployee(c: Ctx): Promise<Response> {
     ),
     c.env.DB.prepare(
       `DELETE FROM v14_budget_reservations WHERE org_id = ? AND employee_id = ?`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(`DELETE FROM v14_ambient_eval_log WHERE org_id = ? AND employee_id = ?`).bind(
+      orgId,
+      employeeId,
+    ),
+    c.env.DB.prepare(
+      `UPDATE mission_runs SET lead_employee_id = NULL WHERE org_id = ? AND lead_employee_id = ?`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(`DELETE FROM agent_working_state WHERE org_id = ? AND employee_id = ?`).bind(
+      orgId,
+      employeeId,
+    ),
+    c.env.DB.prepare(`DELETE FROM agent_memories WHERE org_id = ? AND employee_id = ?`).bind(
+      orgId,
+      employeeId,
+    ),
+    c.env.DB.prepare(
+      `DELETE FROM agent_operating_profiles WHERE org_id = ? AND employee_id = ?`,
     ).bind(orgId, employeeId),
     c.env.DB.prepare(
       `DELETE FROM v11_mcp_event_subscriptions WHERE org_id = ? AND employee_id = ?`,
@@ -2475,7 +2494,7 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
     taskId
       ? ["command"]
       : ["title", "objective", "room_id", "assignee_id", "depends_on", "completion_policy"],
-    taskId ? ["assignee_id", "expected_handoff"] : [],
+    taskId ? ["assignee_id", "expected_handoff"] : ["skills_required"],
   );
   if (!body.ok) {
     return c.json(body.failure.body, body.failure.status as 400);
@@ -2562,6 +2581,14 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
       ) {
         return failure(400, "INVALID_INPUT", "Dependencies are not valid.");
       }
+      let skillsRequired: string[] = [];
+      if (!taskId && body.value.skills_required !== undefined) {
+        const parsedSkills = normalizeSkills(body.value.skills_required);
+        if (!parsedSkills.ok) {
+          return failure(400, "INVALID_INPUT", "skills_required is not valid.");
+        }
+        skillsRequired = parsedSkills.value;
+      }
       if (actor.actorType === "employee") {
         const scope = TASK_SCOPE[command] ?? "";
         const checked = await c.env.AGENT.getByName(`agent:${actor.orgId}:${actor.actorId}`).verify(
@@ -2600,6 +2627,29 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
               : 403;
         return failure(status, result.reason, "Task command was rejected.");
       }
+      let routedEmployeeId: string | null = null;
+      if (
+        !taskId &&
+        !result.duplicate &&
+        result.taskId &&
+        skillsRequired.length > 0 &&
+        typeof body.value.room_id === "string" &&
+        !body.value.assignee_id &&
+        result.state !== "BLOCKED" &&
+        isUltraFlagEnabled(c.env, "AUTONOMOUS_NERVOUS_SYSTEM_ENABLED")
+      ) {
+        const routed = await routeTaskBySkillsToRoom(c.env, {
+          orgId: actor.orgId,
+          roomId: body.value.room_id,
+          taskId: result.taskId,
+          title: typeof body.value.title === "string" ? body.value.title : "",
+          objective: typeof body.value.objective === "string" ? body.value.objective : null,
+          skillsRequired,
+        }).catch(() => ({ routed: false, winner: null, seq: null }));
+        if (routed.routed && routed.winner) {
+          routedEmployeeId = routed.winner.employee_id;
+        }
+      }
       return {
         status: result.duplicate ? 200 : 201,
         body: {
@@ -2609,6 +2659,7 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
           handoff_count: result.handoffCount,
           human_review_required: result.humanReviewRequired,
           pause_reason: result.pauseReason,
+          ...(routedEmployeeId ? { routed_employee_id: routedEmployeeId } : {}),
         },
       };
     },

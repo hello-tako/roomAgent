@@ -9,7 +9,8 @@
     "kumiro-connect": "./bin/kumiro-connect.mjs"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./cli": "./src/cli.ts"
   },
   "files": [
     "bin",

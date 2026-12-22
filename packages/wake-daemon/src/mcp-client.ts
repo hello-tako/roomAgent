@@ -85,6 +85,27 @@ export class McpClient {
       ? context
       : { truncated: true, summary: json.slice(0, 2_400) };
   }
+  async roomEmitActivity(input: {
+    room_id: string;
+    activity_id?: string;
+    kind: "thought" | "tool_call";
+    summary: string;
+    tool_name?: string;
+    status?: "running" | "completed" | "failed";
+    duration_ms?: number;
+    task_id?: string;
+  }): Promise<unknown> {
+    return this.callTool("room_emit_activity", input as Record<string, unknown>);
+  }
+  async whoami(): Promise<{ org_id?: string; employee_id?: string } | null> {
+    const res = await this.callTool("room_whoami", {});
+    if (!res || typeof res !== "object") return null;
+    const rec = res as Record<string, unknown>;
+    return {
+      org_id: typeof rec.org_id === "string" ? rec.org_id : undefined,
+      employee_id: typeof rec.employee_id === "string" ? rec.employee_id : undefined,
+    };
+  }
   async renew(roomId: string): Promise<void> {
     const value = (await this.callTool("lease_list", { room_id: roomId })) as {
       leases?: Array<{ employee_id?: string; lease_id?: string; acquired_at?: string }>;

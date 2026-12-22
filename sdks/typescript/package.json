@@ -1,24 +1,32 @@
 {
   "name": "@kumiro/sdk",
-  "version": "10.0.0",
-  "description": "Zero-dependency TypeScript SDK for the Kumiro Public API (v1/v9/v10) with RFC 9449 DPoP, SSE streaming, and Autonomous Agent Mesh.",
+  "version": "14.0.0",
+  "description": "Zero-dependency TypeScript SDK for the Kumiro Public API (v1/v9/v10/v14) with RFC 9449 DPoP, SSE streaming, and Autonomous Agent Mesh.",
+  "license": "MIT",
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./src/index.ts",
-      "import": "./src/index.ts",
-      "default": "./src/index.ts"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     }
   },
   "files": [
-    "src",
-    "tsconfig.json"
+    "dist",
+    "README.md"
   ],
   "sideEffects": false,
   "engines": {
     "node": ">=20"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
   }
 }

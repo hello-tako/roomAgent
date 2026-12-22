@@ -394,6 +394,11 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
         "v11_room_email_channels",
         "v14_agent_turn_runs",
         "v14_budget_reservations",
+        "v14_ambient_eval_log",
+        "mission_runs",
+        "agent_working_state",
+        "agent_memories",
+        "room_autopilot_configs",
         "v11_mcp_event_subscriptions",
       ] as const;
       const batchResults = await env.DB.batch([

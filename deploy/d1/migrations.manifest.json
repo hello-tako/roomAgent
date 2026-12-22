@@ -540,6 +540,10 @@
     {
       "name": "0135_email_to_room_and_unified_bridges.sql",
       "sha256": "d73f9ed8ff20521029ad1877247e884017a57ea7d7b32a1aa58c2f5bd646215d"
+    },
+    {
+      "name": "0136_agent_os_profiles_memory_and_missions.sql",
+      "sha256": "bf4ad11bb0b8124a9e582658dc05db13dcb1701a63d13f94fa96aa1fe3d11801"
     }
   ]
 }

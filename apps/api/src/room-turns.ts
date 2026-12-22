@@ -117,6 +117,32 @@ export function registerRoomTurns(app: ApiApp) {
         result.reason === "INVALID_INPUT" ? 400 : 403,
       );
     }
+    if (mode !== undefined || typeof wakesCap === "number") {
+      const configMode = mode === "L1" ? "assist" : mode === "L3" ? "full_autopilot" : "guided";
+      const nowIso = new Date().toISOString();
+      await c.env.DB.prepare(
+        `INSERT INTO room_autopilot_configs (
+           org_id, room_id, autopilot_mode, max_wakes_per_min, updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(org_id, room_id) DO UPDATE SET
+           autopilot_mode = CASE WHEN ? IS NOT NULL THEN excluded.autopilot_mode ELSE room_autopilot_configs.autopilot_mode END,
+           max_wakes_per_min = CASE WHEN ? IS NOT NULL THEN excluded.max_wakes_per_min ELSE room_autopilot_configs.max_wakes_per_min END,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`,
+      )
+        .bind(
+          actor.orgId,
+          actor.roomId,
+          configMode,
+          typeof wakesCap === "number" ? wakesCap : 30,
+          actor.actorId,
+          nowIso,
+          mode !== undefined ? configMode : null,
+          typeof wakesCap === "number" ? wakesCap : null,
+        )
+        .run()
+        .catch(() => {});
+    }
     const status = await room.turnStatus(actor);
     return status ? c.json(status) : c.json({ error: { code: "FORBIDDEN" } }, 403);
   });

@@ -667,6 +667,12 @@ export async function executeOrgDeletion(
       "v11_room_email_channels",
       "v14_agent_turn_runs",
       "v14_budget_reservations",
+      "v14_ambient_eval_log",
+      "mission_runs",
+      "agent_working_state",
+      "agent_memories",
+      "room_autopilot_configs",
+      "agent_operating_profiles",
       "v11_mcp_event_subscriptions",
       "v11_pair_claims",
       "v11_pending_agent_messages",
@@ -1281,6 +1287,11 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
       emailOutboundRes,
       agentTurnsRes,
       budgetReservationsRes,
+      agentOsProfilesRes,
+      roomAutopilotRes,
+      agentMemoriesRes,
+      agentWorkingStateRes,
+      missionRunsRes,
     ] = await Promise.all([
       c.env.DB.prepare(
         `SELECT id, name, status, created_by_user_id, created_at, updated_at
@@ -1514,6 +1525,121 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
           created_at: string;
           updated_at: string;
         }>(),
+      c.env.DB.prepare(
+        `SELECT employee_id, domain, role_title, charter_md, skills_json, autonomy_mode,
+                ambient_threshold, priority, allowed_tools_json, max_steps_per_turn,
+                wake_channel, updated_by, updated_at
+         FROM agent_operating_profiles
+         WHERE org_id = ?
+         ORDER BY employee_id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          employee_id: string;
+          domain: string;
+          role_title: string;
+          charter_md: string;
+          skills_json: string;
+          autonomy_mode: string;
+          ambient_threshold: number;
+          priority: number;
+          allowed_tools_json: string;
+          max_steps_per_turn: number;
+          wake_channel: string;
+          updated_by: string;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT room_id, autopilot_mode, max_idle_chatter_turns, max_mission_hops,
+                max_review_rounds, max_wakes_per_min, human_gates_json, updated_by, updated_at
+         FROM room_autopilot_configs
+         WHERE org_id = ?
+         ORDER BY room_id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          room_id: string;
+          autopilot_mode: string;
+          max_idle_chatter_turns: number;
+          max_mission_hops: number;
+          max_review_rounds: number;
+          max_wakes_per_min: number;
+          human_gates_json: string;
+          updated_by: string;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT id, employee_id, room_id, kind, title, content_md, source_seq,
+                source_task_id, confidence, status, created_at, updated_at
+         FROM agent_memories
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          employee_id: string;
+          room_id: string | null;
+          kind: string;
+          title: string;
+          content_md: string;
+          source_seq: number | null;
+          source_task_id: string | null;
+          confidence: number;
+          status: string;
+          created_at: string;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT room_id, employee_id, task_id, scratchpad_md, checklist_json,
+                last_tool_summary, updated_at
+         FROM agent_working_state
+         WHERE org_id = ?
+         ORDER BY updated_at ASC, room_id ASC, employee_id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          room_id: string;
+          employee_id: string;
+          task_id: string;
+          scratchpad_md: string;
+          checklist_json: string;
+          last_tool_summary: string | null;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT id, room_id, title, goal_md, lead_employee_id, dag_plan_id, swarm_id,
+                autopilot_mode, status, budget_cap_cents, spent_cents, hops_used,
+                summary_artifact_id, created_by, created_at, updated_at, completed_at
+         FROM mission_runs
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          room_id: string;
+          title: string;
+          goal_md: string;
+          lead_employee_id: string | null;
+          dag_plan_id: string | null;
+          swarm_id: string | null;
+          autopilot_mode: string;
+          status: string;
+          budget_cap_cents: number | null;
+          spent_cents: number;
+          hops_used: number;
+          summary_artifact_id: string | null;
+          created_by: string;
+          created_at: string;
+          updated_at: string;
+          completed_at: string | null;
+        }>(),
     ]);
 
     if (!orgRow) {
@@ -1535,6 +1661,11 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
     const rawEmailOutbound = emailOutboundRes.results ?? [];
     const rawAgentTurns = agentTurnsRes.results ?? [];
     const rawBudgetReservations = budgetReservationsRes.results ?? [];
+    const rawAgentOsProfiles = agentOsProfilesRes.results ?? [];
+    const rawRoomAutopilot = roomAutopilotRes.results ?? [];
+    const rawAgentMemories = agentMemoriesRes.results ?? [];
+    const rawAgentWorkingState = agentWorkingStateRes.results ?? [];
+    const rawMissionRuns = missionRunsRes.results ?? [];
 
     const truncated: Record<string, boolean> = {
       rooms: rawRooms.length > rowLimit,
@@ -1547,6 +1678,11 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
       v11_email_outbound_log: rawEmailOutbound.length > rowLimit,
       v14_agent_turn_runs: rawAgentTurns.length > rowLimit,
       v14_budget_reservations: rawBudgetReservations.length > rowLimit,
+      agent_operating_profiles: rawAgentOsProfiles.length > rowLimit,
+      room_autopilot_configs: rawRoomAutopilot.length > rowLimit,
+      agent_memories: rawAgentMemories.length > rowLimit,
+      agent_working_state: rawAgentWorkingState.length > rowLimit,
+      mission_runs: rawMissionRuns.length > rowLimit,
     };
     const anyTruncated = Object.values(truncated).some(Boolean);
 
@@ -1591,6 +1727,37 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
       budget_reservations: truncated.v14_budget_reservations
         ? rawBudgetReservations.slice(0, rowLimit)
         : rawBudgetReservations,
+      agent_operating_profiles: (truncated.agent_operating_profiles
+        ? rawAgentOsProfiles.slice(0, rowLimit)
+        : rawAgentOsProfiles
+      ).map((p) => ({ ...p, charter_md: redactSecrets(p.charter_md) })),
+      room_autopilot_configs: truncated.room_autopilot_configs
+        ? rawRoomAutopilot.slice(0, rowLimit)
+        : rawRoomAutopilot,
+      agent_memories: (truncated.agent_memories
+        ? rawAgentMemories.slice(0, rowLimit)
+        : rawAgentMemories
+      ).map((m) => ({
+        ...m,
+        title: redactSecrets(m.title),
+        content_md: redactSecrets(m.content_md),
+      })),
+      agent_working_state: (truncated.agent_working_state
+        ? rawAgentWorkingState.slice(0, rowLimit)
+        : rawAgentWorkingState
+      ).map((w) => ({
+        ...w,
+        scratchpad_md: redactSecrets(w.scratchpad_md),
+        last_tool_summary: w.last_tool_summary ? redactSecrets(w.last_tool_summary) : null,
+      })),
+      mission_runs: (truncated.mission_runs
+        ? rawMissionRuns.slice(0, rowLimit)
+        : rawMissionRuns
+      ).map((m) => ({
+        ...m,
+        title: redactSecrets(m.title),
+        goal_md: redactSecrets(m.goal_md),
+      })),
     };
 
     const sha256 = await sha256Hex(JSON.stringify(data));

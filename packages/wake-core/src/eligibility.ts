@@ -109,6 +109,36 @@ export function evaluateWakeTargets(event: WakeEvent, room: RoomWakeState = {}):
 export function normalizeWake(e: WakeEvent): WakeEvent {
   const data = { ...e.data };
   let type = e.type;
+  if (type === "room.message" || type === "mention.created" || type === "wake.dispatch") {
+    if (
+      data.mentions === undefined &&
+      data.mentions_json === undefined &&
+      typeof data.target_employee_id === "string"
+    ) {
+      data.mentions = [data.target_employee_id];
+    }
+    type = "message.created";
+  } else if (type === "ambient.wake" || type === "task.ready") {
+    const targetEmp =
+      typeof data.target_employee_id === "string"
+        ? data.target_employee_id
+        : typeof data.assignee_id === "string"
+          ? data.assignee_id
+          : null;
+    if (targetEmp && data.mentions === undefined && data.mentions_json === undefined) {
+      data.mentions = [targetEmp];
+    }
+    type = "message.created";
+  }
+  if (
+    type === "message.created" &&
+    data.mentions === undefined &&
+    data.mentions_json === undefined
+  ) {
+    if (typeof data.target_employee_id === "string") {
+      data.mentions = [data.target_employee_id];
+    }
+  }
   if (type === "task.handoff_note") type = "task.handoff";
   if (type === "task.updated" && data.dag_update && data.state === "QUEUED") type = "task.assigned";
   if (type === "task.assigned" && data.state === "QUEUED") data.state = "CREATED";

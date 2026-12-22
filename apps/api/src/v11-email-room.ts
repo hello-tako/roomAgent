@@ -1392,12 +1392,12 @@ export function registerV11EmailRoomRoutes(app: ApiApp): void {
     );
   });
 
-  const handleVerifyToken = async (c: Ctx, rawToken: string): Promise<Response> => {
-    const token = rawToken.trim();
-    if (!token || token.length < 16 || token.length > 128) {
+  const verifyAndParse = async (c: Ctx, token: string): Promise<Response> => {
+    const trimmed = token.trim();
+    if (!trimmed || trimmed.length < 16 || trimmed.length > 128) {
       return jsonErr(c, 400, "INVALID_TOKEN", "Invalid verification token.");
     }
-    const tokenHash = await sha256Hex(token);
+    const tokenHash = await sha256Hex(trimmed);
     const nowIso = new Date().toISOString();
     const row = await c.env.DB.prepare(
       `SELECT * FROM v11_room_email_channels
@@ -1450,7 +1450,7 @@ export function registerV11EmailRoomRoutes(app: ApiApp): void {
       const body = await readJsonObj(c);
       token = typeof body?.token === "string" ? body.token : "";
     }
-    return handleVerifyToken(c, token);
+    return verifyAndParse(c, token);
   });
 
   // Safe non-mutating GET landing page so email link prefetchers (SafeLinks, Gmail scanners)

@@ -10,9 +10,39 @@
 ## Current Snapshot (2026-12-23)
 
 - **Total V14 Tasks:** `48` (`V14-001`..`V14-048`)
-- **Completed (`AUTOMATED_REAL_LOCAL`):** `15 / 48` (`V14-001`..`V14-015`)
+- **Completed (`AUTOMATED_REAL_LOCAL`):** `22 / 48` (`V14-001`..`V14-022`)
 - **Completed (`VERIFIED_LIVE`):** `0 / 48` (Gate F unrun)
-- **Weighted Progress:** **`15.6%`** (`7.5 / 48`)
+- **Weighted Progress:** **`22.9%`** (`11.0 / 48`)
+
+---
+
+## Phase 2 — Per-Agent OS, 3-Tier Living Memory & Unified `@kumiro/cli` (`v14/p2-agent-os-cli`)
+
+- **Status:** `AUTOMATED_REAL_LOCAL` (Gates A–E **PASS**, `0 CRITICAL | 0 HIGH | 0 MEDIUM` after full Round 1 remediation + Gate B full suite)
+- **Base Commit:** `956d1ab` (`v14/p1-nervous-cloud`)
+
+### Task Breakdown
+
+| Task ID   | Summary                                                                                                                                                                           | State                  | Evidence                                                                                                                                                                                                                  |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `V14-016` | Migration `0136_agent_os_profiles_memory_and_missions.sql` + manifest (`136/136`) + privacy/deletion hooks + FTS5 backup/restore support                                          | `AUTOMATED_REAL_LOCAL` | `migrations/0136_agent_os_profiles_memory_and_missions.sql`, `deploy/d1/migrations.manifest.json`, `apps/api/src/{w1-privacy,room-lifecycle,control-plane}.ts`, `scripts/{test-migrations.py,test-backup-d1-fts5.mjs}`.   |
+| `V14-017` | Agent OS Profile CRUD (`GET/PUT /orgs/:orgId/agents/:employeeId/os-profile`), Room Autopilot Config D1 sync, deterministic Skill Auto-Claim Router (`< 500ms`)                    | `AUTOMATED_REAL_LOCAL` | `apps/api/src/v14-agent-os.ts`, `apps/api/src/room-turns.ts`, `durable-objects/room/src/room-do.ts` (`routingRosterState`, `emitSystemEvent`), `apps/api/test/v14-p2-agent-os-memory-ambient.test.ts`.                    |
+| `V14-018` | Proactive Ambient Relevance Classifier (fail-closed `[SILENT]`, `proactive_ambient` agent routing, nonce untrusted fence, idempotent eval log)                                    | `AUTOMATED_REAL_LOCAL` | `apps/api/src/v14-ambient-classifier.ts`, `apps/api/src/events/consumer.ts`, `apps/api/test/v14-p2-agent-os-memory-ambient.test.ts` (3/3 relevant wakes, 0/7 unrelated, L1 skip, fail-closed on HTTP 500/malformed JSON). |
+| `V14-019` | 3-Tier Living Memory (`agent_working_state`, `room_memory`, `agent_memories` + FTS5 EN/VI/JA), auto-lesson extraction, per-room compaction, Top-5 prompt injection                | `AUTOMATED_REAL_LOCAL` | `apps/api/src/v14-agent-memory.ts`, `apps/api/src/agent-turn-workflow.ts`, `apps/api/src/mcp-route.ts`, `apps/api/test/v14-p2-agent-os-memory-ambient.test.ts`.                                                           |
+| `V14-020` | Unified `@kumiro/cli` (`kumiro pair`, `login` RFC 8628 + OAuth DCR, `up`, `status`, `service`, `connect`) + WebSocket-first `AgentDO /stream?wake_events=2` daemon                | `AUTOMATED_REAL_LOCAL` | `packages/cli/`, `packages/wake-daemon/src/{ws-stream,config,index}.ts`, `packages/wake-core/src/eligibility.ts`, `packages/wake-daemon/test/v14-p2-ws-and-glassbox.test.ts`, `packages/cli/test/cli.test.ts`.            |
+| `V14-021` | Upgraded `CliProcessAdapter` with live NDJSON/ACP Glass-Box streaming, DLP redaction & multiline PEM redaction, multi-workspace modes (`git_worktree`/`workspace_dir`/`mcp_only`) | `AUTOMATED_REAL_LOCAL` | `packages/wake-daemon/src/{glassbox,adapters/cli-process}.ts`, `packages/wake-daemon/test/v14-p2-ws-and-glassbox.test.ts` (`26/26` wake-daemon tests PASS).                                                               |
+| `V14-022` | Publish-readiness for `@kumiro/cli@14.0.0`, `@kumiro/sdk@14.0.0` (`dist/` + `.d.ts`), `kumiro-sdk 14.0.0` Python SDK, `launchd`/`systemd` services                                | `AUTOMATED_REAL_LOCAL` | `packages/cli/package.json`, `sdks/typescript/package.json`, `sdks/typescript/tsconfig.build.json`, `sdks/python/{pyproject.toml,README.md}`, `packages/cli/test/cli.test.ts`.                                            |
+
+### Gate Evidence Summary (Phase 2)
+
+- **Gate A/B (Static, Unit/Integration & Build):**
+  - `pnpm format`, `pnpm lint --max-warnings=0`, `pnpm typecheck` (all 21 workspace packages + `@kumiro/sdk`) PASS.
+  - Full monorepo `pnpm test` exit `0` (all 21 packages, 84 Node scripts, 9 Python SDK tests) PASS.
+  - `scripts/test-migrations.py` (`35/35`), `scripts/d1_preflight.py` (`manifest` `136/136`, `plan`, `config`), `node handoff/c1-a2/operator/secret-safety.mjs` (`SECRET_SAFETY_OK checked=1653 findings=0`), `TMPDIR=/private/tmp pnpm test:operator` (`379/379`), `node scripts/check-deps-security.mjs` (`0`), and `wrangler deploy --dry-run` (staging + prod) ALL PASS.
+- **Gate E (Independent Adversarial Review):**
+  - Round 1 (`a60dea97`): identified `1 CRITICAL | 9 HIGH | 10 MEDIUM | 7 LOW`; all 27 findings remediated + regression tests added (real `AgentDO` v2 `wake.dispatch`/`mention.created`/`ambient.wake` wire protocol, `hosted_agent_runners` schema-safe SQL, `postMessage` autonomy-mode wake suppression, atomic `meta.changes > 0` + `idempotencyKey`, per-room compaction without mid-line truncation, active-room memory auth + `read_only` guards, multi-page WS catch-up buffering, OAuth DCR registration, `--home` propagation into `bearerFor`, `daemon.json` preservation + symlink-safe atomic writes, GlassBox multiline PEM/chunk redaction).
+- **Gate F (Live Staging/Production):**
+  - Not yet run (scheduled for Phase 5).
 
 ---
 

@@ -45,6 +45,8 @@ import {
 } from "../v10-time-travel-branching";
 import { executeEmailRoomWakeJob, isEmailRoomWakeJob } from "../v11-email-room";
 import { enqueueMcpEventDeliveries } from "../v11-mcp-events";
+import { autoExtractLessonFromEvent } from "../v14-agent-memory";
+import { evaluateProactiveAmbientWakes, isAmbientClassifyJob } from "../v14-ambient-classifier";
 import { isV7GatewayEnabled } from "../v7-flag";
 import { recordSensitiveAuditIfEnabled } from "../w1-audit-log";
 import { dispatchW5PublicApiWebhooks } from "../w5-public-api-sdk";
@@ -347,6 +349,10 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
     await processDodoCancelRetryJob(env, message.body);
     return;
   }
+  if (isAmbientClassifyJob(message.body)) {
+    await evaluateProactiveAmbientWakes(env, message.body);
+    return;
+  }
   await bumpEventCounter(env, "domain");
   if (await takeEventFault(env, FAULT_CRASH)) {
     throw new EventDeliveryError("CONSUMER_CRASH");
@@ -529,6 +535,9 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
         },
       });
     }
+  }
+  if (event.type === "task.completed" || event.type === "review.recorded") {
+    await autoExtractLessonFromEvent(env, event).catch(() => {});
   }
   if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")) {
     const isTaskDone = event.type === "task.completed";

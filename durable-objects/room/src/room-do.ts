@@ -1556,6 +1556,44 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   /**
+   * Returns active member presence + mute status + room autopilot state for
+   * server-side Skill Auto-Claim routing (V14-017) and Proactive Ambient classification (V14-018).
+   */
+  async routingRosterState(input: { orgId: string; roomId: string }): Promise<{
+    ok: boolean;
+    paused: boolean;
+    autopilotMode: RoomAutopilotMode;
+    members: Array<{ employeeId: string; activeWorkCount: number; muted: boolean }>;
+  }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+      return { ok: false, paused: true, autopilotMode: DEFAULT_AUTOPILOT_MODE, members: [] };
+    }
+    const paused = this.currentRoomState() === "paused";
+    const autopilotMode = this.roomConfig().autopilotMode;
+    const rows = this.sqlAll<{
+      employee_id: string;
+      active_work_count: number;
+    }>(
+      `SELECT m.employee_id, COALESCE(p.active_work_count, 0) AS active_work_count
+       FROM members m
+       LEFT JOIN presence p ON p.employee_id = m.employee_id
+       WHERE m.status = 'active'
+       ORDER BY m.employee_id ASC`,
+    );
+    return {
+      ok: true,
+      paused,
+      autopilotMode,
+      members: rows.map((r) => ({
+        employeeId: r.employee_id,
+        activeWorkCount: Number(r.active_work_count ?? 0),
+        muted: this.isAgentMuted(r.employee_id),
+      })),
+    };
+  }
+
+  /**
    * Flushes pending coalesced wakes from `room_wake_outbox` (V14-011).
    * Called automatically by `alarm()` and available as an explicit RPC for tests/low-latency flush.
    */
@@ -1576,6 +1614,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     data: RoomData;
     wakeEmployeeIds?: string[];
     wakeBody?: string;
+    idempotencyKey?: string | null;
   }): Promise<RoomMutation> {
     const bound = this.bound();
     if (!bound || input.orgId !== bound.orgId || input.roomId !== bound.roomId) {
@@ -1608,14 +1647,24 @@ export class RoomDO extends DurableObject<RoomEnv> {
         nowMs,
       );
     }
+    const cleanIdempotencyKey =
+      typeof input.idempotencyKey === "string" && input.idempotencyKey.trim().length > 0
+        ? input.idempotencyKey.trim().slice(0, 128)
+        : null;
     const applied = this.append({
       type: input.type,
       actorType: "system",
       actorId: "system",
-      idempotencyKey: null,
+      idempotencyKey: cleanIdempotencyKey,
       data: input.data,
     });
     if (!applied) {
+      if (cleanIdempotencyKey) {
+        const existing = this.findIdempotent("system", cleanIdempotencyKey);
+        if (existing) {
+          return { ...allow(this.seq()), event: existing, duplicate: true };
+        }
+      }
       return { ...deny("TENANT_BOUNDARY", this.seq()), event: null, duplicate: false };
     }
     await this.project(input.orgId, input.roomId, applied);
@@ -1667,7 +1716,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
       );
     }
     if (!roomPaused && Array.isArray(input.wakeEmployeeIds) && input.wakeEmployeeIds.length > 0) {
-      this.resetTurnCap();
+      if (input.type !== "ambient.wake") {
+        this.resetTurnCap();
+      }
       const uniqueTargets = [...new Set(input.wakeEmployeeIds.filter((id) => isId(id, "emp")))];
       const activeTargets: string[] = [];
       for (const empId of uniqueTargets) {
@@ -1720,6 +1771,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
                   room_id: input.roomId,
                   room_seq: applied.envelope.seq,
                   event_type: input.type,
+                  target_employee_id: employeeId,
+                  mentions_json: JSON.stringify([employeeId]),
                   body: wakeBody,
                 },
               }),
@@ -2206,10 +2259,41 @@ export class RoomDO extends DurableObject<RoomEnv> {
       const allowAgentWakes = published.event.data.agent_turn_paused !== true;
       let queuedInOutbox = false;
       if (this.isV7Enabled()) {
-        const wakeTargets =
+        let wakeTargets =
           allowAgentWakes && (command.actorType === "human" || mentionsJson !== null)
             ? targets
             : [];
+        // When a message has no @mention and the Nervous System is enabled, respect explicit
+        // Agent OS autonomy_mode profiles so `proactive_ambient` agents are routed exclusively
+        // through the ambient classifier (no double-wake) and `mention_only` agents stay silent.
+        if (mentionsJson === null && this.isNervousSystemEnabled() && wakeTargets.length > 0) {
+          const suppressUnconditional = new Set<string>();
+          for (let i = 0; i < wakeTargets.length; i += 90) {
+            const chunk = wakeTargets.slice(i, i + 90);
+            const placeholders = chunk.map(() => "?").join(", ");
+            const profileRows = await this.env.DB.prepare(
+              `SELECT employee_id, autonomy_mode
+               FROM agent_operating_profiles
+               WHERE org_id = ? AND employee_id IN (${placeholders})`,
+            )
+              .bind(command.orgId, ...chunk)
+              .all<{ employee_id: string; autonomy_mode: string }>()
+              .catch(() => ({
+                results: [] as Array<{ employee_id: string; autonomy_mode: string }>,
+              }));
+            for (const row of profileRows.results ?? []) {
+              if (
+                row.autonomy_mode === "proactive_ambient" ||
+                row.autonomy_mode === "mention_only"
+              ) {
+                suppressUnconditional.add(row.employee_id);
+              }
+            }
+          }
+          if (suppressUnconditional.size > 0) {
+            wakeTargets = wakeTargets.filter((id) => !suppressUnconditional.has(id));
+          }
+        }
         await this.recordInitialDeliveries(
           command.orgId,
           command.roomId,
@@ -2219,6 +2303,32 @@ export class RoomDO extends DurableObject<RoomEnv> {
         );
         const eventBody =
           typeof published.event.data.body === "string" ? published.event.data.body : "";
+        if (
+          mentionsJson === null &&
+          this.isNervousSystemEnabled() &&
+          allowAgentWakes &&
+          eventBody.trim().length > 0 &&
+          this.roomConfig().autopilotMode !== "L1"
+        ) {
+          this.ctx.waitUntil(
+            Promise.resolve(
+              (
+                this.env as {
+                  DOMAIN_EVENTS?: { send: (body: unknown) => Promise<void> };
+                }
+              ).DOMAIN_EVENTS?.send({
+                kind: "v14_ambient_classify",
+                org_id: command.orgId,
+                room_id: command.roomId,
+                message_seq: published.event.seq,
+                event_id: published.event.event_id,
+                actor_type: command.actorType,
+                actor_id: command.actorId,
+                body: eventBody.slice(0, 1500),
+              }),
+            ).catch(() => {}),
+          );
+        }
         if (this.isNervousSystemEnabled() && wakeTargets.length > 0) {
           this.enqueueWakeOutbox({
             orgId: command.orgId,
@@ -5934,6 +6044,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
             room_id: targetRow.room_id,
             room_seq: targetRow.last_seq,
             first_seq: targetRow.first_seq,
+            target_employee_id: targetRow.target_employee_id,
             lane: targetRow.lane,
             coalesced_count: targetRow.event_count,
             events_json: JSON.stringify(items),
