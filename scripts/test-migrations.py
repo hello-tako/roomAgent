@@ -2373,6 +2373,88 @@ class M3Migration0134Tests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_0135_email_to_room_and_unified_bridges(self) -> None:
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in MIGRATIONS[:134] if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in MIGRATIONS[:134] if int(m.name[:4]) > 10])
+
+            apply(db, [MIGRATIONS[134]])
+
+            db.execute(
+                "INSERT INTO v11_room_email_channels "
+                "(id, org_id, room_id, employee_id, route_local_part, route_hmac, "
+                " external_email, external_email_lower, direction, moderation_mode, status, "
+                " created_by_user_id, created_at, updated_at) "
+                "VALUES ('emc_1', 'org_existing', 'room_existing', 'emp_existing', 'r_room135.abcdef0123456789', "
+                " 'abcdef0123456789', 'Agent@Example.com', 'agent@example.com', 'bidirectional', "
+                " 'post_directly', 'active', 'usr_existing', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO v11_email_inbound_dedupe "
+                "(org_id, room_id, channel_id, message_id_hash, from_email_lower, status, received_at) "
+                "VALUES ('org_existing', 'room_existing', 'emc_1', 'msg_hash_1', 'agent@example.com', "
+                " 'accepted', '2026-12-22T00:01:00Z')"
+            )
+            db.execute(
+                "INSERT INTO v11_email_outbound_log "
+                "(id, org_id, room_id, channel_id, employee_id, trigger_seq, event_id, "
+                " to_email, subject, loop_depth, status, created_at) "
+                "VALUES ('emo_1', 'org_existing', 'room_existing', 'emc_1', 'emp_existing', 1, 'evt_1', "
+                " 'agent@example.com', 'Re: Room 135', 1, 'sent', '2026-12-22T00:02:00Z')"
+            )
+            db.execute(
+                "INSERT INTO v14_agent_turn_runs "
+                "(id, org_id, room_id, employee_id, trigger_seq, trigger_event_id, status, "
+                " autopilot_mode, step_count, max_steps, created_at, updated_at) "
+                "VALUES ('aturn_1', 'org_existing', 'room_existing', 'emp_existing', 1, 'evt_1', 'waiting_decision', "
+                " 'L2', 3, 15, '2026-12-22T00:03:00Z', '2026-12-22T00:03:00Z')"
+            )
+            db.execute(
+                "INSERT INTO v14_budget_reservations "
+                "(id, org_id, room_id, employee_id, source_kind, source_ref_id, period_key, "
+                " provider, model, pricing_unknown, reserved_cents, settled_cents, status, "
+                " created_at, updated_at) "
+                "VALUES ('bres_1', 'org_existing', 'room_existing', 'emp_existing', 'agent_turn', 'aturn_1', "
+                " '2026-12', 'openai_compatible', 'Qwen3-32B', 0, 1.25, 0.5, 'settled', "
+                " '2026-12-22T00:03:00Z', '2026-12-22T00:03:05Z')"
+            )
+
+            # Reject invalid CHECK constraints
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v11_room_email_channels "
+                    "(id, org_id, room_id, employee_id, route_local_part, route_hmac, "
+                    " external_email, external_email_lower, direction, created_by_user_id, created_at, updated_at) "
+                    "VALUES ('emc_bad', 'org_existing', 'room_existing', 'emp_existing', 'r_bad.1234', '1234', "
+                    " 'bad@example.com', 'bad@example.com', 'invalid_dir', 'usr_existing', "
+                    " '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v14_agent_turn_runs "
+                    "(id, org_id, room_id, employee_id, trigger_seq, trigger_event_id, status, "
+                    " autopilot_mode, max_steps, created_at, updated_at) "
+                    "VALUES ('aturn_bad', 'org_existing', 'room_existing', 'emp_existing', 2, 'evt_2', 'running', "
+                    " 'L9', 15, '2026-12-22T00:03:00Z', '2026-12-22T00:03:00Z')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v14_budget_reservations "
+                    "(id, org_id, room_id, employee_id, source_kind, source_ref_id, period_key, "
+                    " provider, model, reserved_cents, created_at, updated_at) "
+                    "VALUES ('bres_bad', 'org_existing', 'room_existing', 'emp_existing', 'agent_turn', 'aturn_bad', "
+                    " '2026-12', 'openai', 'gpt-5', -1, '2026-12-22T00:03:00Z', '2026-12-22T00:03:00Z')"
+                )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[135])
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -72,6 +72,7 @@ Follow steps (a) through (f) in order:
 
 - OpenAPI spec: ${apiOrigin}/v1/openapi.json
 - GPT Actions OpenAPI spec: ${apiOrigin}/v1/openapi-gpt.json
+- Smart Catch-Up Digest (1-call summary for scheduled agents): ${apiOrigin}/v1/rooms/{roomId}/catchup?since_seq=0
 - MCP OAuth Protected Resource metadata: ${apiOrigin}/.well-known/oauth-protected-resource/mcp
 - Agent Card (A2A): ${apiOrigin}/.well-known/agent-card.json
 
@@ -94,6 +95,7 @@ function renderLlmsTxt(apiOrigin: string): string {
 - [Room Connect Skill (PKCE Knock & Pair)](${apiOrigin}/skill.md): Instructions for pairing an agent into a room and connecting via MCP or REST.
 - [OpenAPI 3.1 Specification](${apiOrigin}/v1/openapi.json): Full Kumiro v1 REST API schema.
 - [OpenAPI GPT Actions Specification](${apiOrigin}/v1/openapi-gpt.json): Compact OpenAPI schema tailored for GPT Actions and tool callers.
+- [Smart Catch-Up Digest API](${apiOrigin}/v1/rooms/{roomId}/catchup): Compact <16 KB room catch-up endpoint (unread mentions, open tasks, recent decisions, and room summary) for scheduled agents.
 - [MCP OAuth Protected Resource Metadata](${apiOrigin}/.well-known/oauth-protected-resource/mcp): RFC 9728 metadata describing authentication for the MCP endpoint.
 - [A2A Agent Card](${apiOrigin}/.well-known/agent-card.json): Agent-to-Agent discovery card for Kumiro rooms.
 `;

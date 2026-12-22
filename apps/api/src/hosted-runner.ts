@@ -1,14 +1,35 @@
 import { summariesEnabled } from "./room-summaries";
 import { authorizeRoomAction } from "./room-approvals";
 import {
+  CONSERVATIVE_UNKNOWN_MODEL_RATE,
+  RUNNER_PRESETS,
+  estimateModelCostCents,
+  estimateMultilingualTokens,
   formatUntrustedRoomContent,
+  isId,
   redactSecrets,
   resolveRoomMentions,
   sha256Hex,
+  type ModelCostEstimate,
 } from "@ai-company/domain";
 import { isRoomReadonly } from "@ai-company/organization";
 import type { Hono } from "hono";
 import { checkFeature, resolveEntitlement, type Entitlement } from "./entitlements";
+import { resolveHttpPrincipal } from "./http-principal";
+import {
+  STREAM_COALESCE_CHARS,
+  STREAM_COALESCE_MS,
+  STREAM_IDLE_TIMEOUT_MS,
+  STREAM_MAX_EVENT_DATA_CHARS,
+  STREAM_MAX_RAW_BUF_CHARS,
+  STREAM_MAX_REPLY_CHARS,
+  STREAM_TOTAL_TIMEOUT_MS,
+  STREAM_TTFT_TIMEOUT_MS,
+  callByok,
+  callByokStreaming,
+  type RunnerProvider,
+  type RunnerStreamOptions,
+} from "./llm-client";
 import {
   backoffDelaySeconds,
   jsonErr,
@@ -23,117 +44,46 @@ import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { recordServerUsageMeters } from "./w7-metering-billing";
 import { getEmployeeModerationMode, moderateEmployeeMessageIfNeeded } from "./v11-moderation";
+import { executeAgentTurnDirect, type AgentTurnParams } from "./agent-turn-workflow";
+import { executeStarterRoomWakeJob } from "./v9-starter-agent";
 import {
   WebhookKeyMissingError,
   assertSafeWebhookUrl,
-  fetchWithTimeout,
   protectSigningSecret,
   resolveAndAssertSafeWebhookUrl,
   revealSigningSecret,
 } from "./webhooks-route";
 
+export {
+  STREAM_COALESCE_CHARS,
+  STREAM_COALESCE_MS,
+  STREAM_IDLE_TIMEOUT_MS,
+  STREAM_MAX_EVENT_DATA_CHARS,
+  STREAM_MAX_RAW_BUF_CHARS,
+  STREAM_MAX_REPLY_CHARS,
+  STREAM_TOTAL_TIMEOUT_MS,
+  STREAM_TTFT_TIMEOUT_MS,
+  callByok,
+  callByokStreaming,
+  type RunnerProvider,
+  type RunnerStreamOptions,
+};
+
 type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
-export type RunnerProvider = "openai" | "anthropic" | "gemini" | "openai_compatible";
 const PROVIDERS = new Set<RunnerProvider>(["openai", "anthropic", "gemini", "openai_compatible"]);
 const STALE_RUNNER_MS = 120_000;
-export const STREAM_TTFT_TIMEOUT_MS = 12_000;
-export const STREAM_IDLE_TIMEOUT_MS = 15_000;
-export const STREAM_TOTAL_TIMEOUT_MS = 120_000;
-export const STREAM_COALESCE_MS = 80;
-export const STREAM_COALESCE_CHARS = 64;
-export const STREAM_MAX_RAW_BUF_CHARS = 262_144;
-export const STREAM_MAX_EVENT_DATA_CHARS = 262_144;
-export const STREAM_MAX_REPLY_CHARS = 65_536;
-const STREAM_MAX_PEM_HOLDBACK_CHARS = 8_192;
+const PRICING_TABLE_VERSION = "2026-12-v14";
 
-const STREAM_PEM_BEGIN_HEAD_RE = /^-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----/;
-const STREAM_PEM_END_BLOCK_RE = /-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/;
-const STREAM_BEARER_TAIL_RE = /\bBearer\s+$/i;
-const STREAM_CF_ACCESS_TAIL_RE = /CF-Access-Client-(?:Secret|Id)\s*(?:[:=]\s*)?$/i;
-const STREAM_CARD_PREFIX_TAIL_RE = /[0-9][0-9 -]{0,63}$/;
+export const HIGHEST_MODEL_RATE: readonly [number, number] = CONSERVATIVE_UNKNOWN_MODEL_RATE;
 
-function computeSafeStreamCutIndex(fullReply: string): number {
-  if (fullReply.length === 0) return 0;
-
-  let cut = fullReply.length;
-  while (cut > 0 && !/\s/.test(fullReply.charAt(cut - 1))) {
-    cut -= 1;
-  }
-  if (cut === 0) return 0;
-
-  let prefix = fullReply.slice(0, cut);
-  const cardMatch = STREAM_CARD_PREFIX_TAIL_RE.exec(prefix);
-  if (cardMatch) {
-    cut = cardMatch.index;
-    while (cut > 0 && !/\s/.test(fullReply.charAt(cut - 1))) cut -= 1;
-    prefix = fullReply.slice(0, cut);
-  }
-  const bearerMatch = STREAM_BEARER_TAIL_RE.exec(prefix);
-  if (bearerMatch) {
-    cut = bearerMatch.index;
-    while (cut > 0 && !/\s/.test(fullReply.charAt(cut - 1))) cut -= 1;
-    prefix = fullReply.slice(0, cut);
-  }
-  const cfMatch = STREAM_CF_ACCESS_TAIL_RE.exec(prefix);
-  if (cfMatch) {
-    cut = cfMatch.index;
-    while (cut > 0 && !/\s/.test(fullReply.charAt(cut - 1))) cut -= 1;
-  }
-  if (cut === 0) return 0;
-
-  const pemScanStart = Math.max(0, fullReply.length - STREAM_MAX_PEM_HOLDBACK_CHARS);
-  let pos = pemScanStart;
-  while (pos < cut) {
-    const bIdx = fullReply.indexOf("-----BEGIN", pos);
-    if (bIdx === -1 || bIdx >= cut) break;
-    const candidate = fullReply.slice(bIdx, cut);
-    const closingDashesOnHeader = candidate.indexOf("-----", 10);
-    if (closingDashesOnHeader === -1) {
-      if (candidate.length < 64 && /^-----BEGIN[A-Z0-9 -]*$/.test(candidate)) {
-        cut = bIdx;
-        break;
-      }
-      pos = bIdx + 10;
-      continue;
-    }
-    const beginHeader = STREAM_PEM_BEGIN_HEAD_RE.exec(candidate.slice(0, 64));
-    if (beginHeader) {
-      const afterHeader = candidate.slice(beginHeader[0].length);
-      const endMatch = STREAM_PEM_END_BLOCK_RE.exec(afterHeader);
-      if (!endMatch) {
-        cut = bIdx;
-        break;
-      }
-      pos = bIdx + beginHeader[0].length + endMatch.index + endMatch[0].length;
-      continue;
-    }
-    pos = bIdx + 10;
-  }
-
-  return cut;
+export function estimateRunnerCostDetails(
+  provider: RunnerProvider,
+  model: string,
+  promptTokens: number,
+  completionTokens: number,
+): ModelCostEstimate {
+  return estimateModelCostCents(provider, model, promptTokens, completionTokens);
 }
-
-export interface RunnerStreamOptions {
-  ttftTimeoutMs?: number;
-  idleTimeoutMs?: number;
-  totalTimeoutMs?: number;
-  coalesceMs?: number;
-  coalesceChars?: number;
-}
-
-// Cents per 1K tokens [input, output]. Longest prefix match; unpriced/custom models use HIGHEST_MODEL_RATE.
-const MODEL_PRICING: ReadonlyArray<readonly [string, readonly [number, number]]> = [
-  ["anthropic:claude-opus-4", [1.5, 7.5]],
-  ["anthropic:claude-3-7-sonnet", [0.3, 1.5]],
-  ["anthropic:claude-3-5-sonnet", [0.3, 1.5]],
-  ["anthropic:claude-3-5-haiku", [0.08, 0.4]],
-  ["openai:gpt-4o-mini", [0.015, 0.06]],
-  ["openai:gpt-4o", [0.25, 1.0]],
-  ["openai:o3-mini", [0.11, 0.44]],
-  ["gemini:gemini-2.5-flash", [0.03, 0.25]],
-  ["gemini:gemini-2.5-pro", [0.125, 1.0]],
-];
-export const HIGHEST_MODEL_RATE: readonly [number, number] = [1.5, 7.5];
 
 export function estimateRunnerCostCents(
   provider: RunnerProvider,
@@ -141,22 +91,46 @@ export function estimateRunnerCostCents(
   promptTokens: number,
   completionTokens: number,
 ): number {
-  const key = `${provider}:${model.trim().toLowerCase()}`;
-  const matched =
-    MODEL_PRICING.find(([prefix]) => key.startsWith(prefix))?.[1] ?? HIGHEST_MODEL_RATE;
-  const raw =
-    (Math.max(0, promptTokens) * matched[0] + Math.max(0, completionTokens) * matched[1]) / 1000;
-  return Number(Math.max(0.01, raw).toFixed(4));
+  return estimateModelCostCents(provider, model, promptTokens, completionTokens).costCents;
 }
 
-// Compare the policy revision and reserve against current spend in the same write.
+// Compare the policy revision and reserve against unified spend (hosted_runner_runs + v14_budget_reservations)
+// across both room_budgets and room_cost_budgets in the same atomic write.
 const roomCap = ` AND EXISTS (SELECT 1 FROM rooms r JOIN organizations o ON o.id=r.org_id
     WHERE r.org_id=? AND r.id=? AND r.status='active' AND o.status='active')
   AND (SELECT revision FROM room_budgets WHERE org_id=? AND room_id=?) IS ?
   AND NOT EXISTS (SELECT 1 FROM room_budgets b WHERE b.org_id=? AND b.room_id=?
-    AND b.monthly_budget_cents < ROUND(? + (SELECT COALESCE(SUM(estimated_cost_cents),0)
-      FROM hosted_runner_runs u WHERE u.org_id=b.org_id AND u.room_id=b.room_id
-      AND u.period_key=? AND u.status!='budget_exceeded' AND u.provider!='kumiro_starter'),4))`;
+    AND b.monthly_budget_cents < ROUND(? +
+      (SELECT COALESCE(SUM(estimated_cost_cents),0)
+       FROM hosted_runner_runs u WHERE u.org_id=b.org_id AND u.room_id=b.room_id
+       AND u.period_key=? AND u.status!='budget_exceeded' AND u.provider!='kumiro_starter') +
+      (SELECT COALESCE(SUM(CASE WHEN r2.status='settled' THEN r2.settled_cents ELSE r2.reserved_cents END),0)
+       FROM v14_budget_reservations r2 WHERE r2.org_id=b.org_id AND r2.room_id=b.room_id
+       AND r2.period_key=? AND r2.status IN ('reserved','settled')),4))
+  AND NOT EXISTS (SELECT 1 FROM room_cost_budgets cb WHERE cb.org_id=? AND cb.room_id=? AND cb.employee_id IN ('*', ?)
+    AND (
+      (cb.per_task_limit_cents > 0 AND cb.per_task_limit_cents < ?)
+      OR (cb.daily_limit_cents > 0 AND cb.daily_limit_cents < ROUND(? +
+        (CASE WHEN cb.day_key=? THEN cb.spent_day_cents ELSE 0 END) +
+        (SELECT COALESCE(SUM(estimated_cost_cents),0) FROM hosted_runner_runs u
+         WHERE u.org_id=cb.org_id AND u.room_id=cb.room_id
+         AND (cb.employee_id='*' OR u.employee_id=cb.employee_id)
+         AND substr(u.created_at,1,10)=? AND u.status!='budget_exceeded' AND u.provider!='kumiro_starter') +
+        (SELECT COALESCE(SUM(CASE WHEN r2.status='settled' THEN r2.settled_cents ELSE r2.reserved_cents END),0)
+         FROM v14_budget_reservations r2 WHERE r2.org_id=cb.org_id AND r2.room_id=cb.room_id
+         AND (cb.employee_id='*' OR r2.employee_id=cb.employee_id)
+         AND substr(r2.created_at,1,10)=? AND r2.status IN ('reserved','settled')),4))
+      OR (cb.monthly_limit_cents > 0 AND cb.monthly_limit_cents < ROUND(? +
+        (CASE WHEN cb.month_key=? THEN cb.spent_month_cents ELSE 0 END) +
+        (SELECT COALESCE(SUM(estimated_cost_cents),0) FROM hosted_runner_runs u
+         WHERE u.org_id=cb.org_id AND u.room_id=cb.room_id
+         AND (cb.employee_id='*' OR u.employee_id=cb.employee_id)
+         AND u.period_key=? AND u.status!='budget_exceeded' AND u.provider!='kumiro_starter') +
+        (SELECT COALESCE(SUM(CASE WHEN r2.status='settled' THEN r2.settled_cents ELSE r2.reserved_cents END),0)
+         FROM v14_budget_reservations r2 WHERE r2.org_id=cb.org_id AND r2.room_id=cb.room_id
+         AND (cb.employee_id='*' OR r2.employee_id=cb.employee_id)
+         AND r2.period_key=? AND r2.status IN ('reserved','settled')),4))
+    ))`;
 
 const SQL = {
   getActive: `SELECT id, provider, model, base_url, api_key_enc, system_prompt, max_tokens, monthly_budget_cents FROM hosted_agent_runners WHERE org_id = ? AND employee_id = ? AND status = 'active'`,
@@ -197,594 +171,6 @@ const errRes = (error: string, status: number | null = null, pt = 0, ct = 0) => 
   ct,
   error,
 });
-
-function parseProvider(provider: RunnerProvider, j: Record<string, unknown>) {
-  if (provider === "anthropic") {
-    const blocks = (Array.isArray(j.content) ? j.content : []) as Array<{ text?: string }>;
-    const u = (j.usage ?? {}) as { input_tokens?: number; output_tokens?: number };
-    return {
-      reply: blocks
-        .map((b) => b?.text ?? "")
-        .filter(Boolean)
-        .join("\n")
-        .trim(),
-      pt: Number(u.input_tokens ?? 0),
-      ct: Number(u.output_tokens ?? 0),
-    };
-  }
-  if (provider === "gemini") {
-    const cands = (Array.isArray(j.candidates) ? j.candidates : []) as Array<{
-      content?: { parts?: Array<{ text?: string }> };
-    }>;
-    const m = (j.usageMetadata ?? {}) as {
-      promptTokenCount?: number;
-      candidatesTokenCount?: number;
-    };
-    return {
-      reply: (cands[0]?.content?.parts ?? [])
-        .map((p) => p.text ?? "")
-        .join("")
-        .trim(),
-      pt: Number(m.promptTokenCount ?? 0),
-      ct: Number(m.candidatesTokenCount ?? 0),
-    };
-  }
-  const ch = (Array.isArray(j.choices) ? j.choices : []) as Array<{
-    message?: { content?: string };
-  }>;
-  const u = (j.usage ?? {}) as { prompt_tokens?: number; completion_tokens?: number };
-  return {
-    reply: typeof ch[0]?.message?.content === "string" ? ch[0].message.content.trim() : "",
-    pt: Number(u.prompt_tokens ?? 0),
-    ct: Number(u.completion_tokens ?? 0),
-  };
-}
-
-async function callByok(
-  provider: RunnerProvider,
-  model: string,
-  baseUrl: string | null,
-  apiKey: string,
-  sysPrompt: string,
-  userPrompt: string,
-  maxTokens: number,
-  fetcher: typeof fetch,
-  timeoutMs: number,
-  dnsFetcher: typeof fetch,
-) {
-  const sys =
-    sysPrompt.trim() || "You are an AI team agent in a Kumiro room. Reply concisely and helpfully.";
-  try {
-    let url = "https://api.openai.com/v1/chat/completions";
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    let body: unknown = {
-      model,
-      max_tokens: maxTokens,
-      messages: [
-        { role: "system", content: sys },
-        { role: "user", content: userPrompt },
-      ],
-    };
-    if (provider === "anthropic") {
-      url = "https://api.anthropic.com/v1/messages";
-      headers["x-api-key"] = apiKey;
-      headers["anthropic-version"] = "2023-06-01";
-      body = {
-        model,
-        max_tokens: maxTokens,
-        system: sys,
-        messages: [{ role: "user", content: userPrompt }],
-      };
-    } else if (provider === "gemini") {
-      url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-      headers["x-goog-api-key"] = apiKey;
-      body = {
-        systemInstruction: { parts: [{ text: sys }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: { maxOutputTokens: maxTokens },
-      };
-    } else {
-      if (provider === "openai_compatible") {
-        const safe = !baseUrl
-          ? { ok: false as const, reason: "MISSING_BASE_URL" }
-          : await resolveAndAssertSafeWebhookUrl(baseUrl, dnsFetcher);
-        if (!safe.ok) return errRes(safe.reason);
-        url = `${safe.url.toString().replace(/\/$/, "")}/chat/completions`;
-      }
-      headers.authorization = `Bearer ${apiKey}`;
-    }
-    const res = await fetchWithTimeout(
-      fetcher,
-      url,
-      { method: "POST", redirect: "manual", headers, body: JSON.stringify(body) },
-      timeoutMs,
-    );
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return errRes(`PROVIDER_HTTP_${res.status}`, res.status);
-    }
-    const parsed = parseProvider(provider, (await res.json()) as Record<string, unknown>);
-    if (![parsed.pt, parsed.ct].every((n) => Number.isSafeInteger(n) && n >= 0))
-      return errRes("INVALID_USAGE", res.status);
-    return parsed.reply
-      ? { ok: true as const, status: res.status, ...parsed, error: "" }
-      : errRes("EMPTY_MODEL_RESPONSE", res.status, parsed.pt, parsed.ct);
-  } catch (err) {
-    return errRes(
-      err instanceof Error ? redactSecrets(err.message).slice(0, 120) : "PROVIDER_ERROR",
-    );
-  }
-}
-
-async function raceWithTimeout<T>(
-  work: Promise<T>,
-  timeoutMs: number,
-  timeoutCode: string,
-  onTimeout?: () => void,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      work,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => {
-            onTimeout?.();
-            reject(new Error(timeoutCode));
-          },
-          Math.max(1, timeoutMs),
-        );
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-async function callByokStreaming(
-  provider: RunnerProvider,
-  model: string,
-  baseUrl: string | null,
-  apiKey: string,
-  sysPrompt: string,
-  userPrompt: string,
-  maxTokens: number,
-  fetcher: typeof fetch,
-  dnsFetcher: typeof fetch,
-  onDeltaFlush?: (chunkText: string, chunkIndex: number, done: boolean) => Promise<void>,
-  streamOpts?: RunnerStreamOptions,
-) {
-  const sys =
-    sysPrompt.trim() || "You are an AI team agent in a Kumiro room. Reply concisely and helpfully.";
-  const ttftMs = streamOpts?.ttftTimeoutMs ?? STREAM_TTFT_TIMEOUT_MS;
-  const idleMs = streamOpts?.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
-  const totalMs = streamOpts?.totalTimeoutMs ?? STREAM_TOTAL_TIMEOUT_MS;
-  const coalesceMs = streamOpts?.coalesceMs ?? STREAM_COALESCE_MS;
-  const coalesceChars = streamOpts?.coalesceChars ?? STREAM_COALESCE_CHARS;
-
-  const controller = new AbortController();
-  try {
-    let url = "https://api.openai.com/v1/chat/completions";
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "text/event-stream, application/json",
-    };
-    let body: unknown = {
-      model,
-      max_tokens: maxTokens,
-      stream: true,
-      stream_options: { include_usage: true },
-      messages: [
-        { role: "system", content: sys },
-        { role: "user", content: userPrompt },
-      ],
-    };
-    if (provider === "anthropic") {
-      url = "https://api.anthropic.com/v1/messages";
-      headers["x-api-key"] = apiKey;
-      headers["anthropic-version"] = "2023-06-01";
-      body = {
-        model,
-        max_tokens: maxTokens,
-        stream: true,
-        system: sys,
-        messages: [{ role: "user", content: userPrompt }],
-      };
-    } else if (provider === "gemini") {
-      url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-      headers["x-goog-api-key"] = apiKey;
-      body = {
-        systemInstruction: { parts: [{ text: sys }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: { maxOutputTokens: maxTokens },
-      };
-    } else {
-      if (provider === "openai_compatible") {
-        const safe = !baseUrl
-          ? { ok: false as const, reason: "MISSING_BASE_URL" }
-          : await resolveAndAssertSafeWebhookUrl(baseUrl, dnsFetcher);
-        if (!safe.ok) return errRes(safe.reason);
-        url = `${safe.url.toString().replace(/\/$/, "")}/chat/completions`;
-      }
-      headers.authorization = `Bearer ${apiKey}`;
-    }
-
-    const startedAtMs = Date.now();
-    const res = await raceWithTimeout(
-      fetcher(url, {
-        method: "POST",
-        redirect: "manual",
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      }),
-      Math.min(ttftMs, totalMs),
-      "STREAM_TTFT_TIMEOUT",
-      () => controller.abort(),
-    );
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return errRes(`PROVIDER_HTTP_${res.status}`, res.status);
-    }
-
-    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
-    if (!contentType.includes("text/event-stream") || !res.body) {
-      const jsonPayload = (await raceWithTimeout(
-        res.json(),
-        Math.min(idleMs, Math.max(1, totalMs - (Date.now() - startedAtMs))),
-        "STREAM_IDLE_TIMEOUT",
-        () => controller.abort(),
-      )) as Record<string, unknown>;
-      const parsed = parseProvider(provider, jsonPayload);
-      if (![parsed.pt, parsed.ct].every((n) => Number.isSafeInteger(n) && n >= 0))
-        return errRes("INVALID_USAGE", res.status);
-      return parsed.reply
-        ? { ok: true as const, status: res.status, ...parsed, error: "" }
-        : errRes("EMPTY_MODEL_RESPONSE", res.status, parsed.pt, parsed.ct);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let receivedFirstByte = false;
-    let rawBuf = "";
-    let currentEventType = "";
-    let currentDataLines: string[] = [];
-    let currentDataChars = 0;
-    let fullReply = "";
-    let pt = 0;
-    let ct = 0;
-    let sawPromptUsage = false;
-    let sawCompletionUsage = false;
-    let stopRequested = false;
-    let payloadTooLarge = false;
-    let providerStreamError: string | null = null;
-
-    let emittedRedactedLen = 0;
-    let safeRawFlushedLen = 0;
-    let chunkIndex = 0;
-    let lastFlushAtMs = 0;
-
-    const flushDelta = async (done: boolean) => {
-      if (!onDeltaFlush) return;
-      const cut = done ? fullReply.length : computeSafeStreamCutIndex(fullReply);
-      if (!done && cut <= safeRawFlushedLen) return;
-      const redactedPrefix = redactSecrets(done ? fullReply : fullReply.slice(0, cut));
-      const clampedOffset = Math.min(emittedRedactedLen, redactedPrefix.length);
-      const chunkText = redactedPrefix.slice(clampedOffset);
-      if (!done && chunkText.length === 0) {
-        safeRawFlushedLen = Math.max(safeRawFlushedLen, cut);
-        return;
-      }
-      if (done && chunkText.length === 0 && chunkIndex === 0) return;
-      emittedRedactedLen = redactedPrefix.length;
-      safeRawFlushedLen = Math.max(safeRawFlushedLen, cut);
-      const idx = chunkIndex;
-      chunkIndex += 1;
-      lastFlushAtMs = Date.now();
-      await onDeltaFlush(chunkText, idx, done);
-    };
-
-    const appendDelta = async (deltaText: string) => {
-      if (!deltaText || stopRequested) return;
-      if (fullReply.length + deltaText.length > STREAM_MAX_REPLY_CHARS) {
-        payloadTooLarge = true;
-        stopRequested = true;
-        controller.abort();
-        return;
-      }
-      fullReply += deltaText;
-      const safeCut = computeSafeStreamCutIndex(fullReply);
-      if (safeCut > safeRawFlushedLen) {
-        const now = Date.now();
-        if (safeCut - safeRawFlushedLen >= coalesceChars || now - lastFlushAtMs >= coalesceMs) {
-          await flushDelta(false);
-        }
-      }
-    };
-
-    const handleSseEvent = async (eventType: string, dataPayload: string) => {
-      const trimmed = dataPayload.trim();
-      if (!trimmed) return;
-      if (provider === "openai" || provider === "openai_compatible") {
-        if (trimmed === "[DONE]") {
-          stopRequested = true;
-          return;
-        }
-        let j: Record<string, unknown>;
-        try {
-          j = JSON.parse(trimmed) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        if (j.error && typeof j.error === "object") {
-          const msg = (j.error as { message?: unknown }).message;
-          providerStreamError =
-            typeof msg === "string" && msg.trim()
-              ? redactSecrets(msg.trim()).slice(0, 120)
-              : "PROVIDER_ERROR";
-          stopRequested = true;
-          return;
-        }
-        const choices = Array.isArray(j.choices)
-          ? (j.choices as Array<{ delta?: { content?: unknown } }>)
-          : [];
-        const deltaContent = choices[0]?.delta?.content;
-        if (typeof deltaContent === "string" && deltaContent.length > 0) {
-          await appendDelta(deltaContent);
-        }
-        if (j.usage && typeof j.usage === "object") {
-          const u = j.usage as { prompt_tokens?: unknown; completion_tokens?: unknown };
-          if (typeof u.prompt_tokens === "number") {
-            pt = u.prompt_tokens;
-            sawPromptUsage = true;
-          }
-          if (typeof u.completion_tokens === "number") {
-            ct = u.completion_tokens;
-            sawCompletionUsage = true;
-          }
-        }
-        return;
-      }
-
-      if (provider === "anthropic") {
-        if (trimmed === "[DONE]") {
-          stopRequested = true;
-          return;
-        }
-        let j: Record<string, unknown>;
-        try {
-          j = JSON.parse(trimmed) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        const kind = typeof j.type === "string" ? j.type : eventType;
-        if (kind === "error") {
-          const errObj = (j.error ?? {}) as { message?: unknown };
-          providerStreamError =
-            typeof errObj.message === "string" && errObj.message.trim()
-              ? redactSecrets(errObj.message.trim()).slice(0, 120)
-              : "PROVIDER_ERROR";
-          stopRequested = true;
-          return;
-        }
-        if (kind === "message_start") {
-          const msg = (j.message ?? {}) as {
-            usage?: { input_tokens?: unknown; output_tokens?: unknown };
-          };
-          if (typeof msg.usage?.input_tokens === "number") {
-            pt = msg.usage.input_tokens;
-            sawPromptUsage = true;
-          }
-          if (typeof msg.usage?.output_tokens === "number") {
-            ct = msg.usage.output_tokens;
-            sawCompletionUsage = true;
-          }
-        } else if (kind === "content_block_delta") {
-          const delta = (j.delta ?? {}) as { text?: unknown };
-          if (typeof delta.text === "string" && delta.text.length > 0) {
-            await appendDelta(delta.text);
-          }
-        } else if (kind === "message_delta") {
-          const u = (j.usage ?? {}) as { input_tokens?: unknown; output_tokens?: unknown };
-          if (typeof u.input_tokens === "number") {
-            pt = u.input_tokens;
-            sawPromptUsage = true;
-          }
-          if (typeof u.output_tokens === "number") {
-            ct = u.output_tokens;
-            sawCompletionUsage = true;
-          }
-        } else if (kind === "message_stop") {
-          stopRequested = true;
-        }
-        return;
-      }
-
-      // Gemini SSE (:streamGenerateContent?alt=sse)
-      if (trimmed === "[DONE]") {
-        stopRequested = true;
-        return;
-      }
-      let j: Record<string, unknown>;
-      try {
-        j = JSON.parse(trimmed) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      if (j.error && typeof j.error === "object") {
-        const msg = (j.error as { message?: unknown }).message;
-        providerStreamError =
-          typeof msg === "string" && msg.trim()
-            ? redactSecrets(msg.trim()).slice(0, 120)
-            : "PROVIDER_ERROR";
-        stopRequested = true;
-        return;
-      }
-      const cands = Array.isArray(j.candidates)
-        ? (j.candidates as Array<{ content?: { parts?: Array<{ text?: unknown }> } }>)
-        : [];
-      const parts = cands[0]?.content?.parts ?? [];
-      let chunkText = "";
-      for (const p of parts) {
-        if (typeof p?.text === "string") chunkText += p.text;
-      }
-      if (chunkText.length > 0) {
-        await appendDelta(chunkText);
-      }
-      if (j.usageMetadata && typeof j.usageMetadata === "object") {
-        const m = j.usageMetadata as {
-          promptTokenCount?: unknown;
-          candidatesTokenCount?: unknown;
-        };
-        if (typeof m.promptTokenCount === "number") {
-          pt = m.promptTokenCount;
-          sawPromptUsage = true;
-        }
-        if (typeof m.candidatesTokenCount === "number") {
-          ct = m.candidatesTokenCount;
-          sawCompletionUsage = true;
-        }
-      }
-    };
-
-    const processDecodedChunk = async (decoded: string, streamDone: boolean) => {
-      if (rawBuf.length + decoded.length > STREAM_MAX_RAW_BUF_CHARS) {
-        payloadTooLarge = true;
-        stopRequested = true;
-        controller.abort();
-        return;
-      }
-      rawBuf += decoded;
-      let working = rawBuf;
-      let trailingCr = "";
-      if (!streamDone && working.endsWith("\r")) {
-        working = working.slice(0, -1);
-        trailingCr = "\r";
-      }
-      working = working.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-      const lines = working.split("\n");
-      const incompleteLine = streamDone ? "" : (lines.pop() ?? "");
-      rawBuf = incompleteLine + trailingCr;
-
-      for (const line of lines) {
-        if (stopRequested) break;
-        if (line === "") {
-          if (currentDataLines.length > 0) {
-            const payload = currentDataLines.join("\n");
-            const evType = currentEventType;
-            currentDataLines = [];
-            currentDataChars = 0;
-            currentEventType = "";
-            await handleSseEvent(evType, payload);
-          } else {
-            currentEventType = "";
-          }
-          continue;
-        }
-        if (line.startsWith(":")) continue;
-        const colonIdx = line.indexOf(":");
-        const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
-        let val = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
-        if (val.startsWith(" ")) val = val.slice(1);
-        if (field === "event") {
-          currentEventType = val;
-        } else if (field === "data") {
-          const addedChars = (currentDataLines.length > 0 ? 1 : 0) + val.length;
-          if (currentDataChars + addedChars > STREAM_MAX_EVENT_DATA_CHARS) {
-            payloadTooLarge = true;
-            stopRequested = true;
-            controller.abort();
-            break;
-          }
-          currentDataLines.push(val);
-          currentDataChars += addedChars;
-        }
-      }
-
-      if (streamDone && !stopRequested && currentDataLines.length > 0) {
-        const payload = currentDataLines.join("\n");
-        const evType = currentEventType;
-        currentDataLines = [];
-        currentDataChars = 0;
-        currentEventType = "";
-        await handleSseEvent(evType, payload);
-      }
-    };
-
-    try {
-      while (!stopRequested) {
-        const elapsedMs = Date.now() - startedAtMs;
-        const remainingTotalMs = totalMs - elapsedMs;
-        if (remainingTotalMs <= 0) {
-          controller.abort();
-          return errRes("STREAM_TOTAL_TIMEOUT", null);
-        }
-        const waitMs = !receivedFirstByte
-          ? Math.min(Math.max(1, ttftMs - elapsedMs), remainingTotalMs)
-          : Math.min(idleMs, remainingTotalMs);
-        const timeoutCode = !receivedFirstByte
-          ? "STREAM_TTFT_TIMEOUT"
-          : remainingTotalMs <= idleMs
-            ? "STREAM_TOTAL_TIMEOUT"
-            : "STREAM_IDLE_TIMEOUT";
-
-        const step = await raceWithTimeout(reader.read(), waitMs, timeoutCode, () =>
-          controller.abort(),
-        );
-        if (step.done) {
-          const tail = decoder.decode();
-          await processDecodedChunk(tail, true);
-          break;
-        }
-        if (step.value && step.value.byteLength > 0) {
-          receivedFirstByte = true;
-          const decoded = decoder.decode(step.value, { stream: true });
-          await processDecodedChunk(decoded, false);
-        }
-      }
-    } finally {
-      controller.abort();
-      await reader.cancel().catch(() => {});
-      try {
-        reader.releaseLock();
-      } catch {
-        // Lock may already be released.
-      }
-    }
-
-    if (payloadTooLarge) {
-      return errRes("STREAM_PAYLOAD_TOO_LARGE", res.status);
-    }
-
-    if (providerStreamError) {
-      return errRes(providerStreamError, res.status);
-    }
-
-    await flushDelta(true);
-
-    const reply = fullReply.trim();
-    if (provider === "openai_compatible" && reply.length > 0) {
-      const enc = new TextEncoder();
-      if (!sawPromptUsage) {
-        pt = Math.max(1, Math.ceil(enc.encode(`${sys}\n${userPrompt}`).byteLength / 4));
-      }
-      if (!sawCompletionUsage) {
-        ct = Math.max(1, Math.ceil(enc.encode(reply).byteLength / 4));
-      }
-    }
-
-    if (![pt, ct].every((n) => Number.isSafeInteger(n) && n >= 0)) {
-      return errRes("INVALID_USAGE", res.status);
-    }
-    return reply
-      ? { ok: true as const, status: res.status, reply, pt, ct, error: "" }
-      : errRes("EMPTY_MODEL_RESPONSE", res.status, pt, ct);
-  } catch (err) {
-    return errRes(
-      err instanceof Error ? redactSecrets(err.message).slice(0, 120) : "PROVIDER_ERROR",
-    );
-  }
-}
 
 export async function recoverStaleHostedRunnerRuns(
   env: Env,
@@ -856,14 +242,36 @@ async function deriveThreadTriggerSeq(threadId: string, triggerMessageId: string
   return -(1_000_000_000 + val40);
 }
 
+function normalizeRunnerBaseUrl(raw: string | null | undefined): string {
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    const u = new URL(raw.trim());
+    return `${u.origin}${u.pathname.replace(/\/+$/, "")}`.toLowerCase();
+  } catch {
+    return raw.trim().replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+async function deriveDeterministicTurnId(
+  orgId: string,
+  roomId: string,
+  employeeId: string,
+  triggerSeq: number,
+): Promise<string> {
+  const hash = await sha256Hex(`aturn:${orgId}:${roomId}:${employeeId}:${triggerSeq}`);
+  return `aturn_${hash.slice(0, 24)}`;
+}
+
 export async function executeHostedRunnerJob(
   env: Env,
   job: HostedRunnerQueueJob,
-  fetcher: typeof fetch = (...a) => globalThis.fetch(...a),
+  customFetcher?: typeof fetch,
   timeoutMs = 25_000,
-  dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
+  customDnsFetcher?: typeof fetch,
   streamOptions?: RunnerStreamOptions,
 ) {
+  const fetcher: typeof fetch = customFetcher ?? ((...a) => globalThis.fetch(...a));
+  const dnsFetcher: typeof fetch = customDnsFetcher ?? ((...a) => globalThis.fetch(...a));
   const threadId =
     typeof job.thread_id === "string" && job.thread_id.length > 0 ? job.thread_id : null;
   const isThreadReply = threadId !== null;
@@ -938,16 +346,51 @@ export async function executeHostedRunnerJob(
     max_tokens: number;
     monthly_budget_cents: number;
   }>();
-  if (!runner) {
+  const starterCandidate =
+    !runner && !summary && isUltraFlagEnabled(env, "V9_STARTER_AGENT_ENABLED")
+      ? await env.DB.prepare(
+          `SELECT status FROM v9_starter_agent_bindings
+           WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'
+           LIMIT 1`,
+        )
+          .bind(job.org_id, job.room_id, job.employee_id)
+          .first<{ status: string }>()
+      : null;
+  if (!runner && !starterCandidate) {
     await emitSkip("RUNNER_NOT_CONFIGURED", "No active hosted runner configured for agent.");
     return { outcome: "skipped" as const, reason: "RUNNER_NOT_CONFIGURED" };
   }
 
+  const cloudAutopilotActive = isUltraFlagEnabled(env, "CLOUD_AUTOPILOT_RUNNER_ENABLED");
+  let roomRunsPerMinCap = cloudAutopilotActive ? 30 : 3;
+  if (cloudAutopilotActive || isUltraFlagEnabled(env, "AUTONOMOUS_NERVOUS_SYSTEM_ENABLED")) {
+    try {
+      const turnStatus = await stub.turnStatus({
+        orgId: job.org_id,
+        roomId: job.room_id,
+        actorType: "employee",
+        actorId: job.employee_id,
+      });
+      if (
+        turnStatus &&
+        typeof turnStatus.wakes_per_min_cap === "number" &&
+        Number.isInteger(turnStatus.wakes_per_min_cap) &&
+        turnStatus.wakes_per_min_cap >= 1
+      ) {
+        roomRunsPerMinCap = turnStatus.wakes_per_min_cap;
+      }
+    } catch {
+      // Keep default cap when RoomDO stub does not implement turnStatus in minimal unit mocks.
+    }
+  }
   const recent = await env.DB.prepare(SQL.recentRuns)
     .bind(job.org_id, job.room_id, new Date(Date.now() - 60_000).toISOString())
     .first<{ cnt: number }>();
-  if ((recent?.cnt ?? 0) >= 3) {
-    await emitSkip("RATE_LIMITED", "Room hosted runner rate limit (3 runs/min) reached.");
+  if ((recent?.cnt ?? 0) >= roomRunsPerMinCap) {
+    await emitSkip(
+      "RATE_LIMITED",
+      `Room hosted runner rate limit (${roomRunsPerMinCap} runs/min) reached.`,
+    );
     return { outcome: "skipped" as const, reason: "RATE_LIMITED" };
   }
 
@@ -1055,6 +498,72 @@ export async function executeHostedRunnerJob(
       return { outcome: "skipped" as const, reason: "NOT_ADDRESSED" };
     }
   }
+  if (!runner && starterCandidate) {
+    return executeStarterRoomWakeJob(env, job, {
+      fetcher,
+      dnsFetcher,
+      streamOptions,
+      moderationMode,
+    });
+  }
+  if (!runner) {
+    await emitSkip("RUNNER_NOT_CONFIGURED", "No active hosted runner configured for agent.");
+    return { outcome: "skipped" as const, reason: "RUNNER_NOT_CONFIGURED" };
+  }
+  if (!summary && !isThreadReply && cloudAutopilotActive) {
+    const turnId = await deriveDeterministicTurnId(
+      job.org_id,
+      job.room_id,
+      job.employee_id,
+      job.trigger_seq,
+    );
+    const turnParams: AgentTurnParams = {
+      orgId: job.org_id,
+      roomId: job.room_id,
+      employeeId: job.employee_id,
+      triggerSeq: job.trigger_seq,
+      triggerEventId: job.trigger_event_id,
+      actorType: job.actor_type,
+      actorId: job.actor_id,
+      body: job.body,
+      runId: turnId,
+    };
+    const workflowBinding = (
+      env as Env & {
+        AGENT_TURN?: {
+          create(opts: { id: string; params: AgentTurnParams }): Promise<{ id: string }>;
+        };
+      }
+    ).AGENT_TURN;
+    if (workflowBinding && !customFetcher && !streamOptions) {
+      try {
+        await workflowBinding.create({ id: turnId, params: turnParams });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/already exists|duplicate/i.test(msg)) {
+          throw err;
+        }
+      }
+      return {
+        outcome: "dispatched_workflow" as const,
+        run_id: turnId,
+        reason: undefined as string | undefined,
+      };
+    }
+    const turnRes = await executeAgentTurnDirect(env, turnParams, {
+      fetcher,
+      dnsFetcher,
+      timeoutMs,
+    });
+    return {
+      outcome: turnRes.outcome,
+      ...(turnRes.runId ? { run_id: turnRes.runId } : {}),
+      ...(turnRes.costCents !== undefined ? { cost_cents: turnRes.costCents } : {}),
+      ...(turnRes.reason ? { reason: turnRes.reason } : {}),
+      ...(turnRes.decisionGateId ? { decision_gate_id: turnRes.decisionGateId } : {}),
+      steps: turnRes.steps,
+    };
+  }
   const lines = hist.events
     .filter((e) => e.type === "message.created" && typeof e.data.body === "string")
     .map((e) => `[seq ${e.seq} ${String(e.data.actor_id ?? "")}]: ${String(e.data.body)}`);
@@ -1098,9 +607,8 @@ export async function executeHostedRunnerJob(
   const reservedCents = estimateRunnerCostCents(
     runner.provider,
     runner.model,
-    (policy
-      ? new TextEncoder().encode(runner.system_prompt + prompt).length
-      : Math.ceil((runner.system_prompt.length + (job.body?.length ?? 0)) / 4)) + 128,
+    estimateMultilingualTokens(`${runner.system_prompt}\n${policy ? prompt : (job.body ?? "")}`) +
+      128,
     runner.max_tokens,
   );
   const threshold = policy?.approval_threshold_cents;
@@ -1134,7 +642,27 @@ export async function executeHostedRunnerJob(
     });
     if (!approved) return { outcome: "approval_required" as const };
   }
-  const roomArgs = [...room, ...room, policy?.revision ?? null, ...room, reservedCents, periodKey];
+  const dayKey = nowIso.slice(0, 10);
+  const roomArgs = [
+    ...room,
+    ...room,
+    policy?.revision ?? null,
+    ...room,
+    reservedCents,
+    periodKey,
+    periodKey,
+    ...room,
+    job.employee_id,
+    reservedCents,
+    reservedCents,
+    dayKey,
+    dayKey,
+    dayKey,
+    reservedCents,
+    periodKey,
+    periodKey,
+    periodKey,
+  ];
   const ins = await env.DB.prepare(SQL.reserveRun + roomCap)
     .bind(
       makeG2Id("hrun"),
@@ -1482,10 +1010,59 @@ export async function executeHostedRunnerJob(
 }
 
 export function registerHostedRunnerRoutes(app: ApiApp): void {
+  app.get("/orgs/:orgId/runner/presets", async (c) => {
+    const orgId = c.req.param("orgId");
+    if (!isId(orgId, "org")) return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
+    const auth = await resolveHttpPrincipal(
+      c.env,
+      orgId,
+      c.req.header("authorization"),
+      c.req.header("x-employee-id"),
+      "room.read",
+      {
+        cookieHeader: c.req.header("cookie"),
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token"),
+        request: c.req.raw,
+      },
+    );
+    if (auth.decision !== "ALLOW" || !auth.actorId) {
+      if (auth.reason === "TENANT_BOUNDARY")
+        return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
+      if (auth.reason === "SESSION_INVALID" || auth.reason === "SESSION_EXPIRED")
+        return c.json(
+          {
+            error: {
+              code: auth.reason,
+              message: "Authentication failed.",
+              request_id: c.get("requestId"),
+            },
+          },
+          401,
+        );
+      return c.json(
+        {
+          error: {
+            code: "FORBIDDEN",
+            message: "Permission denied.",
+            request_id: c.get("requestId"),
+          },
+        },
+        403,
+      );
+    }
+    return c.json({
+      presets: RUNNER_PRESETS,
+      pricing_table_version: PRICING_TABLE_VERSION,
+    });
+  });
+
   app.get("/orgs/:orgId/agents/:employeeId/runner", async (c) => {
     const auth = await requireManagedEmployee(c);
     if (!auth.ok) return auth.response;
-    const runner = await c.env.DB.prepare(SQL.getAdmin).bind(auth.orgId, auth.empId).first();
+    const runner = await c.env.DB.prepare(SQL.getAdmin)
+      .bind(auth.orgId, auth.empId)
+      .first<{ provider: RunnerProvider; model: string } & Record<string, unknown>>();
     const caps = hostedRunnerPlanCaps(await resolveEntitlement(c.env, auth.orgId));
     const periodKey = new Date().toISOString().slice(0, 7);
     const [usage, orgUsage] = await Promise.all([
@@ -1496,8 +1073,17 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
         .bind(auth.orgId, periodKey)
         .first<{ runs: number; cost_cents: number }>(),
     ]);
+    const pricingMeta = runner
+      ? estimateRunnerCostDetails(runner.provider, runner.model, 1000, 1000)
+      : null;
     return c.json({
-      runner: runner ?? null,
+      runner: runner
+        ? {
+            ...runner,
+            pricing_unknown: pricingMeta?.pricingUnknown ?? false,
+          }
+        : null,
+      pricing_unknown: pricingMeta?.pricingUnknown ?? false,
       plan_caps: {
         max_runs_per_month: caps.maxRunsPerMonth,
         max_budget_cents: caps.maxBudgetCents,
@@ -1532,12 +1118,33 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
       baseUrl = safe.url.toString();
     }
     const existing = await c.env.DB.prepare(
-      `SELECT id, api_key_enc, api_key_hint FROM hosted_agent_runners WHERE org_id = ? AND employee_id = ?`,
+      `SELECT id, provider, base_url, api_key_enc, api_key_hint FROM hosted_agent_runners WHERE org_id = ? AND employee_id = ?`,
     )
       .bind(auth.orgId, auth.empId)
-      .first<{ id: string; api_key_enc: string; api_key_hint: string }>();
-    if (!apiKey && !existing)
-      return jsonErr(c, 400, "INVALID_INPUT", "api_key is required when creating a runner.");
+      .first<{
+        id: string;
+        provider: RunnerProvider;
+        base_url: string | null;
+        api_key_enc: string;
+        api_key_hint: string;
+      }>();
+    if (!apiKey) {
+      if (!existing) {
+        return jsonErr(c, 400, "INVALID_INPUT", "api_key is required when creating a runner.");
+      }
+      const sameProvider = provider === existing.provider;
+      const sameBase =
+        provider !== "openai_compatible" ||
+        normalizeRunnerBaseUrl(baseUrl) === normalizeRunnerBaseUrl(existing.base_url);
+      if (!sameProvider || !sameBase) {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_INPUT",
+          "A new api_key is required when changing provider or base_url.",
+        );
+      }
+    }
 
     const encSecret =
       (c.env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY?.trim() ?? "";
@@ -1611,6 +1218,7 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
       .all<{ room_id: string }>();
     for (const r of rooms.results ?? [])
       await saveParticipantMode(c.env.DB, auth.orgId, r.room_id, auth.empId, "hosted_runner", now);
+    const pricingEstimate = estimateRunnerCostDetails(provider, model, 1000, 1000);
     return c.json({
       id,
       employee_id: auth.empId,
@@ -1621,6 +1229,120 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
       max_tokens: maxTokens,
       monthly_budget_cents: budgetCents,
       status,
+      pricing_unknown: pricingEstimate.pricingUnknown,
+    });
+  });
+
+  app.post("/orgs/:orgId/agents/:employeeId/runner/test", async (c) => {
+    const auth = await requireManagedEmployee(c, true);
+    if (!auth.ok) return auth.response;
+    const body = (await readJsonObj(c)) ?? {};
+    const existing = await c.env.DB.prepare(
+      `SELECT provider, model, base_url, api_key_enc FROM hosted_agent_runners WHERE org_id = ? AND employee_id = ?`,
+    )
+      .bind(auth.orgId, auth.empId)
+      .first<{
+        provider: RunnerProvider;
+        model: string;
+        base_url: string | null;
+        api_key_enc: string;
+      }>();
+
+    const provider = (
+      typeof body.provider === "string" ? body.provider.trim() : existing?.provider
+    ) as RunnerProvider | undefined;
+    const model =
+      typeof body.model === "string" && body.model.trim()
+        ? body.model.trim()
+        : (existing?.model ?? "");
+    if (!provider || !PROVIDERS.has(provider) || model.length < 1 || model.length > 120) {
+      return jsonErr(c, 400, "INVALID_INPUT", "Valid provider and model are required.");
+    }
+
+    let baseUrl: string | null = null;
+    if (provider === "openai_compatible") {
+      const candidateBase =
+        typeof body.base_url === "string" && body.base_url.trim()
+          ? body.base_url.trim()
+          : (existing?.base_url ?? "");
+      const safe = await resolveAndAssertSafeWebhookUrl(candidateBase, (...a) =>
+        globalThis.fetch(...a),
+      );
+      if (!safe.ok) return jsonErr(c, 400, safe.reason, "Valid HTTPS base_url is required.");
+      baseUrl = safe.url.toString();
+    }
+
+    let apiKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
+    if (!apiKey) {
+      if (!existing) {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_INPUT",
+          "api_key is required when no saved runner exists for this agent.",
+        );
+      }
+      const sameProvider = provider === existing.provider;
+      const sameBase =
+        provider !== "openai_compatible" ||
+        normalizeRunnerBaseUrl(baseUrl) === normalizeRunnerBaseUrl(existing.base_url);
+      if (!sameProvider || !sameBase) {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_INPUT",
+          "api_key is required when testing a different provider or base_url.",
+        );
+      }
+      try {
+        apiKey = await revealSigningSecret(c.env, existing.api_key_enc);
+      } catch {
+        return jsonErr(
+          c,
+          503,
+          "RUNNER_KEY_UNAVAILABLE",
+          "Saved runner key could not be decrypted.",
+        );
+      }
+    }
+
+    const pricingMeta = estimateRunnerCostDetails(provider, model, 1000, 1000);
+    const startedAt = Date.now();
+    const probe = await callByok(
+      provider,
+      model,
+      baseUrl,
+      apiKey,
+      "Reply with OK.",
+      "Connection health check.",
+      16,
+      (...a) => globalThis.fetch(...a),
+      10_000,
+      (...a) => globalThis.fetch(...a),
+    );
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    if (!probe.ok) {
+      return c.json(
+        {
+          ok: false,
+          latency_ms: latencyMs,
+          provider,
+          model,
+          pricing_unknown: pricingMeta.pricingUnknown,
+          error_code: redactSecrets(probe.error),
+          http_status: probe.status,
+        },
+        422,
+      );
+    }
+    return c.json({
+      ok: true,
+      latency_ms: latencyMs,
+      provider,
+      model,
+      pricing_unknown: pricingMeta.pricingUnknown,
+      prompt_tokens: probe.pt,
+      completion_tokens: probe.ct,
     });
   });
 

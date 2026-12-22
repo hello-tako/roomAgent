@@ -1,7 +1,7 @@
 import { createId } from "@ai-company/domain";
 import type { RoomEnvelope } from "@ai-company/room";
 import { env } from "cloudflare:workers";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   isValidMessageDeltaData,
   type RoomMessageDeltaData,
@@ -595,13 +595,23 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
     expect(allDeltas.length).toBeGreaterThanOrEqual(5);
   });
 
-  it("activates Instant Cloud Starter Agent (<30s TTFV), supports idempotent re-activation & cookie+CSRF, auto-binds on room creation, and enforces 50 runs/month Free quota", async () => {
+  it("fails closed 503 when STARTER_LLM_API_KEY is missing, streams real Neo.FPT.ai replies when configured, supports cookie+CSRF & auto-bind, and enforces 50 runs/month Free quota", async () => {
     const ws = await seedWorkspace("N1 Starter Agent");
     const flagOffEnv = withEnv({ V9_STARTER_AGENT_ENABLED: "0" });
+    const unconfiguredEnv = withEnv({
+      ENV: "test",
+      V9_STARTER_AGENT_ENABLED: "1",
+      V9_STREAMING_ENABLED: "1",
+      W1_SECURITY_HARDENING_ENABLED: "1",
+    });
     const starterEnv = withEnv({
       ENV: "test",
       V9_STARTER_AGENT_ENABLED: "1",
+      V9_STREAMING_ENABLED: "1",
       W1_SECURITY_HARDENING_ENABLED: "1",
+      STARTER_LLM_API_KEY: ["fixture", "starter", "neo", "0001"].join("-"),
+      STARTER_LLM_BASE_URL: "https://token-api.fpt.ai/v1",
+      STARTER_LLM_MODEL: "Qwen3-32B",
     });
 
     // 1. Flag off -> 404 FEATURE_DISABLED
@@ -629,7 +639,86 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
       ).status,
     ).toBe(404);
 
-    // 2. Activate Starter Agent with initial prompt and verify <30s TTFV immediate room reply
+    // 1b. Missing STARTER_LLM_API_KEY -> fail-closed 503 STARTER_LLM_UNCONFIGURED (never static text or fake 402)
+    const unconfStatusRes = await api(
+      unconfiguredEnv,
+      `/orgs/${ws.org.id}/rooms/${ws.room.id}/starter-agent`,
+      { token: ws.tok },
+    );
+    expect(unconfStatusRes.status).toBe(200);
+    expect(await unconfStatusRes.json()).toMatchObject({
+      configured: false,
+      available: false,
+      bound: false,
+    });
+    const unconfActRes = await api(
+      unconfiguredEnv,
+      `/orgs/${ws.org.id}/rooms/${ws.room.id}/starter-agent/activate`,
+      {
+        token: ws.tok,
+        method: "POST",
+        json: { prompt: "Should fail closed" },
+      },
+    );
+    expect(unconfActRes.status).toBe(503);
+    expect(((await unconfActRes.json()) as { error: { code: string } }).error.code).toBe(
+      "STARTER_LLM_UNCONFIGURED",
+    );
+
+    // Stub globalThis.fetch for DoH + Neo.FPT.ai OpenAI-compatible SSE streaming
+    const origFetch = globalThis.fetch.bind(globalThis);
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.startsWith("https://cloudflare-dns.com/dns-query")) {
+          return new Response(
+            JSON.stringify({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] }),
+            {
+              status: 200,
+              headers: { "content-type": "application/dns-json" },
+            },
+          );
+        }
+        if (urlStr === "https://token-api.fpt.ai/v1/chat/completions") {
+          const parsedBody = JSON.parse(String(init?.body ?? "{}")) as {
+            messages?: Array<{ content?: string }>;
+          };
+          const userMsg = parsedBody.messages?.[1]?.content ?? "";
+          const replyText = userMsg.includes("Plan our V9 edge launch checklist")
+            ? "Neo.FPT.ai Launch Checklist: 1) Verify D1 migrations, 2) Run staging smoke."
+            : "Neo.FPT.ai real streamed response.";
+          const half = Math.ceil(replyText.length / 2);
+          return new Response(
+            makeSseStream([
+              {
+                text: `data: ${JSON.stringify({ choices: [{ delta: { content: replyText.slice(0, half) } }] })}\n\n`,
+              },
+              {
+                text: `data: ${JSON.stringify({ choices: [{ delta: { content: replyText.slice(half) } }], usage: { prompt_tokens: 42, completion_tokens: 24 } })}\n\n`,
+              },
+              { text: "data: [DONE]\n\n" },
+            ]),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return origFetch(input, init);
+      });
+    onTestFinished(() => {
+      fetchSpy.mockRestore();
+    });
+
+    // Attach WS observer to verify live message.delta streaming from Starter Agent
+    const obs = await connectObserverSocket(
+      starterEnv,
+      ws.org.id,
+      ws.room.id,
+      ws.observer.id,
+      ws.observerSession.token,
+    );
+
+    // 2. Activate Starter Agent with initial prompt and verify real Neo.FPT.ai streamed reply
     const t0 = Date.now();
     const actRes = await api(
       starterEnv,
@@ -662,7 +751,9 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
     expect(actBody.remaining_runs).toBe(49);
     expect(actBody.plan_tier).toBe("free");
     expect(actBody.reply?.posted).toBe(true);
-    expect(actBody.reply?.body).toContain("Plan our V9 edge launch checklist");
+    expect(actBody.reply?.body).toContain("Neo.FPT.ai Launch Checklist");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(obs.frames.some((f) => f.type === "message.delta")).toBe(true);
 
     // Confirm reply actually exists in RoomDO history from starter employee_id
     const hist = await ws.stub.history({ ...ws.owner, roomId: ws.room.id, limit: 10 });
@@ -830,7 +921,40 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
     const starterEnv = withEnv({
       ENV: "test",
       V9_STARTER_AGENT_ENABLED: "1",
+      V9_STREAMING_ENABLED: "1",
       W1_SECURITY_HARDENING_ENABLED: "1",
+      STARTER_LLM_API_KEY: ["fixture", "starter", "neo", "0002"].join("-"),
+      STARTER_LLM_BASE_URL: "https://token-api.fpt.ai/v1",
+      STARTER_LLM_MODEL: "Qwen3-32B",
+    });
+    const origFetch = globalThis.fetch.bind(globalThis);
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.startsWith("https://cloudflare-dns.com/dns-query")) {
+          return new Response(
+            JSON.stringify({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] }),
+            {
+              status: 200,
+              headers: { "content-type": "application/dns-json" },
+            },
+          );
+        }
+        if (urlStr === "https://token-api.fpt.ai/v1/chat/completions") {
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "Private moderated starter reply" } }],
+              usage: { prompt_tokens: 15, completion_tokens: 8 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return origFetch(input, init);
+      });
+    onTestFinished(() => {
+      fetchSpy.mockRestore();
     });
     const bindRes = await api(
       starterEnv,

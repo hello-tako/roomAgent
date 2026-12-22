@@ -20,6 +20,22 @@ import {
 import type { OrganizationDO } from "@ai-company/organization";
 import { ArtifactError } from "./artifact-draft";
 import {
+  AUTOPILOT_IDLE_CHAT_CAP,
+  AUTOPILOT_MISSION_HOP_CAP,
+  DEFAULT_AUTOPILOT_MODE,
+  DEFAULT_WAKES_PER_MIN_CAP,
+  REVIEW_DEADLOCK_THRESHOLD,
+  WAKE_COALESCE_WINDOW_MS,
+  buildCoalescedWakeBody,
+  classifyWakeLane,
+  isRoomAutopilotMode,
+  normalizeAutopilotMode,
+  type RoomAutopilotMode,
+  type RoomAutopilotStatus,
+  type WakeLane,
+  type WakeOutboxEventItem,
+} from "./nervous-system";
+import {
   Collaboration,
   artifactScopes,
   type ArtifactCommand,
@@ -131,6 +147,24 @@ export interface RoomLimitsCommand extends ActorCommand {
   turnCap?: number;
   turnCapCooldownMs?: number;
   agentRatePerMin?: number;
+  autopilotMode?: RoomAutopilotMode;
+  wakesPerMinCap?: number;
+}
+
+export interface RecordMissionProgressCommand {
+  orgId: string;
+  roomId: string;
+  kind:
+    "task_progress" | "artifact_created" | "commit_pushed" | "review_approved" | "review_rejected";
+  taskId?: string | null;
+  artifactHash?: string | null;
+  employeeId?: string | null;
+}
+
+export interface FlushWakeOutboxCommand {
+  orgId: string;
+  roomId: string;
+  force?: boolean;
 }
 
 export interface RoomReadCommand extends ActorCommand {
@@ -226,6 +260,7 @@ export interface RoomMessageCommand extends ActorCommand {
   taskId?: string | null;
   attachmentsJson?: string | null;
   moderationApproved?: boolean;
+  emailLoopDepth?: number;
 }
 
 export interface PairedGuestMembershipCommand {
@@ -601,6 +636,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
     }
     await this.flushProjectionOutbox(now);
+    await this.flushWakeOutbox(now, false);
     if (this.isV7Enabled()) {
       await this.runPresenceDecay(now);
       await this.runDeliverySlaCheck(now);
@@ -820,6 +856,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
     )
       .bind(at, command.orgId, command.roomId, command.employeeId)
       .run();
+    await this.env.DB.prepare(
+      `UPDATE v11_room_email_channels
+       SET status = 'paused', updated_at = ?
+       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
+    )
+      .bind(at, command.orgId, command.roomId, command.employeeId)
+      .run()
+      .catch(() => {});
     const applied = this.append({
       type: "member.left",
       actorType: command.actorType,
@@ -1034,6 +1078,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
     )
       .bind(at, command.orgId, command.roomId, command.employeeId)
       .run();
+    await this.env.DB.prepare(
+      `UPDATE v11_room_email_channels
+       SET status = 'paused', updated_at = ?
+       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
+    )
+      .bind(at, command.orgId, command.roomId, command.employeeId)
+      .run()
+      .catch(() => {});
     const applied = this.append({
       type: "member.left",
       actorType: "human",
@@ -1166,6 +1218,15 @@ export class RoomDO extends DurableObject<RoomEnv> {
         `UPDATE room_state SET state = 'active', paused_by = NULL, paused_at = NULL WHERE id = 1`,
       );
       this.resetTurnCap();
+      try {
+        this.ctx.storage.sql.exec(
+          `UPDATE room_wake_outbox SET coalesce_until_ms = MIN(coalesce_until_ms, ?)`,
+          Date.now() + 50,
+        );
+      } catch {
+        // Outbox table may not exist in legacy fixtures.
+      }
+      await this.refreshAuthAlarm();
       const applied = this.append({
         type: "room.resumed",
         actorType: "human",
@@ -1283,6 +1344,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
       )
         .bind(at, command.orgId, command.roomId, targetEmployee)
         .run();
+      await this.env.DB.prepare(
+        `UPDATE v11_room_email_channels
+         SET status = 'paused', updated_at = ?
+         WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
+      )
+        .bind(at, command.orgId, command.roomId, targetEmployee)
+        .run()
+        .catch(() => {});
       await this.env.AGENT.getByName(`agent:${command.orgId}:${targetEmployee}`).revokeAllSessions({
         orgId: command.orgId,
         actorType: "human",
@@ -1352,12 +1421,24 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (actor.decision !== "ALLOW" || !actor.owner) return deny("NO_PERMISSION", this.seq());
     if (command.resumeTurns) {
       this.resetTurnCap();
+      await this.emitSystemEvent({
+        orgId: command.orgId,
+        roomId: command.roomId,
+        type: "room.breaker.reset",
+        data: {
+          reset_by: command.actorId,
+          at: new Date().toISOString(),
+        },
+      }).catch(() => {});
       return allow(this.seq());
     }
     const current = this.roomConfig();
     const turnCap = command.turnCap ?? current.turnCap;
     const turnCapCooldownMs = command.turnCapCooldownMs ?? current.turnCapCooldownMs;
     const agentRatePerMin = command.agentRatePerMin ?? current.agentRatePerMin;
+    const autopilotMode =
+      command.autopilotMode !== undefined ? command.autopilotMode : current.autopilotMode;
+    const wakesPerMinCap = command.wakesPerMinCap ?? current.wakesPerMinCap;
     if (
       !Number.isInteger(turnCap) ||
       turnCap < 1 ||
@@ -1367,22 +1448,125 @@ export class RoomDO extends DurableObject<RoomEnv> {
       turnCapCooldownMs > 86_400_000 ||
       !Number.isInteger(agentRatePerMin) ||
       agentRatePerMin < 1 ||
-      agentRatePerMin > 1_000
+      agentRatePerMin > 1_000 ||
+      !isRoomAutopilotMode(autopilotMode) ||
+      !Number.isInteger(wakesPerMinCap) ||
+      wakesPerMinCap < 1 ||
+      wakesPerMinCap > 300
     ) {
       return deny("INVALID_INPUT", this.seq());
     }
+    const explicitAutopilot =
+      command.autopilotMode !== undefined || command.wakesPerMinCap !== undefined ? 1 : 0;
     this.ctx.storage.sql.exec(
-      `INSERT INTO room_config (id, turn_cap, turn_cap_cooldown_ms, agent_rate_per_min)
-       VALUES (1, ?, ?, ?)
+      `INSERT INTO room_config (
+         id, turn_cap, turn_cap_cooldown_ms, agent_rate_per_min, autopilot_mode, wakes_per_min_cap, nervous_system_active
+       )
+       VALUES (1, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          turn_cap = excluded.turn_cap,
          turn_cap_cooldown_ms = excluded.turn_cap_cooldown_ms,
-         agent_rate_per_min = excluded.agent_rate_per_min`,
+         agent_rate_per_min = excluded.agent_rate_per_min,
+         autopilot_mode = excluded.autopilot_mode,
+         wakes_per_min_cap = excluded.wakes_per_min_cap,
+         nervous_system_active = CASE WHEN excluded.nervous_system_active = 1 THEN 1 ELSE room_config.nervous_system_active END`,
       turnCap,
       turnCapCooldownMs,
       agentRatePerMin,
+      autopilotMode,
+      wakesPerMinCap,
+      explicitAutopilot,
     );
     return allow(this.seq());
+  }
+
+  /**
+   * Records concrete mission/task/artifact/review progress (V14-012):
+   * - Resets `idle_chatter_turns` & `turn_history` on genuine progress so multi-agent
+   *   work pipelines are never cut short by static turn caps.
+   * - Tracks `REVIEW_DEADLOCK` when the same `(taskId, artifactHash)` is rejected >= 4 times.
+   */
+  async recordMissionProgress(
+    command: RecordMissionProgressCommand,
+  ): Promise<{ ok: boolean; status: RoomAutopilotStatus | null }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== command.orgId || bound.roomId !== command.roomId) {
+      return { ok: false, status: null };
+    }
+    const nowMs = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.ensureRoomStateRow();
+      const cfg = this.roomConfig();
+      const row = this.ctx.storage.sql
+        .exec<{
+          productive_mission_hops: number;
+          review_deadlock_key: string | null;
+          review_deadlock_count: number;
+          turn_cap_tripped_at: number | null;
+          breaker_reason: string | null;
+        }>(
+          `SELECT productive_mission_hops, review_deadlock_key, review_deadlock_count,
+                  turn_cap_tripped_at, breaker_reason
+           FROM room_state WHERE id = 1`,
+        )
+        .one();
+
+      if (command.kind === "review_rejected") {
+        const key = `${command.taskId ?? "room"}:${command.artifactHash ?? "none"}`;
+        const nextDeadlock = row.review_deadlock_key === key ? row.review_deadlock_count + 1 : 1;
+        const tripped = nextDeadlock >= REVIEW_DEADLOCK_THRESHOLD;
+        this.ctx.storage.sql.exec(
+          `UPDATE room_state
+           SET review_deadlock_key = ?,
+               review_deadlock_count = ?,
+               idle_chatter_turns = 0,
+               turn_cap_tripped_at = CASE WHEN ? THEN ? ELSE turn_cap_tripped_at END,
+               breaker_reason = CASE WHEN ? THEN 'REVIEW_DEADLOCK' ELSE breaker_reason END
+           WHERE id = 1`,
+          key,
+          nextDeadlock,
+          tripped ? 1 : 0,
+          nowMs,
+          tripped ? 1 : 0,
+        );
+        return;
+      }
+
+      const nextHops = row.productive_mission_hops + 1;
+      const missionCap = AUTOPILOT_MISSION_HOP_CAP[cfg.autopilotMode];
+      const hitMissionCap = nextHops >= missionCap;
+      this.ctx.storage.sql.exec("DELETE FROM turn_history");
+      this.ctx.storage.sql.exec(
+        `UPDATE room_state
+         SET idle_chatter_turns = 0,
+             consecutive_agent_turns = 0,
+             productive_mission_hops = ?,
+             review_deadlock_key = NULL,
+             review_deadlock_count = 0,
+             turn_cap_tripped_at = CASE WHEN ? THEN ? ELSE NULL END,
+             breaker_reason = CASE WHEN ? THEN 'TURN_CAP' ELSE NULL END
+         WHERE id = 1`,
+        nextHops,
+        hitMissionCap ? 1 : 0,
+        nowMs,
+        hitMissionCap ? 1 : 0,
+      );
+    });
+    return { ok: true, status: this.readTurns(nowMs) };
+  }
+
+  /**
+   * Flushes pending coalesced wakes from `room_wake_outbox` (V14-011).
+   * Called automatically by `alarm()` and available as an explicit RPC for tests/low-latency flush.
+   */
+  async flushWakeOutboxNow(
+    command: FlushWakeOutboxCommand,
+  ): Promise<{ dispatched: number; throttled: number }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== command.orgId || bound.roomId !== command.roomId) {
+      return { dispatched: 0, throttled: 0 };
+    }
+    return this.flushWakeOutbox(Date.now(), Boolean(command.force));
   }
 
   async emitSystemEvent(input: {
@@ -1939,8 +2123,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
           retryAfterMs: rateLimit.retryAfterMs,
         };
       }
-      if (this.readTurns(nowMs).reason) {
-        return { ...deny("TURN_CAP", this.seq()), event: null, duplicate: false };
+      const preTurnState = this.readTurns(nowMs);
+      if (preTurnState.reason) {
+        const denyReason = this.isNervousSystemEnabled() ? preTurnState.reason : "TURN_CAP";
+        return { ...deny(denyReason, this.seq()), event: null, duplicate: false };
       }
       const agent = await this.env.AGENT.getByName(
         `agent:${command.orgId}:${command.actorId}`,
@@ -1980,7 +2166,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
     } else if (command.actorType === "employee") {
       // Recheck after the remote agent/task calls. No intervening await before append.
       const state = this.readTurns(Date.now());
-      if (state.reason) return { ...deny("TURN_CAP", this.seq()), event: null, duplicate: false };
+      if (state.reason) {
+        const denyReason = this.isNervousSystemEnabled() ? state.reason : "TURN_CAP";
+        return { ...deny(denyReason, this.seq()), event: null, duplicate: false };
+      }
       replyDepth = state.turns + 1;
     }
     const data: RoomData = {
@@ -1991,11 +2180,18 @@ export class RoomDO extends DurableObject<RoomEnv> {
       reply_depth: replyDepth,
       at: new Date(nowMs).toISOString(),
     };
+    const emailLoopDepth =
+      typeof command.emailLoopDepth === "number" &&
+      Number.isInteger(command.emailLoopDepth) &&
+      command.emailLoopDepth > 0
+        ? Math.min(20, command.emailLoopDepth)
+        : 0;
     if (actorRole !== null) data.actor_role = actorRole;
     if (mentionsJson !== null) data.mentions_json = mentionsJson;
     if (replyToSeq !== null) data.reply_to_seq = replyToSeq;
     if (taskId !== null) data.task_id = taskId;
     if (attachmentsJson !== null) data.attachments_json = attachmentsJson;
+    if (emailLoopDepth > 0) data.email_loop_depth = emailLoopDepth;
     const published = await this.publish({
       type: "message.created",
       actorType: command.actorType,
@@ -2008,6 +2204,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
       await this.maybeSummaryDue(command.orgId, command.roomId);
       const allowAgentWakes = published.event.data.agent_turn_paused !== true;
+      let queuedInOutbox = false;
       if (this.isV7Enabled()) {
         const wakeTargets =
           allowAgentWakes && (command.actorType === "human" || mentionsJson !== null)
@@ -2020,21 +2217,60 @@ export class RoomDO extends DurableObject<RoomEnv> {
           wakeTargets,
           nowMs,
         );
-        await this.enqueueAgentWakes(
-          command.orgId,
-          command.roomId,
-          wakeTargets,
-          published.event.seq,
-          published.event.event_id,
-          command.actorType,
-          command.actorId,
-          typeof published.event.data.body === "string" ? published.event.data.body : "",
-          {
-            allowAgentWakes,
-            includeMcpEvents: true,
+        const eventBody =
+          typeof published.event.data.body === "string" ? published.event.data.body : "";
+        if (this.isNervousSystemEnabled() && wakeTargets.length > 0) {
+          this.enqueueWakeOutbox({
+            orgId: command.orgId,
+            roomId: command.roomId,
+            targets: wakeTargets,
             mentionTargets: mentionsJson !== null ? targets : [],
-          },
-        );
+            seq: published.event.seq,
+            eventId: published.event.event_id,
+            actorType: command.actorType,
+            actorId: command.actorId,
+            body: eventBody,
+            nowMs,
+            emailLoopDepth,
+          });
+          queuedInOutbox = true;
+          await this.refreshAuthAlarm();
+          // Dispatch non-agent chat bridges and MCP events once per message (avoid N-way fanout in outbox flush).
+          await this.enqueueAgentWakes(
+            command.orgId,
+            command.roomId,
+            [],
+            published.event.seq,
+            published.event.event_id,
+            command.actorType,
+            command.actorId,
+            eventBody,
+            {
+              allowAgentWakes: true,
+              includeBridges: true,
+              includeMcpEvents: true,
+              mentionTargets: mentionsJson !== null ? targets : [],
+              emailLoopDepth,
+            },
+          );
+        } else {
+          await this.enqueueAgentWakes(
+            command.orgId,
+            command.roomId,
+            wakeTargets,
+            published.event.seq,
+            published.event.event_id,
+            command.actorType,
+            command.actorId,
+            eventBody,
+            {
+              allowAgentWakes,
+              includeMcpEvents: true,
+              mentionTargets: mentionsJson !== null ? targets : [],
+              emailLoopDepth,
+            },
+          );
+        }
       } else if (
         isUltraFlagEnabled(this.env, "V11_MCP_2_CIMD_ENABLED") ||
         isUltraFlagEnabled(this.env, "V11_KNOCK_PAIR_ENABLED")
@@ -2053,21 +2289,25 @@ export class RoomDO extends DurableObject<RoomEnv> {
             includeBridges: false,
             includeMcpEvents: true,
             mentionTargets: mentionsJson !== null ? targets : [],
+            emailLoopDepth,
           },
         );
       }
-      this.ctx.waitUntil(
-        this.pushRoomMessageToMembers(
-          command.orgId,
-          command.roomId,
-          command.actorType,
-          command.actorId,
-          published.event,
-          allowAgentWakes ? targets : [],
-        ).catch(() => {
-          console.warn("room.message notification fanout failed");
-        }),
-      );
+      if (!queuedInOutbox) {
+        const immediateStreamTargets = allowAgentWakes ? targets : [];
+        this.ctx.waitUntil(
+          this.pushRoomMessageToMembers(
+            command.orgId,
+            command.roomId,
+            command.actorType,
+            command.actorId,
+            published.event,
+            immediateStreamTargets,
+          ).catch(() => {
+            console.warn("room.message notification fanout failed");
+          }),
+        );
+      }
     }
     return published;
   }
@@ -4348,6 +4588,33 @@ export class RoomDO extends DurableObject<RoomEnv> {
         id TEXT PRIMARY KEY,
         at INTEGER NOT NULL
       )`,
+      `CREATE TABLE IF NOT EXISTS room_wake_outbox (
+        id TEXT PRIMARY KEY,
+        lane TEXT NOT NULL,
+        target_employee_id TEXT NOT NULL,
+        org_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        coalesce_until_ms INTEGER NOT NULL,
+        events_json TEXT NOT NULL,
+        event_count INTEGER NOT NULL DEFAULT 1,
+        first_seq INTEGER NOT NULL,
+        last_seq INTEGER NOT NULL,
+        last_event_id TEXT NOT NULL,
+        last_actor_type TEXT NOT NULL,
+        last_actor_id TEXT NOT NULL,
+        source_bridge_id TEXT,
+        email_loop_depth INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS room_wake_outbox_due_idx
+        ON room_wake_outbox (coalesce_until_ms ASC)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS room_wake_outbox_target_lane_uq
+        ON room_wake_outbox (target_employee_id, lane)`,
+      `CREATE TABLE IF NOT EXISTS room_wake_rate_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at_ms INTEGER NOT NULL
+      )`,
     ];
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
@@ -4371,6 +4638,37 @@ export class RoomDO extends DurableObject<RoomEnv> {
       } catch {
         // Upgraded.
       }
+    }
+    for (const alter of [
+      `idle_chatter_turns INTEGER NOT NULL DEFAULT 0`,
+      `productive_mission_hops INTEGER NOT NULL DEFAULT 0`,
+      `breaker_reason TEXT`,
+      `review_deadlock_key TEXT`,
+      `review_deadlock_count INTEGER NOT NULL DEFAULT 0`,
+    ]) {
+      try {
+        this.ctx.storage.sql.exec(`ALTER TABLE room_state ADD COLUMN ${alter}`);
+      } catch {
+        // Upgraded.
+      }
+    }
+    for (const alter of [
+      `autopilot_mode TEXT NOT NULL DEFAULT 'L2'`,
+      `wakes_per_min_cap INTEGER NOT NULL DEFAULT 30`,
+      `nervous_system_active INTEGER NOT NULL DEFAULT 0`,
+    ]) {
+      try {
+        this.ctx.storage.sql.exec(`ALTER TABLE room_config ADD COLUMN ${alter}`);
+      } catch {
+        // Upgraded.
+      }
+    }
+    try {
+      this.ctx.storage.sql.exec(
+        `ALTER TABLE room_wake_outbox ADD COLUMN email_loop_depth INTEGER NOT NULL DEFAULT 0`,
+      );
+    } catch {
+      // Upgraded.
     }
   }
 
@@ -4397,16 +4695,41 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return row !== undefined;
   }
 
-  private roomConfig(): { turnCap: number; turnCapCooldownMs: number; agentRatePerMin: number } {
+  private isNervousSystemEnabled(): boolean {
+    if (isUltraFlagEnabled(this.env, "AUTONOMOUS_NERVOUS_SYSTEM_ENABLED")) return true;
     const row = this.ctx.storage.sql
-      .exec<{ turn_cap: number; turn_cap_cooldown_ms: number; agent_rate_per_min: number }>(
-        `SELECT turn_cap, turn_cap_cooldown_ms, agent_rate_per_min FROM room_config WHERE id = 1`,
+      .exec<{ nervous_system_active?: number }>(
+        `SELECT nervous_system_active FROM room_config WHERE id = 1`,
+      )
+      .toArray()[0];
+    return row?.nervous_system_active === 1;
+  }
+
+  private roomConfig(): {
+    turnCap: number;
+    turnCapCooldownMs: number;
+    agentRatePerMin: number;
+    autopilotMode: RoomAutopilotMode;
+    wakesPerMinCap: number;
+  } {
+    const row = this.ctx.storage.sql
+      .exec<{
+        turn_cap: number;
+        turn_cap_cooldown_ms: number;
+        agent_rate_per_min: number;
+        autopilot_mode?: string;
+        wakes_per_min_cap?: number;
+      }>(
+        `SELECT turn_cap, turn_cap_cooldown_ms, agent_rate_per_min, autopilot_mode, wakes_per_min_cap
+         FROM room_config WHERE id = 1`,
       )
       .toArray()[0];
     return {
       turnCap: row?.turn_cap ?? (this.isV7Enabled() ? 16 : 6),
       turnCapCooldownMs: row?.turn_cap_cooldown_ms ?? 600_000,
       agentRatePerMin: row?.agent_rate_per_min ?? 20,
+      autopilotMode: normalizeAutopilotMode(row?.autopilot_mode ?? DEFAULT_AUTOPILOT_MODE),
+      wakesPerMinCap: row?.wakes_per_min_cap ?? DEFAULT_WAKES_PER_MIN_CAP,
     };
   }
 
@@ -4444,20 +4767,77 @@ export class RoomDO extends DurableObject<RoomEnv> {
     );
   }
 
-  private readTurns(nowMs: number) {
+  private readTurns(nowMs: number): RoomAutopilotStatus {
     this.ensureRoomStateRow();
-    const { turnCap, turnCapCooldownMs } = this.roomConfig();
+    const { turnCap, turnCapCooldownMs, autopilotMode, wakesPerMinCap } = this.roomConfig();
+    const idleChatCap = AUTOPILOT_IDLE_CHAT_CAP[autopilotMode];
+    const missionHopCap = AUTOPILOT_MISSION_HOP_CAP[autopilotMode];
     const row = this.ctx.storage.sql
-      .exec<{ consecutive_agent_turns: number; turn_cap_tripped_at: number | null }>(
-        `SELECT consecutive_agent_turns, turn_cap_tripped_at FROM room_state WHERE id = 1`,
+      .exec<{
+        consecutive_agent_turns: number;
+        turn_cap_tripped_at: number | null;
+        idle_chatter_turns: number;
+        productive_mission_hops: number;
+        breaker_reason: string | null;
+        review_deadlock_count: number;
+      }>(
+        `SELECT consecutive_agent_turns, turn_cap_tripped_at, idle_chatter_turns,
+                productive_mission_hops, breaker_reason, review_deadlock_count
+         FROM room_state WHERE id = 1`,
       )
       .one();
     let turns = row.consecutive_agent_turns;
+    let idleChatter = row.idle_chatter_turns;
+    let missionHops = row.productive_mission_hops;
     let tripped = row.turn_cap_tripped_at;
+    let breakerReason = row.breaker_reason;
+    let reviewDeadlocks = row.review_deadlock_count;
     if (tripped !== null && nowMs - tripped >= turnCapCooldownMs) {
       this.resetTurnCap();
       turns = 0;
+      idleChatter = 0;
+      missionHops = 0;
       tripped = null;
+      breakerReason = null;
+      reviewDeadlocks = 0;
+    }
+    if (this.isNervousSystemEnabled()) {
+      if (tripped === null) {
+        if (reviewDeadlocks >= REVIEW_DEADLOCK_THRESHOLD) {
+          tripped = nowMs;
+          breakerReason = "REVIEW_DEADLOCK";
+        } else if (idleChatter >= idleChatCap) {
+          tripped = nowMs;
+          breakerReason = "IDLE_CHAT_LOOP";
+        } else if (missionHops >= missionHopCap) {
+          tripped = nowMs;
+          breakerReason = "TURN_CAP";
+        }
+        if (tripped !== null) {
+          this.ctx.storage.sql.exec(
+            `UPDATE room_state SET turn_cap_tripped_at = ?, breaker_reason = ? WHERE id = 1`,
+            tripped,
+            breakerReason,
+          );
+        }
+      }
+      return {
+        turn_cap: turnCap,
+        turns,
+        reason:
+          tripped === null
+            ? null
+            : (breakerReason ?? (this.alternatingLoop() ? "AGENT_LOOP" : "TURN_CAP")),
+        cooldown_until:
+          tripped === null ? null : new Date(tripped + turnCapCooldownMs).toISOString(),
+        autopilot_mode: autopilotMode,
+        idle_chatter_turns: idleChatter,
+        idle_chat_cap: idleChatCap,
+        productive_mission_hops: missionHops,
+        mission_hop_cap: missionHopCap,
+        wakes_per_min_cap: wakesPerMinCap,
+        review_deadlock_count: reviewDeadlocks,
+      };
     }
     if (tripped === null && turns >= turnCap) {
       tripped = nowMs;
@@ -4468,10 +4848,21 @@ export class RoomDO extends DurableObject<RoomEnv> {
       turns,
       reason: tripped === null ? null : this.alternatingLoop() ? "AGENT_LOOP" : "TURN_CAP",
       cooldown_until: tripped === null ? null : new Date(tripped + turnCapCooldownMs).toISOString(),
+      autopilot_mode: autopilotMode,
+      idle_chatter_turns: idleChatter,
+      idle_chat_cap: idleChatCap,
+      productive_mission_hops: missionHops,
+      mission_hop_cap: missionHopCap,
+      wakes_per_min_cap: wakesPerMinCap,
+      review_deadlock_count: reviewDeadlocks,
     };
   }
 
-  private recordAgentMessageMetrics(employeeId: string, nowMs: number): boolean {
+  private recordAgentMessageMetrics(
+    employeeId: string,
+    nowMs: number,
+    progressSignal = false,
+  ): boolean {
     this.ensureRoomStateRow();
     this.ctx.storage.sql.exec(
       `INSERT INTO agent_rate_events (employee_id, created_at_ms) VALUES (?, ?)`,
@@ -4480,11 +4871,65 @@ export class RoomDO extends DurableObject<RoomEnv> {
     );
     const config = this.roomConfig();
     const row = this.ctx.storage.sql
-      .exec<{ consecutive_agent_turns: number }>(
-        `SELECT consecutive_agent_turns FROM room_state WHERE id = 1`,
+      .exec<{
+        consecutive_agent_turns: number;
+        idle_chatter_turns: number;
+        productive_mission_hops: number;
+      }>(
+        `SELECT consecutive_agent_turns, idle_chatter_turns, productive_mission_hops
+         FROM room_state WHERE id = 1`,
       )
       .toArray()[0];
     const nextTurns = (row?.consecutive_agent_turns ?? 0) + 1;
+
+    if (this.isNervousSystemEnabled()) {
+      const idleCap = AUTOPILOT_IDLE_CHAT_CAP[config.autopilotMode];
+      const missionCap = AUTOPILOT_MISSION_HOP_CAP[config.autopilotMode];
+      if (progressSignal) {
+        const nextHops = (row?.productive_mission_hops ?? 0) + 1;
+        this.ctx.storage.sql.exec("DELETE FROM turn_history");
+        const hitCap = nextHops >= missionCap;
+        this.ctx.storage.sql.exec(
+          `UPDATE room_state
+           SET consecutive_agent_turns = ?,
+               idle_chatter_turns = 0,
+               productive_mission_hops = ?,
+               turn_cap_tripped_at = ?,
+               breaker_reason = ?
+           WHERE id = 1`,
+          nextTurns,
+          nextHops,
+          hitCap ? nowMs : null,
+          hitCap ? "TURN_CAP" : null,
+        );
+        return hitCap;
+      }
+      const nextIdle = (row?.idle_chatter_turns ?? 0) + 1;
+      this.ctx.storage.sql.exec("DELETE FROM turn_history WHERE turn <= ?", nextTurns - 6);
+      this.ctx.storage.sql.exec(
+        "INSERT INTO turn_history(turn,actor) VALUES (?,?)",
+        nextTurns,
+        employeeId,
+      );
+      const hitIdle = nextIdle >= idleCap;
+      const hitLoop = this.alternatingLoop();
+      const trippedAt = hitIdle || hitLoop ? nowMs : null;
+      const reason = hitIdle ? "IDLE_CHAT_LOOP" : hitLoop ? "AGENT_LOOP" : null;
+      this.ctx.storage.sql.exec(
+        `UPDATE room_state
+         SET consecutive_agent_turns = ?,
+             idle_chatter_turns = ?,
+             turn_cap_tripped_at = ?,
+             breaker_reason = ?
+         WHERE id = 1`,
+        nextTurns,
+        nextIdle,
+        trippedAt,
+        reason,
+      );
+      return trippedAt !== null;
+    }
+
     this.ctx.storage.sql.exec("DELETE FROM turn_history WHERE turn <= ?", nextTurns - 6);
     this.ctx.storage.sql.exec(
       "INSERT INTO turn_history(turn,actor) VALUES (?,?)",
@@ -4504,7 +4949,15 @@ export class RoomDO extends DurableObject<RoomEnv> {
     this.ctx.storage.sql.exec("DELETE FROM turn_history");
     this.ensureRoomStateRow();
     this.ctx.storage.sql.exec(
-      `UPDATE room_state SET consecutive_agent_turns = 0, turn_cap_tripped_at = NULL WHERE id = 1`,
+      `UPDATE room_state
+       SET consecutive_agent_turns = 0,
+           idle_chatter_turns = 0,
+           productive_mission_hops = 0,
+           review_deadlock_key = NULL,
+           review_deadlock_count = 0,
+           breaker_reason = NULL,
+           turn_cap_tripped_at = NULL
+       WHERE id = 1`,
     );
   }
 
@@ -4548,9 +5001,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
       }
       // Count only durable, non-duplicate messages, before projection can yield.
+      // Only verified DO state mutations via recordMissionProgress() reset idle_chatter_turns (H6).
       if (input.type === "message.created") {
         if (input.actorType === "employee") {
-          if (this.recordAgentMessageMetrics(input.actorId, Date.now()))
+          if (this.recordAgentMessageMetrics(input.actorId, Date.now(), false))
             input.data.agent_turn_paused = true;
         } else if (input.actorType === "human" || input.data.bridge_allow_agent_trigger === true)
           this.resetTurnCap();
@@ -4878,6 +5332,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       mcpTargetEmployeeIds?: readonly string[];
       mcpEventType?: string;
       mcpEventData?: RoomData;
+      emailLoopDepth?: number;
     },
   ): Promise<void> {
     const v7Enabled = this.isV7Enabled();
@@ -4907,7 +5362,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
       }
 
-      const [bridgesRes, pushChunks, runnerChunks] = await Promise.all([
+      const [bridgesRes, pushChunks, runnerChunks, starterChunks, emailChunks] = await Promise.all([
         wantBridges
           ? this.env.DB.prepare(
               `SELECT b.id, b.employee_id
@@ -4948,6 +5403,40 @@ export class RoomDO extends DurableObject<RoomEnv> {
               }),
             )
           : Promise.resolve([] as Array<{ results?: Array<{ employee_id: string }> }>),
+        wantWakes && isUltraFlagEnabled(this.env, "V9_STARTER_AGENT_ENABLED")
+          ? Promise.all(
+              targetChunks.map((chunk) => {
+                const ph = chunk.map(() => "?").join(",");
+                return this.env.DB.prepare(
+                  `SELECT employee_id FROM v9_starter_agent_bindings
+                   WHERE org_id = ? AND room_id = ? AND status = 'active' AND employee_id IN (${ph})`,
+                )
+                  .bind(orgId, roomId, ...chunk)
+                  .all<{ employee_id: string }>()
+                  .catch(() => ({ results: [] as Array<{ employee_id: string }> }));
+              }),
+            )
+          : Promise.resolve([] as Array<{ results?: Array<{ employee_id: string }> }>),
+        wantWakes && isUltraFlagEnabled(this.env, "V11_EMAIL_ROOM_BRIDGE_ENABLED")
+          ? Promise.all(
+              targetChunks.map((chunk) => {
+                const ph = chunk.map(() => "?").join(",");
+                return this.env.DB.prepare(
+                  `SELECT c.id, c.employee_id
+                   FROM v11_room_email_channels c
+                   JOIN room_memberships m
+                     ON m.org_id = c.org_id AND m.room_id = c.room_id
+                    AND m.employee_id = c.employee_id AND m.status = 'active'
+                   WHERE c.org_id = ? AND c.room_id = ? AND c.status = 'active'
+                     AND c.direction IN ('outbound', 'bidirectional')
+                     AND c.employee_id IN (${ph})`,
+                )
+                  .bind(orgId, roomId, ...chunk)
+                  .all<{ id: string; employee_id: string }>()
+                  .catch(() => ({ results: [] as Array<{ id: string; employee_id: string }> }));
+              }),
+            )
+          : Promise.resolve([] as Array<{ results?: Array<{ id: string; employee_id: string }> }>),
       ]);
 
       const jobs: unknown[] = [];
@@ -5001,7 +5490,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
         });
       }
 
+      const queuedRunnerIds = new Set<string>();
       for (const r of runnerChunks.flatMap((res) => res.results ?? [])) {
+        queuedRunnerIds.add(r.employee_id);
         jobs.push({
           kind: "v7_hosted_runner",
           org_id: orgId,
@@ -5015,6 +5506,49 @@ export class RoomDO extends DurableObject<RoomEnv> {
           attempt: 1,
           ...(options?.threadId ? { thread_id: options.threadId } : {}),
           ...(options?.triggerMessageId ? { trigger_message_id: options.triggerMessageId } : {}),
+        });
+      }
+
+      for (const s of starterChunks.flatMap((res) => res.results ?? [])) {
+        if (queuedRunnerIds.has(s.employee_id)) continue;
+        queuedRunnerIds.add(s.employee_id);
+        jobs.push({
+          kind: "v7_hosted_runner",
+          org_id: orgId,
+          room_id: roomId,
+          employee_id: s.employee_id,
+          trigger_seq: seq,
+          trigger_event_id: eventId,
+          actor_type: actorType,
+          actor_id: actorId,
+          body: body.slice(0, 1500),
+          attempt: 1,
+          ...(options?.threadId ? { thread_id: options.threadId } : {}),
+          ...(options?.triggerMessageId ? { trigger_message_id: options.triggerMessageId } : {}),
+        });
+      }
+
+      const emailLoopDepth =
+        typeof options?.emailLoopDepth === "number" &&
+        Number.isInteger(options.emailLoopDepth) &&
+        options.emailLoopDepth >= 0
+          ? options.emailLoopDepth
+          : 0;
+      for (const ch of emailChunks.flatMap((res) => res.results ?? [])) {
+        if (actorType === "employee" && ch.employee_id === actorId) continue;
+        jobs.push({
+          kind: "v11_email_room_wake",
+          org_id: orgId,
+          room_id: roomId,
+          channel_id: ch.id,
+          employee_id: ch.employee_id,
+          trigger_seq: seq,
+          event_id: eventId,
+          actor_type: actorType,
+          actor_id: actorId,
+          body: body.slice(0, 1500),
+          loop_depth: emailLoopDepth,
+          attempt: 1,
         });
       }
 
@@ -5168,6 +5702,284 @@ export class RoomDO extends DurableObject<RoomEnv> {
     } catch {
       // Queue / migration table may be absent in isolated legacy DO unit tests.
     }
+  }
+
+  private enqueueWakeOutbox(input: {
+    orgId: string;
+    roomId: string;
+    targets: string[];
+    mentionTargets: string[];
+    seq: number;
+    eventId: string;
+    actorType: string;
+    actorId: string;
+    body: string;
+    nowMs: number;
+    eventType?: string;
+    sourceBridgeId?: string;
+    emailLoopDepth?: number;
+  }): void {
+    const mentionSet = new Set(input.mentionTargets);
+    const at = new Date(input.nowMs).toISOString();
+    const emailLoopDepth =
+      typeof input.emailLoopDepth === "number" &&
+      Number.isInteger(input.emailLoopDepth) &&
+      input.emailLoopDepth > 0
+        ? input.emailLoopDepth
+        : 0;
+    this.ctx.storage.transactionSync(() => {
+      for (const targetEmp of input.targets) {
+        if (input.actorType === "employee" && targetEmp === input.actorId) continue;
+        if (this.isAgentMuted(targetEmp)) continue;
+        const mentioned = mentionSet.has(targetEmp);
+        const lane: WakeLane = classifyWakeLane({
+          mentioned,
+          ...(input.eventType ? { eventType: input.eventType } : {}),
+          actorType: input.actorType,
+        });
+        const newItem: WakeOutboxEventItem = {
+          seq: input.seq,
+          event_id: input.eventId,
+          actor_type: input.actorType,
+          actor_id: input.actorId,
+          body: input.body.slice(0, 800),
+          mentioned,
+          at,
+        };
+        const existing = this.ctx.storage.sql
+          .exec<{ id: string; events_json: string; event_count: number; email_loop_depth: number }>(
+            `SELECT id, events_json, event_count, email_loop_depth
+             FROM room_wake_outbox
+             WHERE target_employee_id = ? AND lane = ?
+             LIMIT 1`,
+            targetEmp,
+            lane,
+          )
+          .toArray()[0];
+        if (existing) {
+          let list: WakeOutboxEventItem[] = [];
+          try {
+            const parsed = JSON.parse(existing.events_json) as unknown;
+            if (Array.isArray(parsed)) list = parsed as WakeOutboxEventItem[];
+          } catch {
+            list = [];
+          }
+          if (list.length < 25) list.push(newItem);
+          this.ctx.storage.sql.exec(
+            `UPDATE room_wake_outbox
+             SET events_json = ?,
+                 event_count = ?,
+                 last_seq = ?,
+                 last_event_id = ?,
+                 last_actor_type = ?,
+                 last_actor_id = ?,
+                 email_loop_depth = ?
+             WHERE id = ?`,
+            JSON.stringify(list),
+            existing.event_count + 1,
+            input.seq,
+            input.eventId,
+            input.actorType,
+            input.actorId,
+            Math.max(existing.email_loop_depth ?? 0, emailLoopDepth),
+            existing.id,
+          );
+        } else {
+          const coalesceUntilMs = input.nowMs + WAKE_COALESCE_WINDOW_MS[lane];
+          this.ctx.storage.sql.exec(
+            `INSERT INTO room_wake_outbox (
+               id, lane, target_employee_id, org_id, room_id, coalesce_until_ms,
+               events_json, event_count, first_seq, last_seq, last_event_id,
+               last_actor_type, last_actor_id, source_bridge_id, email_loop_depth, attempts, created_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+            createId("evt"),
+            lane,
+            targetEmp,
+            input.orgId,
+            input.roomId,
+            coalesceUntilMs,
+            JSON.stringify([newItem]),
+            input.seq,
+            input.seq,
+            input.eventId,
+            input.actorType,
+            input.actorId,
+            input.sourceBridgeId ?? null,
+            emailLoopDepth,
+            input.nowMs,
+          );
+        }
+      }
+    });
+  }
+
+  private consumeRoomWakeBudget(nowMs: number): boolean {
+    const cap = this.roomConfig().wakesPerMinCap;
+    const cutoff = nowMs - 60_000;
+    this.ctx.storage.sql.exec(`DELETE FROM room_wake_rate_events WHERE created_at_ms <= ?`, cutoff);
+    const count =
+      this.ctx.storage.sql
+        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM room_wake_rate_events`)
+        .toArray()[0]?.cnt ?? 0;
+    if (count >= cap) return false;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO room_wake_rate_events (created_at_ms) VALUES (?)`,
+      nowMs,
+    );
+    return true;
+  }
+
+  private async flushWakeOutbox(
+    nowMs: number,
+    force: boolean,
+  ): Promise<{ dispatched: number; throttled: number }> {
+    type OutboxRow = {
+      id: string;
+      lane: WakeLane;
+      target_employee_id: string;
+      org_id: string;
+      room_id: string;
+      coalesce_until_ms: number;
+      events_json: string;
+      event_count: number;
+      first_seq: number;
+      last_seq: number;
+      last_event_id: string;
+      last_actor_type: string;
+      last_actor_id: string;
+      source_bridge_id: string | null;
+      email_loop_depth: number;
+    };
+    let rows: OutboxRow[];
+    try {
+      rows = this.ctx.storage.sql
+        .exec<OutboxRow>(
+          force
+            ? `SELECT id, lane, target_employee_id, org_id, room_id, coalesce_until_ms,
+                      events_json, event_count, first_seq, last_seq, last_event_id,
+                      last_actor_type, last_actor_id, source_bridge_id, email_loop_depth
+               FROM room_wake_outbox
+               ORDER BY CASE lane WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, coalesce_until_ms ASC
+               LIMIT 50`
+            : `SELECT id, lane, target_employee_id, org_id, room_id, coalesce_until_ms,
+                      events_json, event_count, first_seq, last_seq, last_event_id,
+                      last_actor_type, last_actor_id, source_bridge_id, email_loop_depth
+               FROM room_wake_outbox
+               WHERE coalesce_until_ms <= ?
+               ORDER BY CASE lane WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, coalesce_until_ms ASC
+               LIMIT 50`,
+          ...(force ? [] : [nowMs]),
+        )
+        .toArray();
+    } catch {
+      return { dispatched: 0, throttled: 0 };
+    }
+
+    if (rows.length === 0) return { dispatched: 0, throttled: 0 };
+
+    // Never silently drop wakes when room is paused; leave rows queued until applyControl("resume") drains them (H5/L1-R2).
+    if (this.currentRoomState() === "paused") {
+      return { dispatched: 0, throttled: rows.length };
+    }
+
+    let dispatched = 0;
+    let throttled = 0;
+    for (const row of rows) {
+      let claimed: OutboxRow | null = null;
+      this.ctx.storage.transactionSync(() => {
+        const current = this.ctx.storage.sql
+          .exec<OutboxRow>(
+            `SELECT id, lane, target_employee_id, org_id, room_id, coalesce_until_ms,
+                    events_json, event_count, first_seq, last_seq, last_event_id,
+                    last_actor_type, last_actor_id, source_bridge_id, email_loop_depth
+             FROM room_wake_outbox WHERE id = ? LIMIT 1`,
+            row.id,
+          )
+          .toArray()[0];
+        if (!current) return;
+        if (!this.consumeRoomWakeBudget(nowMs)) {
+          this.ctx.storage.sql.exec(
+            `UPDATE room_wake_outbox
+             SET coalesce_until_ms = ?, attempts = attempts + 1
+             WHERE id = ?`,
+            nowMs + 2_000,
+            current.id,
+          );
+          throttled += 1;
+          return;
+        }
+        this.ctx.storage.sql.exec(`DELETE FROM room_wake_outbox WHERE id = ?`, current.id);
+        claimed = current;
+      });
+      if (!claimed) continue;
+
+      const targetRow = claimed as OutboxRow;
+      let items: WakeOutboxEventItem[] = [];
+      try {
+        const parsed = JSON.parse(targetRow.events_json) as unknown;
+        if (Array.isArray(parsed)) items = parsed as WakeOutboxEventItem[];
+      } catch {
+        items = [];
+      }
+      const coalescedBody = buildCoalescedWakeBody(items);
+      const anyMentioned = items.some((item) => item.mentioned);
+
+      await this.env.AGENT.getByName(`agent:${targetRow.org_id}:${targetRow.target_employee_id}`)
+        .pushStreamEvent({
+          orgId: targetRow.org_id,
+          employeeId: targetRow.target_employee_id,
+          type: "wake.dispatch",
+          eventId: targetRow.last_event_id,
+          data: {
+            room_id: targetRow.room_id,
+            room_seq: targetRow.last_seq,
+            first_seq: targetRow.first_seq,
+            lane: targetRow.lane,
+            coalesced_count: targetRow.event_count,
+            events_json: JSON.stringify(items),
+            actor_type: targetRow.last_actor_type,
+            actor_id: targetRow.last_actor_id,
+            body: coalescedBody,
+            ...(anyMentioned
+              ? { mentions_json: JSON.stringify([targetRow.target_employee_id]) }
+              : {}),
+            at: new Date(nowMs).toISOString(),
+          },
+        })
+        .catch(() => {});
+
+      await this.enqueueAgentWakes(
+        targetRow.org_id,
+        targetRow.room_id,
+        [targetRow.target_employee_id],
+        targetRow.last_seq,
+        targetRow.last_event_id,
+        targetRow.last_actor_type as EventActorType,
+        targetRow.last_actor_id,
+        coalescedBody,
+        {
+          allowAgentWakes: true,
+          includeBridges: false,
+          includeMcpEvents: false,
+          mentionTargets: anyMentioned ? [targetRow.target_employee_id] : [],
+          emailLoopDepth: targetRow.email_loop_depth ?? 0,
+          ...(targetRow.source_bridge_id ? { sourceBridgeId: targetRow.source_bridge_id } : {}),
+        },
+      );
+      dispatched += 1;
+    }
+
+    if (throttled > 0) {
+      this.broadcast(
+        envelope("room.wake.throttled", createId("evt"), this.seq(), {
+          throttled,
+          wakes_per_min_cap: this.roomConfig().wakesPerMinCap,
+          at: new Date(nowMs).toISOString(),
+        }),
+      );
+      await this.refreshAuthAlarm();
+    }
+    return { dispatched, throttled };
   }
 
   private async runPresenceDecay(nowMs: number): Promise<number> {
@@ -6138,6 +6950,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
         .toArray()[0]?.next_at;
       if (typeof nextOutbox === "number" && Number.isFinite(nextOutbox)) {
         deadlines.push(Math.max(now + 100, nextOutbox));
+      }
+      if (this.currentRoomState() !== "paused") {
+        const nextWake = this.ctx.storage.sql
+          .exec<{ next_at: number | null }>(
+            `SELECT MIN(coalesce_until_ms) AS next_at FROM room_wake_outbox`,
+          )
+          .toArray()[0]?.next_at;
+        if (typeof nextWake === "number" && Number.isFinite(nextWake)) {
+          deadlines.push(Math.max(now + 20, nextWake));
+        }
       }
       if (this.isV7Enabled()) {
         const nextSla = this.ctx.storage.sql

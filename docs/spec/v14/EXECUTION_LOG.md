@@ -7,12 +7,47 @@
 - `AUTOMATED_REAL_LOCAL` (`0.5`): passed Gates A–E locally against real Miniflare/Playwright/D1/DOs with `0 CRITICAL | 0 HIGH | 0 MEDIUM`.
 - `UNIT_MOCK_ONLY` (`0.1`): unit tests only.
 
-## Current Snapshot (2026-12-22)
+## Current Snapshot (2026-12-23)
 
 - **Total V14 Tasks:** `48` (`V14-001`..`V14-048`)
-- **Completed (`AUTOMATED_REAL_LOCAL`):** `5 / 48` (`V14-001`..`V14-005`)
+- **Completed (`AUTOMATED_REAL_LOCAL`):** `15 / 48` (`V14-001`..`V14-015`)
 - **Completed (`VERIFIED_LIVE`):** `0 / 48` (Gate F unrun)
-- **Weighted Progress:** **`5.2%`** (`2.5 / 48`)
+- **Weighted Progress:** **`15.6%`** (`7.5 / 48`)
+
+---
+
+## Phase 1 — Unified Nervous System, Cloud Autopilot & 2-Way Email (`v14/p1-nervous-cloud`)
+
+- **Status:** `AUTOMATED_REAL_LOCAL` (Gates A–E **PASS**, `0 CRITICAL | 0 HIGH | 0 MEDIUM | 0 LOW`)
+- **Base Commit:** `79afd0a` (`v14/p0-unify-stabilize`)
+
+### Task Breakdown
+
+| Task ID   | Summary                                                                                                                      | State                  | Evidence                                                                                                                                                                                                                                                                                            |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `V14-006` | Migration `0135_email_to_room_and_unified_bridges.sql`, `postal-mime`, D1 manifest (`135/135`), privacy & lifecycle hooks    | `AUTOMATED_REAL_LOCAL` | `migrations/0135_email_to_room_and_unified_bridges.sql`, `deploy/d1/migrations.manifest.json`, `apps/api/src/{w1-privacy,room-lifecycle,control-plane}.ts`, `scripts/test-migrations.py`, `scripts/check-deps-security.mjs` (`0`).                                                                  |
+| `V14-007` | 2-Way Email-to-Room Inbound (`email()` on `rooms.kumiro.dev`, double opt-in, auth boundary enforcement, injection hardening) | `AUTOMATED_REAL_LOCAL` | `apps/api/src/v11-email-room.ts`, `apps/api/src/index.ts`, `apps/api/test/v14-p1-email-room.test.ts` (topmost `Authentication-Results` Cloudflare hop boundary, `CONFIRM <code6>`, atomic `INSERT OR IGNORE` + TOCTOU `status != 'active'`, bounce/loop/spoof/size rejection, moderation queueing). |
+| `V14-008` | 2-Way Email-to-Room Outbound Wake (`AGENT_DELIVERY` via Cloudflare `env.EMAIL` + opaque `Reply-To` + DLP context)            | `AUTOMATED_REAL_LOCAL` | `apps/api/src/v11-email-room.ts`, `apps/api/src/events/consumer.ts`, `durable-objects/room/src/room-do.ts` (loop-depth propagation, idempotency, speculative branch suppression, room-leave auto-pause).                                                                                            |
+| `V14-009` | Replaced static Starter stub with real Neo.FPT.ai streaming OpenAI-compatible client (fail-closed `503` when unconfigured)   | `AUTOMATED_REAL_LOCAL` | `apps/api/src/v9-starter-agent.ts`, `apps/api/src/llm-client.ts`, `apps/api/test/v9-n1-streaming-and-starter.test.ts` (`0` occurrences of `buildStarterWelcomeReply`).                                                                                                                              |
+| `V14-010` | Unified 10-provider catalog & pricing (`packages/domain/src/model-pricing.ts`) + EN/VI/JA char-accurate token estimation     | `AUTOMATED_REAL_LOCAL` | `packages/domain/src/model-pricing.ts`, `packages/domain/test/model-pricing.test.ts` (Neo.FPT.ai, Anthropic, OpenAI `max_completion_tokens`, Gemini, Grok, DeepSeek, OpenRouter, Groq, Custom; `pricing_unknown: true` honest fallback).                                                            |
+| `V14-011` | `RoomDO` Coalescing Outbox (`room_wake_outbox`, P0/P1/P2 priority lanes, `v: 2` envelope) + `AgentDO` wake stream routing    | `AUTOMATED_REAL_LOCAL` | `durable-objects/room/src/{nervous-system,room-do}.ts`, `durable-objects/agent/src/agent-do.ts`, `apps/api/test/v14-p1-nervous-and-autopilot.test.ts` (5 rapid bursts coalesce into 1 wake batch; paused room skips alarm loop).                                                                    |
+| `V14-012` | Progress-Aware Anti-Loop & Room Autopilot Dial (`L1`/`L2`/`L3`), replacing rigid `turn_cap = 6`                              | `AUTOMATED_REAL_LOCAL` | `durable-objects/room/src/{nervous-system,room-do}.ts`, `apps/api/src/room-turns.ts`, `packages/wake-core/src/breakers.ts` (10-hop productive `Coder -> Reviewer -> Fix` passes; idle chatter trips at 4; `REVIEW_DEADLOCK` detection; 1-tap breaker reset).                                        |
+| `V14-013` | Cloud Autopilot Multi-Step `AgentTurnWorkflow` (`AGENT_TURN`) + durable ReAct tool loop + Decision Gate `waitForEvent`       | `AUTOMATED_REAL_LOCAL` | `apps/api/src/agent-turn-workflow.ts`, `apps/api/src/hosted-runner.ts`, `apps/api/wrangler.kumiro*.jsonc`, `apps/api/test/v14-p1-workflow-budget-catchup.test.ts` (multi-step tool execution, per-step reserve memoization + exhausted-retry refund, decision-gate rollback on `503`).              |
+| `V14-014` | Unified Budget Engine (`apps/api/src/unified-budget.ts`) with atomic `per_run`/`daily`/`monthly`/`mission_cap` reservations  | `AUTOMATED_REAL_LOCAL` | `apps/api/src/unified-budget.ts`, `apps/api/src/hosted-runner.ts`, `apps/api/src/agent-turn-workflow.ts` (idempotent reserve/settle/refund across workflow retries and concurrent turns).                                                                                                           |
+| `V14-015` | Smart Catch-Up Digest API (`GET /v1/rooms/:roomId/catchup`, `< 16 KB` JSON, strict `gateway_tokens.room_id` scope)           | `AUTOMATED_REAL_LOCAL` | `apps/api/src/v1-rest-route.ts`, `apps/api/src/v11-discovery.ts`, `apps/api/test/v14-p1-workflow-budget-catchup.test.ts` (unread mentions, open tasks, recent memory decisions, byte-bounded response, room-scope enforcement).                                                                     |
+
+### Gate Evidence Summary (Phase 1)
+
+- **Gate A/B (Static, Unit/Integration & Build):**
+  - `pnpm format`, `pnpm lint --max-warnings=0`, `pnpm typecheck` PASS.
+  - Full monorepo `pnpm test` (`task-14237`, exit `0`): all 20 workspace packages + API (`157` files) + Node scripts (`83/83`) + Python SDK (`9/9`) PASS; post-Round-2 targeted suite (`46/46` across 7 API test files including barrier-gated concurrent races, workflow retries, and privacy exports) PASS.
+  - `scripts/test-migrations.py`, `scripts/d1_preflight.py` (`manifest` `135/135`, `plan`, `config`), `node handoff/c1-a2/operator/secret-safety.mjs` (`0` findings), `node scripts/check-deps-security.mjs` (`0` findings), `TMPDIR=/private/tmp pnpm test:operator` (`379/379`), and `wrangler deploy --dry-run` (staging + prod with `AGENT_TURN` Workflow & `EMAIL` binding) ALL PASS.
+- **Gate E (Independent Adversarial Review — 3 Rounds):**
+  - Round 1: remediated all `4C | 10H | 7M | 4L`.
+  - Round 2: remediated all `0C | 1H | 2M | 2L` (`H1-R2`, `M1-R2`, `M2-R2`, `L1-R2`, `L2-R2`).
+  - Round 3 (`d87e6024`): Verdict **PASS (`0 CRITICAL | 0 HIGH | 0 MEDIUM | 0 LOW`)**; `0` forbidden files modified.
+- **Gate F (Live Staging/Production):**
+  - Not yet run (scheduled for Phase 5).
 
 ---
 

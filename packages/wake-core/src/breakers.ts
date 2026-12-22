@@ -27,17 +27,20 @@ export function initialChain(burst = 4): ChainTracker {
   };
 }
 export function observe(s: ChainTracker, e: WakeEvent) {
-  if (e.actor_type === "human" || e.type === "breaker.reset") {
+  if (e.actor_type === "human" || e.type === "breaker.reset" || e.type === "room.breaker.reset") {
     s.hop_count = 0;
     s.last_human_seq = e.seq;
     s.tripped_reason = undefined;
     s.reviews = {};
-    if (e.type === "breaker.reset") {
+    if (e.type === "breaker.reset" || e.type === "room.breaker.reset") {
       s.tokens = 4;
       s.times = [];
     }
   }
-  if (e.actor_type === "human" || /^(task|artifact|review|lease|breaker)\./.test(e.type)) {
+  if (
+    e.actor_type === "human" ||
+    /^(task|artifact|review|lease|breaker|room\.breaker|mission)\./.test(e.type)
+  ) {
     s.last_state_change_seq = e.seq;
     s.idle_chat_turns = 0;
     s.pair = undefined;

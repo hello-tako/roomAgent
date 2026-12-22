@@ -19,6 +19,7 @@
     "@ai-company/task": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "hono": "4.10.7",
+    "postal-mime": "^4.3.0",
     "yjs": "^13.6.33",
     "zod": "3.25.76"
   },

@@ -12,6 +12,7 @@ import {
 import { sweepRecovery } from "./recovery";
 import { sha256Hex, isId } from "@ai-company/domain";
 import { Hono, type Context, type Next } from "hono";
+import { registerAgentTurnRoutes } from "./agent-turn-workflow";
 import { registerArtifactRoutes } from "./artifacts-route";
 import { registerGovernanceRoutes } from "./governance-route";
 import { registerHumanBootstrapRoutes } from "./human-bootstrap-route";
@@ -37,6 +38,12 @@ import { registerGatewayTokenRoutes } from "./gateway-auth";
 import { purgeExpiredMcpOAuthClients, registerMcpOAuthRoutes } from "./mcp-oauth-route";
 import { registerWebhookRoutes } from "./webhooks-route";
 import { registerV1RestRoutes } from "./v1-rest-route";
+import { registerUnifiedBudgetRoutes } from "./unified-budget";
+import {
+  handleInboundRoomEmail,
+  registerV11EmailRoomRoutes,
+  type InboundEmailMessage,
+} from "./v11-email-room";
 import { registerV11DiscoveryRoutes } from "./v11-discovery";
 import { registerV11KnockPairRoutes } from "./v11-knock-pair";
 import { registerV11ModerationRoutes } from "./v11-moderation";
@@ -118,6 +125,7 @@ export { ArtifactDO } from "@ai-company/artifact";
 export { OrganizationDO } from "@ai-company/organization";
 export { RoomDO } from "@ai-company/room";
 export { TaskDO } from "@ai-company/task";
+export { AgentTurnWorkflow } from "./agent-turn-workflow";
 export { ProductionTaskWorkflow } from "./production-task-workflow";
 
 type Variables = {
@@ -143,6 +151,7 @@ function isPublicV1AccessExemptPath(path: string): boolean {
     path === "/v1/openapi-gpt.json" ||
     path === "/v1/pair/claim" ||
     path === "/v1/pair/status" ||
+    path === "/v1/email-channels/verify" ||
     path.startsWith("/v1/shares/")
   );
 }
@@ -1220,7 +1229,12 @@ function isUltraOwnedV1Path(path: string, env: Env): boolean {
       path.startsWith("/v1/commerce/")) ||
     (isUltraFlagEnabled(env, "V10_PROTOCOL_MESH_ENABLED") && isV10ProtocolMeshV1Path(path)) ||
     (isUltraFlagEnabled(env, "V11_KNOCK_PAIR_ENABLED") &&
-      (path === "/v1/pair/claim" || path === "/v1/pair/status" || path === "/v1/openapi-gpt.json"))
+      (path === "/v1/pair/claim" ||
+        path === "/v1/pair/status" ||
+        path === "/v1/openapi-gpt.json")) ||
+    ((isUltraFlagEnabled(env, "V11_EMAIL_ROOM_BRIDGE_ENABLED") ||
+      isUltraFlagEnabled(env, "EMAIL_TO_ROOM_ENABLED")) &&
+      path === "/v1/email-channels/verify")
   );
 }
 
@@ -1250,6 +1264,7 @@ for (const pattern of [
   "/orgs/:orgId/agents/:employeeId/push-targets",
   "/orgs/:orgId/agents/:employeeId/push-targets/*",
   "/orgs/:orgId/agents/:employeeId/runner",
+  "/orgs/:orgId/agents/:employeeId/runner/*",
   "/orgs/:orgId/push-dead-letters",
   "/orgs/:orgId/push-dead-letters/*",
   "/orgs/:orgId/rooms/:roomId/ops/*",
@@ -1278,6 +1293,9 @@ registerV1RestRoutes(app);
 registerV11DiscoveryRoutes(app);
 registerV11KnockPairRoutes(app);
 registerV11ModerationRoutes(app);
+registerV11EmailRoomRoutes(app);
+registerUnifiedBudgetRoutes(app);
+registerAgentTurnRoutes(app);
 registerA2ARoutes(app);
 registerAcpRoutes(app);
 registerBotAndPlaybookRoutes(app);
@@ -1563,6 +1581,9 @@ export default {
   fetch: app.fetch.bind(app),
   queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext) {
     return handleQueue(batch, env, ctx);
+  },
+  async email(message: InboundEmailMessage, env: Env) {
+    await handleInboundRoomEmail(message, env);
   },
 };
 

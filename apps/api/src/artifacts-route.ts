@@ -59,6 +59,18 @@ export function registerArtifactRoutes(app: App): void {
       checksum: uploaded.checksum,
       bodyBase64: encodeBase64(uploaded.bytes),
     });
+    if (result.decision === "ALLOW" && !result.duplicate && session.actorType === "employee") {
+      await c.env.ROOM.getByName(`room:${orgId}:${roomId}`)
+        .recordMissionProgress({
+          orgId,
+          roomId,
+          employeeId: session.actorId,
+          taskId: uploaded.taskId,
+          artifactHash: uploaded.checksum,
+          kind: "artifact_created",
+        })
+        .catch(() => {});
+    }
     return putResponse(c, requestId, result);
   });
 

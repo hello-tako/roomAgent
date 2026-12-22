@@ -52,6 +52,14 @@ interface RoomAuthorityStub {
     type: string;
     data: Record<string, string | number | boolean | null>;
   }): Promise<{ decision: "ALLOW" | "DENY"; reason: string; seq: number }>;
+  recordMissionProgress?(input: {
+    orgId: string;
+    roomId: string;
+    employeeId?: string | null;
+    taskId?: string | null;
+    artifactHash?: string | null;
+    kind: "task_progress" | "artifact_created" | "review_approved" | "review_rejected";
+  }): Promise<{ ok: boolean }>;
 }
 
 export interface LeaseRecord {
@@ -2918,6 +2926,21 @@ export class TaskDO extends DurableObject<TaskEnv> {
             state: result.state,
           });
         }
+        if (
+          command.actorType === "employee" &&
+          (command.command === "start" ||
+            command.command === "submit" ||
+            command.command === "complete" ||
+            command.command === "fail")
+        ) {
+          await this.recordRoomMissionProgress(
+            command.orgId,
+            current.room_id,
+            command.actorId,
+            current.id,
+            "task_progress",
+          );
+        }
       }
       if (
         command.command === "assign" &&
@@ -3008,6 +3031,24 @@ export class TaskDO extends DurableObject<TaskEnv> {
       await stub.emitSystemEvent({ orgId, roomId, type, data });
     } catch {
       // Room notification is best-effort; canonical task state is already persisted.
+    }
+  }
+
+  private async recordRoomMissionProgress(
+    orgId: string,
+    roomId: string,
+    employeeId: string,
+    taskId: string,
+    kind: "task_progress",
+  ): Promise<void> {
+    if (!this.env.ROOM) return;
+    try {
+      const stub = this.env.ROOM.getByName(
+        `room:${orgId}:${roomId}`,
+      ) as unknown as RoomAuthorityStub;
+      await stub.recordMissionProgress?.({ orgId, roomId, employeeId, taskId, kind });
+    } catch {
+      // Best-effort mission progress signal.
     }
   }
 

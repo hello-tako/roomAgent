@@ -105,6 +105,8 @@ export interface EnqueuePendingAgentMessageInput {
   body: string;
   threadId?: string | null;
   createsTask?: boolean;
+  /** Forces approval queueing (e.g. channel-level `approve_before_post`), while still respecting stricter `read_only`. */
+  requireApproval?: boolean;
   metadata?: Record<string, unknown>;
 }
 
@@ -160,7 +162,7 @@ export async function moderateEmployeeMessageIfNeeded(
       message: "Agent is configured as read-only.",
     };
   }
-  if (mode !== "approve_before_post") {
+  if (mode !== "approve_before_post" && !input.requireApproval) {
     return { action: "allow" };
   }
   // ponytail: TaskDO creation cannot join the approval transaction. Link an existing task until delayed creation is supported.
@@ -582,6 +584,12 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
           return jsonErr(c, 409, "THREAD_NOT_FOUND", "The target thread is no longer valid.");
         }
       }
+      const emailLoopDepth =
+        typeof metadata.loop_depth === "number" &&
+        Number.isInteger(metadata.loop_depth) &&
+        metadata.loop_depth > 0
+          ? metadata.loop_depth
+          : undefined;
       posted = await stub.postMessage({
         orgId: manager.orgId,
         roomId: manager.roomId,
@@ -595,6 +603,7 @@ export function registerV11ModerationRoutes(app: ApiApp): void {
         taskId,
         attachmentsJson: attachments ? JSON.stringify(attachments) : null,
         moderationApproved: true,
+        ...(emailLoopDepth !== undefined ? { emailLoopDepth } : {}),
       });
     } catch (error) {
       await resetApproval();

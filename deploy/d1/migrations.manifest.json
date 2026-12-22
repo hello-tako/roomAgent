@@ -536,6 +536,10 @@
     {
       "name": "0134_mcp_events_and_standard_webhooks.sql",
       "sha256": "1306081ea55bd1566dd5645984785d8affb6dd1be60d0fc4100042756154eee1"
+    },
+    {
+      "name": "0135_email_to_room_and_unified_bridges.sql",
+      "sha256": "d73f9ed8ff20521029ad1877247e884017a57ea7d7b32a1aa58c2f5bd646215d"
     }
   ]
 }

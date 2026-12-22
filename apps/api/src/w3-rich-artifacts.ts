@@ -1520,6 +1520,29 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       }
 
       await recordRoomActivity(c.env.DB, actor, `rich_artifact.${reviewAction}`, existing.id);
+      if (reviewAction === "request_changes") {
+        await c.env.ROOM.getByName(`room:${actor.orgId}:${actor.roomId}`)
+          .recordMissionProgress({
+            orgId: actor.orgId,
+            roomId: actor.roomId,
+            employeeId: actor.actorType === "employee" ? actor.actorId : null,
+            taskId: existing.id,
+            artifactHash: `v${targetVersion}`,
+            kind: "review_rejected",
+          })
+          .catch(() => {});
+      } else if (reviewAction === "approve" || reviewAction === "publish") {
+        await c.env.ROOM.getByName(`room:${actor.orgId}:${actor.roomId}`)
+          .recordMissionProgress({
+            orgId: actor.orgId,
+            roomId: actor.roomId,
+            employeeId: actor.actorType === "employee" ? actor.actorId : null,
+            taskId: existing.id,
+            artifactHash: `v${targetVersion}`,
+            kind: "review_approved",
+          })
+          .catch(() => {});
+      }
       await recordSensitiveAuditIfEnabled(c.env, {
         orgId: actor.orgId,
         actorType: actor.actorType,

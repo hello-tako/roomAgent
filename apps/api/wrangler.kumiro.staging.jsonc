@@ -171,6 +171,11 @@
       "name": "kumiro-staging-production-task",
       "class_name": "ProductionTaskWorkflow",
     },
+    {
+      "binding": "AGENT_TURN",
+      "name": "kumiro-staging-agent-turn",
+      "class_name": "AgentTurnWorkflow",
+    },
   ],
   "queues": {
     "producers": [

@@ -662,6 +662,11 @@ export async function executeOrgDeletion(
       "v10_localization_runs",
       "v10_siem_stream_sinks",
       "v10_watchdog_incidents",
+      "v11_email_outbound_log",
+      "v11_email_inbound_dedupe",
+      "v11_room_email_channels",
+      "v14_agent_turn_runs",
+      "v14_budget_reservations",
       "v11_mcp_event_subscriptions",
       "v11_pair_claims",
       "v11_pending_agent_messages",
@@ -1264,7 +1269,19 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
     }
 
     const queryLimit = rowLimit + 1;
-    const [orgRow, roomsRes, employeesRes, tasksRes, memoryRes, artifactsRes] = await Promise.all([
+    const [
+      orgRow,
+      roomsRes,
+      employeesRes,
+      tasksRes,
+      memoryRes,
+      artifactsRes,
+      emailChannelsRes,
+      emailInboundRes,
+      emailOutboundRes,
+      agentTurnsRes,
+      budgetReservationsRes,
+    ] = await Promise.all([
       c.env.DB.prepare(
         `SELECT id, name, status, created_by_user_id, created_at, updated_at
          FROM organizations
@@ -1379,6 +1396,124 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
           size: number | null;
           sha256: string | null;
         }>(),
+      c.env.DB.prepare(
+        `SELECT id, room_id, employee_id, external_email, direction, moderation_mode,
+                status, verified_at, max_emails_per_hour, created_by_user_id, created_at, updated_at, revoked_at
+         FROM v11_room_email_channels
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          room_id: string;
+          employee_id: string;
+          external_email: string;
+          direction: string;
+          moderation_mode: string;
+          status: string;
+          verified_at: string | null;
+          max_emails_per_hour: number;
+          created_by_user_id: string;
+          created_at: string;
+          updated_at: string;
+          revoked_at: string | null;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT room_id, channel_id, from_email_lower, subject_preview, status, received_at
+         FROM v11_email_inbound_dedupe
+         WHERE org_id = ?
+         ORDER BY received_at ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          room_id: string;
+          channel_id: string;
+          from_email_lower: string;
+          subject_preview: string | null;
+          status: string;
+          received_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT id, room_id, channel_id, employee_id, trigger_seq, event_id,
+                to_email, subject, provider, loop_depth, status, created_at, sent_at
+         FROM v11_email_outbound_log
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          room_id: string;
+          channel_id: string;
+          employee_id: string;
+          trigger_seq: number;
+          event_id: string;
+          to_email: string;
+          subject: string;
+          provider: string;
+          loop_depth: number;
+          status: string;
+          created_at: string;
+          sent_at: string | null;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT id, room_id, employee_id, trigger_seq, status, step_count,
+                prompt_tokens, completion_tokens, estimated_cost_cents, provider, model,
+                decision_gate_id, created_at, completed_at
+         FROM v14_agent_turn_runs
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          room_id: string;
+          employee_id: string;
+          trigger_seq: number;
+          status: string;
+          step_count: number;
+          prompt_tokens: number;
+          completion_tokens: number;
+          estimated_cost_cents: number;
+          provider: string | null;
+          model: string | null;
+          decision_gate_id: string | null;
+          created_at: string;
+          completed_at: string | null;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT id, room_id, employee_id, source_kind, source_ref_id, period_key,
+                provider, model, pricing_unknown, reserved_cents, settled_cents,
+                prompt_tokens, completion_tokens, status, created_at, updated_at
+         FROM v14_budget_reservations
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          room_id: string;
+          employee_id: string;
+          source_kind: string;
+          source_ref_id: string;
+          period_key: string;
+          provider: string;
+          model: string;
+          pricing_unknown: number;
+          reserved_cents: number;
+          settled_cents: number;
+          prompt_tokens: number;
+          completion_tokens: number;
+          status: string;
+          created_at: string;
+          updated_at: string;
+        }>(),
     ]);
 
     if (!orgRow) {
@@ -1395,6 +1530,11 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
     const rawTasks = tasksRes.results ?? [];
     const rawMemory = memoryRes.results ?? [];
     const rawArtifacts = artifactsRes.results ?? [];
+    const rawEmailChannels = emailChannelsRes.results ?? [];
+    const rawEmailInbound = emailInboundRes.results ?? [];
+    const rawEmailOutbound = emailOutboundRes.results ?? [];
+    const rawAgentTurns = agentTurnsRes.results ?? [];
+    const rawBudgetReservations = budgetReservationsRes.results ?? [];
 
     const truncated: Record<string, boolean> = {
       rooms: rawRooms.length > rowLimit,
@@ -1402,6 +1542,11 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
       tasks: rawTasks.length > rowLimit,
       room_memory: rawMemory.length > rowLimit,
       artifacts: rawArtifacts.length > rowLimit,
+      v11_room_email_channels: rawEmailChannels.length > rowLimit,
+      v11_email_inbound_dedupe: rawEmailInbound.length > rowLimit,
+      v11_email_outbound_log: rawEmailOutbound.length > rowLimit,
+      v14_agent_turn_runs: rawAgentTurns.length > rowLimit,
+      v14_budget_reservations: rawBudgetReservations.length > rowLimit,
     };
     const anyTruncated = Object.values(truncated).some(Boolean);
 
@@ -1429,6 +1574,23 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
         body: redactSecrets(m.body),
       })),
       artifacts: truncated.artifacts ? rawArtifacts.slice(0, rowLimit) : rawArtifacts,
+      email_channels: truncated.v11_room_email_channels
+        ? rawEmailChannels.slice(0, rowLimit)
+        : rawEmailChannels,
+      email_inbound_log: (truncated.v11_email_inbound_dedupe
+        ? rawEmailInbound.slice(0, rowLimit)
+        : rawEmailInbound
+      ).map((r) => ({ ...r, subject_preview: redactSecrets(r.subject_preview ?? "") })),
+      email_outbound_log: (truncated.v11_email_outbound_log
+        ? rawEmailOutbound.slice(0, rowLimit)
+        : rawEmailOutbound
+      ).map((r) => ({ ...r, subject: redactSecrets(r.subject) })),
+      agent_turn_runs: truncated.v14_agent_turn_runs
+        ? rawAgentTurns.slice(0, rowLimit)
+        : rawAgentTurns,
+      budget_reservations: truncated.v14_budget_reservations
+        ? rawBudgetReservations.slice(0, rowLimit)
+        : rawBudgetReservations,
     };
 
     const sha256 = await sha256Hex(JSON.stringify(data));

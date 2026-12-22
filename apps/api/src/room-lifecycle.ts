@@ -388,7 +388,14 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
         "room_message_search_index",
         "task_comments",
       ] as const;
-      const m3ChildTables = ["v11_mcp_event_subscriptions"] as const;
+      const m3ChildTables = [
+        "v11_email_outbound_log",
+        "v11_email_inbound_dedupe",
+        "v11_room_email_channels",
+        "v14_agent_turn_runs",
+        "v14_budget_reservations",
+        "v11_mcp_event_subscriptions",
+      ] as const;
       const batchResults = await env.DB.batch([
         // Pending pre-consent OAuth grants may have org_id IS NULL while referencing target_room_id.
         // Deny active/pending grants when clearing target_room_id so they cannot widen to org-wide.

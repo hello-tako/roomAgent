@@ -816,7 +816,8 @@ describe("M3-D: Room-Scoped Gateway Tokens, room_join Deprecation, Device Flow, 
     }
     expect(opCount).toBeGreaterThan(0);
     expect(opCount).toBeLessThanOrEqual(25);
-    expect(opCount).toBe(14);
+    expect(opCount).toBe(15);
+    expect(doc.paths["/v1/rooms/{roomId}/catchup"]?.get).toBeDefined();
     const postMsgResponses = doc.paths["/v1/rooms/{roomId}/messages"]?.post?.responses as
       Record<string, unknown> | undefined;
     expect(postMsgResponses?.["202"]).toBeDefined();

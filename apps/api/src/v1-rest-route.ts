@@ -1,4 +1,4 @@
-import { isId, type TaskCommandName } from "@ai-company/domain";
+import { isId, redactSecrets, type TaskCommandName } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { assertEntitlement, historyCutoffIso, planLimitResponse } from "./entitlements";
 import { assertTokenRoomScope, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
@@ -120,6 +120,12 @@ function buildOpenApiSpec(baseUrl: string): Record<string, unknown> {
       ...Object.fromEntries(
         [
           ["/v1/rooms/{roomId}/events", "get", "streamRoomEvents", "Stream room events via SSE."],
+          [
+            "/v1/rooms/{roomId}/catchup",
+            "get",
+            "getRoomCatchup",
+            "Smart catch-up digest (< 16 KB) of unread mentions, recent messages, open tasks, and decisions.",
+          ],
           ["/v1/rooms/{roomId}/deliveries", "get", "listRoomDeliveries", "List delivery receipts."],
           ["/v1/rooms/{roomId}/deliveries/{seq}/ack", "post", "ackRoomDelivery", "Ack delivery."],
           ["/v1/rooms/{roomId}/heartbeat", "post", "heartbeatRoomPresence", "Update presence."],
@@ -275,7 +281,7 @@ function buildGptOpenApiSpec(baseUrl: string): Record<string, unknown> {
       title: "Kumiro Custom GPT Actions API",
       version: "1.0.0",
       description:
-        "Curated OpenAPI 3.1.0 surface (14 operations, strictly <= 25) for Custom GPT Actions and HTTP agents authenticating with a Bearer token (kmr_bot_* or kmr_at_*).",
+        "Curated OpenAPI 3.1.0 surface (15 operations, strictly <= 25) for Custom GPT Actions and HTTP agents authenticating with a Bearer token (kmr_bot_* or kmr_at_*).",
     },
     servers: [{ url: baseUrl }],
     security: [{ bearerAuth: [] }],
@@ -479,6 +485,63 @@ function buildGptOpenApiSpec(baseUrl: string): Record<string, unknown> {
                 properties: {
                   room_id: { type: "string" },
                   notes: { type: "array", items: { type: "object" } },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/rooms/{roomId}/catchup": {
+        get: {
+          operationId: "getRoomCatchup",
+          summary:
+            "Smart catch-up digest (< 16 KB) returning unread mentions, recent messages, open tasks, decisions, and latest room summary since since_seq.",
+          parameters: [
+            roomIdParam,
+            {
+              name: "since_seq",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 0, default: 0 },
+            },
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 1, maximum: 50, default: 24 },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Structured smart catch-up digest guaranteed under 16 KB.",
+              content: jsonContent({
+                type: "object",
+                required: [
+                  "room_id",
+                  "since_seq",
+                  "latest_seq",
+                  "next_cursor",
+                  "truncated",
+                  "unread_mentions",
+                  "recent_messages",
+                  "open_tasks",
+                  "recent_decisions",
+                  "pending_decision_gates",
+                ],
+                properties: {
+                  room_id: { type: "string" },
+                  since_seq: { type: "integer" },
+                  latest_seq: { type: "integer" },
+                  next_cursor: { type: "integer" },
+                  truncated: { type: "boolean" },
+                  room_summary: { type: ["string", "null"] },
+                  unread_mentions: { type: "array", items: { type: "object" } },
+                  recent_messages: { type: "array", items: { type: "object" } },
+                  open_tasks: { type: "array", items: { type: "object" } },
+                  recent_decisions: { type: "array", items: { type: "object" } },
+                  pending_decision_gates: { type: "array", items: { type: "object" } },
+                  generated_at: { type: "string", format: "date-time" },
                 },
               }),
             },
@@ -1543,6 +1606,291 @@ export function registerV1RestRoutes(app: ApiApp): void {
       );
     }
     return c.json({ room_id: roomId, notes: memory.notes });
+  });
+
+  app.get("/v1/rooms/:roomId/catchup", async (c) => {
+    const r = await openRoomRoute(c, "room.read");
+    if (!r.ok) return r.response;
+    const rawSince = c.req.query("since_seq");
+    if (rawSince !== undefined && !/^\d+$/.test(rawSince.trim())) {
+      return v1Err(c, 400, "INVALID_INPUT", "since_seq must be a non-negative integer.");
+    }
+    const sinceSeq = rawSince !== undefined ? Number(rawSince.trim()) : 0;
+    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+      return v1Err(c, 400, "INVALID_INPUT", "since_seq must be a non-negative integer.");
+    }
+    const rawLimit = Number(c.req.query("limit") ?? "24");
+    const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 50 ? rawLimit : 24;
+    const quota = await requireToolCallQuota(c, r.base.orgId);
+    if (quota) return quota;
+
+    const minCreatedAt = await historyCutoffIso(c.env, r.base.orgId);
+    const [snap, log, mem, tasksRes, gatesRes] = await Promise.all([
+      r.stub.snapshot(r.base),
+      sinceSeq > 0
+        ? r.stub.eventsSince({
+            ...r.base,
+            afterSeq: sinceSeq,
+            ...(minCreatedAt ? { minCreatedAt } : {}),
+          })
+        : r.stub.history({
+            ...r.base,
+            beforeSeq: null,
+            limit: 100,
+            ...(minCreatedAt ? { minCreatedAt } : {}),
+          }),
+      r.stub.memory(r.base),
+      c.env.DB.prepare(
+        `SELECT id, title, state, assignee_id, updated_at
+         FROM tasks
+         WHERE org_id = ? AND room_id = ? AND state NOT IN ('COMPLETE', 'CANCELLED')
+         ORDER BY updated_at DESC
+         LIMIT 12`,
+      )
+        .bind(r.base.orgId, r.base.roomId)
+        .all<{
+          id: string;
+          title: string;
+          state: string;
+          assignee_id: string | null;
+          updated_at: string;
+        }>()
+        .catch(() => ({
+          results: [] as Array<{
+            id: string;
+            title: string;
+            state: string;
+            assignee_id: string | null;
+            updated_at: string;
+          }>,
+        })),
+      c.env.DB.prepare(
+        `SELECT id, decision_gate_id, employee_id, decision_prompt, decision_options_json, created_at
+         FROM v14_agent_turn_runs
+         WHERE org_id = ? AND room_id = ? AND status = 'waiting_decision'
+         ORDER BY created_at DESC
+         LIMIT 5`,
+      )
+        .bind(r.base.orgId, r.base.roomId)
+        .all<{
+          id: string;
+          decision_gate_id: string | null;
+          employee_id: string;
+          decision_prompt: string | null;
+          decision_options_json: string | null;
+          created_at: string;
+        }>()
+        .catch(() => ({
+          results: [] as Array<{
+            id: string;
+            decision_gate_id: string | null;
+            employee_id: string;
+            decision_prompt: string | null;
+            decision_options_json: string | null;
+            created_at: string;
+          }>,
+        })),
+    ]);
+
+    if (snap.decision !== "ALLOW") {
+      return v1Err(
+        c,
+        snap.reason === "TENANT_BOUNDARY" ? 404 : 403,
+        snap.reason,
+        "Room access denied.",
+      );
+    }
+
+    let degradedResync = false;
+    let rawEvents: Array<{ seq: number; type: string; data: Record<string, unknown> }> | null =
+      log.decision === "ALLOW"
+        ? log.events
+        : log.reason === "INVALID_SEQUENCE" && sinceSeq > log.seq
+          ? []
+          : null;
+    if (rawEvents === null && log.reason === "RESYNC_REQUIRED") {
+      // Degraded catch-up fallback when scheduled agent sleeps past history retention (L3).
+      const fallback = await r.stub.history({
+        ...r.base,
+        beforeSeq: null,
+        limit: 100,
+        ...(minCreatedAt ? { minCreatedAt } : {}),
+      });
+      if (fallback.decision === "ALLOW") {
+        rawEvents = fallback.events;
+        degradedResync = true;
+      }
+    }
+    if (rawEvents === null) {
+      return v1Err(
+        c,
+        log.reason === "TENANT_BOUNDARY" ? 404 : 403,
+        log.reason,
+        "Room catchup unavailable.",
+      );
+    }
+
+    const enc = new TextEncoder();
+    const truncateUtf8 = (input: string, maxBytes: number): string => {
+      if (maxBytes <= 0) return "";
+      if (enc.encode(input).byteLength <= maxBytes) return input;
+      let bytes = 0;
+      let endIdx = 0;
+      for (let i = 0; i < input.length;) {
+        const cp = input.codePointAt(i)!;
+        const step = cp > 0xffff ? 2 : 1;
+        const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+        if (bytes + charBytes > maxBytes) break;
+        bytes += charBytes;
+        endIdx = i + step;
+        i += step;
+      }
+      return input.slice(0, endIdx);
+    };
+    const safeText = (raw: string, maxBytes: number): string =>
+      truncateUtf8(redactSecrets(raw), maxBytes);
+
+    const allMsgEvents = rawEvents.filter(
+      (e) => e.type === "message.created" && typeof e.data.body === "string",
+    );
+    const msgEvents = allMsgEvents.slice(-limit);
+    const latestSeq = Math.max(snap.headSeq, ...rawEvents.map((e) => e.seq), sinceSeq);
+
+    const isMentioningActor = (data: Record<string, unknown>): boolean => {
+      if (typeof data.mentions_json !== "string" || !data.mentions_json) return false;
+      try {
+        const parsed = JSON.parse(data.mentions_json) as unknown;
+        if (!Array.isArray(parsed)) return false;
+        return (
+          parsed.includes(r.base.actorId) || parsed.includes("@all") || parsed.includes("@here")
+        );
+      } catch {
+        return false;
+      }
+    };
+
+    // Compute unread mentions across ALL rawEvents BEFORE .slice(-limit) so older mentions are never dropped (H10).
+    const unreadMentions = allMsgEvents
+      .filter(
+        (e) =>
+          e.seq > sinceSeq &&
+          String(e.data.actor_id ?? "") !== r.base.actorId &&
+          isMentioningActor(e.data),
+      )
+      .slice(-24)
+      .map((e) => ({
+        seq: e.seq,
+        actor_type: String(e.data.actor_type ?? "unknown"),
+        actor_id: String(e.data.actor_id ?? ""),
+        body: safeText(String(e.data.body ?? ""), 320),
+        at: String(e.data.at ?? ""),
+      }));
+
+    const recentMessages = msgEvents.map((e) => ({
+      seq: e.seq,
+      actor_type: String(e.data.actor_type ?? "unknown"),
+      actor_id: String(e.data.actor_id ?? ""),
+      body: safeText(String(e.data.body ?? ""), 320),
+      at: String(e.data.at ?? ""),
+    }));
+
+    const notes = mem.decision === "ALLOW" && Array.isArray(mem.notes) ? mem.notes : [];
+    const summaryNote = notes.find((n) => n.kind === "summary");
+    const recentDecisions = notes
+      .filter((n) => n.kind === "decision")
+      .slice(0, 6)
+      .map((n) => ({
+        id: n.id,
+        body: safeText(n.body, 280),
+        created_at: n.created_at,
+      }));
+
+    const openTasks = (tasksRes.results ?? []).map((t) => ({
+      id: t.id,
+      title: safeText(t.title, 120),
+      state: t.state,
+      assignee_id: t.assignee_id,
+      updated_at: t.updated_at,
+    }));
+
+    const pendingDecisionGates = (gatesRes.results ?? []).map((g) => {
+      let options: string[] = [];
+      if (g.decision_options_json) {
+        try {
+          const parsed = JSON.parse(g.decision_options_json) as unknown;
+          if (Array.isArray(parsed)) {
+            options = parsed
+              .filter((o): o is string => typeof o === "string")
+              .slice(0, 6)
+              .map((o) => safeText(o, 80));
+          }
+        } catch {
+          options = [];
+        }
+      }
+      return {
+        turn_id: g.id,
+        decision_gate_id: g.decision_gate_id,
+        employee_id: g.employee_id,
+        prompt: safeText(g.decision_prompt ?? "", 280),
+        options,
+        created_at: g.created_at,
+      };
+    });
+
+    const MAX_CATCHUP_BYTES = 15_500;
+    const digest = {
+      room_id: r.base.roomId,
+      since_seq: sinceSeq,
+      latest_seq: latestSeq,
+      next_cursor: latestSeq,
+      truncated: degradedResync || allMsgEvents.length > msgEvents.length,
+      room_summary: summaryNote ? safeText(summaryNote.body, 1200) : null,
+      unread_mentions: unreadMentions,
+      recent_messages: recentMessages,
+      open_tasks: openTasks,
+      recent_decisions: recentDecisions,
+      pending_decision_gates: pendingDecisionGates,
+      generated_at: new Date().toISOString(),
+    };
+
+    const payloadBytes = () => enc.encode(JSON.stringify(digest)).byteLength;
+
+    // Enforce strict < 16 KB UTF-8 ceiling across every field (H10).
+    while (payloadBytes() > MAX_CATCHUP_BYTES && digest.recent_messages.length > 0) {
+      digest.recent_messages.shift();
+      digest.truncated = true;
+    }
+    while (payloadBytes() > MAX_CATCHUP_BYTES && digest.unread_mentions.length > 1) {
+      digest.unread_mentions.shift();
+      digest.truncated = true;
+    }
+    while (payloadBytes() > MAX_CATCHUP_BYTES && digest.open_tasks.length > 0) {
+      digest.open_tasks.pop();
+      digest.truncated = true;
+    }
+    while (payloadBytes() > MAX_CATCHUP_BYTES && digest.recent_decisions.length > 0) {
+      digest.recent_decisions.pop();
+      digest.truncated = true;
+    }
+    if (payloadBytes() > MAX_CATCHUP_BYTES && digest.room_summary) {
+      digest.room_summary = truncateUtf8(digest.room_summary, 400);
+      digest.truncated = true;
+    }
+    if (payloadBytes() > MAX_CATCHUP_BYTES && digest.room_summary) {
+      digest.room_summary = null;
+      digest.truncated = true;
+    }
+    while (payloadBytes() > MAX_CATCHUP_BYTES && digest.pending_decision_gates.length > 0) {
+      digest.pending_decision_gates.pop();
+      digest.truncated = true;
+    }
+    while (payloadBytes() > MAX_CATCHUP_BYTES && digest.unread_mentions.length > 0) {
+      digest.unread_mentions.shift();
+      digest.truncated = true;
+    }
+
+    return c.json(digest);
   });
 
   app.get("/v1/rooms/:roomId/events", async (c) => {

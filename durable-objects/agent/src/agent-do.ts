@@ -130,6 +130,7 @@ export type AgentStreamEventType =
   | "message.created"
   | "mention.created"
   | "review.requested"
+  | "wake.dispatch"
   | "lease.expired"
   | "AGENT_COOLDOWN"
   | "lease.expiring"
@@ -309,6 +310,7 @@ const STREAM_EVENT_TYPES = new Set<AgentStreamEventType>([
   "message.created",
   "mention.created",
   "review.requested",
+  "wake.dispatch",
   "lease.expired",
   "AGENT_COOLDOWN",
   "lease.expiring",
@@ -582,8 +584,16 @@ export class AgentDO extends DurableObject<AgentEnv> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    const canonical = url.searchParams.get("wake_events") === "1";
-    this.ctx.acceptWebSocket(server, canonical ? ["stream", "wake_events"] : ["stream"]);
+    const wakeEventsParam = url.searchParams.get("wake_events");
+    const streamMode: StreamFrameMode =
+      wakeEventsParam === "2" ? "v2" : wakeEventsParam === "1" ? "v1" : "legacy";
+    const socketTags =
+      streamMode === "v2"
+        ? ["stream", "wake_events", "wake_events_v2"]
+        : streamMode === "v1"
+          ? ["stream", "wake_events"]
+          : ["stream"];
+    this.ctx.acceptWebSocket(server, socketTags);
     const streamAttachment: StreamSocketAttachment = {
       kind: "stream",
       authenticated: true,
@@ -672,7 +682,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
           if (!streamEventMatchesAttachment(streamAttachment, parsedData)) {
             continue;
           }
-          server.send(formatStreamEventFrame(row, parsedData, canonical));
+          server.send(formatStreamEventFrame(row, parsedData, streamMode));
         }
       }
     }
@@ -718,8 +728,9 @@ export class AgentDO extends DurableObject<AgentEnv> {
       data_json: dataJson,
       created_at_ms: now,
     };
-    const frame = formatStreamEventFrame(row, eventData, true);
-    const legacy = formatStreamEventFrame(row, eventData, false);
+    const frameV2 = formatStreamEventFrame(row, eventData, "v2");
+    const frameV1 = formatStreamEventFrame(row, eventData, "v1");
+    const legacy = formatStreamEventFrame(row, eventData, "legacy");
     const bound = { orgId: command.orgId, employeeId: command.employeeId };
     const assignedSeq = seq;
     const deliver = async (): Promise<void> => {
@@ -763,7 +774,13 @@ export class AgentDO extends DurableObject<AgentEnv> {
         }
         try {
           if (socket.readyState === WebSocket.OPEN) {
-            socket.send(this.ctx.getTags(socket).includes("wake_events") ? frame : legacy);
+            const tags = this.ctx.getTags(socket);
+            const payload = tags.includes("wake_events_v2")
+              ? frameV2
+              : tags.includes("wake_events")
+                ? frameV1
+                : legacy;
+            socket.send(payload);
             this.streamLastSentSeq.set(socket, assignedSeq);
           }
         } catch {
@@ -2885,6 +2902,8 @@ function streamEventMatchesAttachment(
   return true;
 }
 
+type StreamFrameMode = "legacy" | "v1" | "v2";
+
 function formatStreamEventFrame(
   row: {
     seq: number;
@@ -2894,14 +2913,34 @@ function formatStreamEventFrame(
     created_at_ms: number;
   },
   data: Record<string, unknown>,
-  canonical: boolean,
+  mode: StreamFrameMode,
 ): string {
   let type = row.type;
-  if (canonical && type === "room.message") {
-    type = hasMentions(data) ? "mention.created" : "message.created";
+  if (mode === "v2") {
+    if (type === "room.message") {
+      type = hasMentions(data) ? "mention.created" : "message.created";
+    }
+    return JSON.stringify({
+      v: 2,
+      seq: row.seq,
+      event_id: row.event_id,
+      type,
+      ...(typeof data.lane === "string" ? { lane: data.lane } : {}),
+      ...(typeof data.coalesced_count === "number"
+        ? { coalesced_count: data.coalesced_count }
+        : {}),
+      created_at: new Date(row.created_at_ms).toISOString(),
+      data,
+    });
   }
-  if (!canonical) {
-    if (type === "mention.created" || type === "message.created") type = "room.message";
+  if (mode === "v1") {
+    if (type === "room.message" || type === "wake.dispatch") {
+      type = hasMentions(data) ? "mention.created" : "message.created";
+    }
+  } else {
+    if (type === "mention.created" || type === "message.created" || type === "wake.dispatch") {
+      type = "room.message";
+    }
     if (type === "review.requested") type = "task.assigned";
   }
   return JSON.stringify({

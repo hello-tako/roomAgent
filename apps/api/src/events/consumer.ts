@@ -43,6 +43,7 @@ import {
   isSpeculativeBranchRoom,
   recordSpeculativeShadowOutbound,
 } from "../v10-time-travel-branching";
+import { executeEmailRoomWakeJob, isEmailRoomWakeJob } from "../v11-email-room";
 import { enqueueMcpEventDeliveries } from "../v11-mcp-events";
 import { isV7GatewayEnabled } from "../v7-flag";
 import { recordSensitiveAuditIfEnabled } from "../w1-audit-log";
@@ -577,6 +578,13 @@ async function consumeDelivery(message: Message<unknown>, env: EventBindings): P
     if (isV7GatewayEnabled(env)) await executeChatBridgeJob(env, message.body);
     return;
   }
+  if (isEmailRoomWakeJob(message.body)) {
+    const emailRes = await executeEmailRoomWakeJob(env, message.body);
+    if (emailRes.outcome === "failed" && emailRes.retryable) {
+      throw new EventDeliveryError(emailRes.reason ?? "EMAIL_WAKE_RETRY");
+    }
+    return;
+  }
   await bumpEventCounter(env, "agent");
   if (await takeEventFault(env, FAULT_AGENT)) {
     throw new EventDeliveryError("AGENT_DELIVERY_TIMEOUT");
@@ -711,6 +719,33 @@ async function consumeDeadLetter(
         httpStatus: null,
         error: "QUEUE_MAX_RETRIES",
         payload: j,
+      },
+      false,
+    ).catch(() => {});
+    return;
+  }
+  if (isEmailRoomWakeJob(message.body)) {
+    const j = message.body;
+    await recordPushDeadLetter(
+      env,
+      {
+        orgId: j.org_id,
+        jobKind: "chat_bridge",
+        targetId: j.channel_id,
+        eventId: j.event_id,
+        eventType: "v11_email_room_wake",
+        attempts: Math.max(j.attempt ?? 1, message.attempts || 1),
+        httpStatus: null,
+        error: "QUEUE_MAX_RETRIES",
+        payload: {
+          kind: j.kind,
+          org_id: j.org_id,
+          room_id: j.room_id,
+          channel_id: j.channel_id,
+          employee_id: j.employee_id,
+          trigger_seq: j.trigger_seq,
+          event_id: j.event_id,
+        },
       },
       false,
     ).catch(() => {});
