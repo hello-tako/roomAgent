@@ -1,5 +1,19 @@
 # Kumiro Handoff
 
+## Latest Architecture Audit & V14 Upgrade Master Plan (2026-12-22)
+
+> **Start here if you are taking over Kumiro implementation:**
+>
+> - **Master Package Entrypoint:** [`docs/spec/v14/README.md`](docs/spec/v14/README.md) (branch `v14/master-spec`, built on top of `codex/agent-orchestration` `da26f4f` + `origin/main` `4d71fb7`)
+> - **Full 5-Doc V14 Specification Suite (`V14-001`..`V14-048`):**
+>   1. [`docs/spec/v14/V14_00_DEEP_AUDIT_AND_ROOT_CAUSE_ANALYSIS.md`](docs/spec/v14/V14_00_DEEP_AUDIT_AND_ROOT_CAUSE_ANALYSIS.md) — Deep code audit (`443,930` LOC, 9 root causes, V13 branch audit).
+>   2. [`docs/spec/v14/V14_01_AUTONOMOUS_AGENT_OS_AND_NERVOUS_SYSTEM_SPEC.md`](docs/spec/v14/V14_01_AUTONOMOUS_AGENT_OS_AND_NERVOUS_SYSTEM_SPEC.md) — Per-Agent OS, Unified Nervous System, Cloud Autopilot Workflows, Unified `@kumiro/cli`, Email-to-Room, SQL `0135`–`0137`.
+>   3. [`docs/spec/v14/V14_02_PREMIUM_FEATURES_MULTI_DOMAIN_AND_COMMERCIAL_SPEC.md`](docs/spec/v14/V14_02_PREMIUM_FEATURES_MULTI_DOMAIN_AND_COMMERCIAL_SPEC.md) — 5 Multi-Domain Workbenches (`@cloudflare/sandbox`, Brave Search + Worker `HTMLRewriter`, Real Schedules/Packs/Bridges), 8 Premium Differentiators, Commercial Packaging & 10 Release Flags.
+>   4. [`docs/spec/v14/V14_03_UX_UI_AND_CONSOLE_EXPERIENCE_SPEC.md`](docs/spec/v14/V14_03_UX_UI_AND_CONSOLE_EXPERIENCE_SPEC.md) — Mission Control UX/UI, Autopilot Dial, Glass-Box Cards, Agent OS Drawer, 60s Blueprint Onboarding.
+>   5. [`docs/spec/v14/V14_04_MASTER_EXECUTION_ROADMAP_AND_HANDOFF_SPEC.md`](docs/spec/v14/V14_04_MASTER_EXECUTION_ROADMAP_AND_HANDOFF_SPEC.md) — 6-Phase Execution Plan (`V14-001`..`V14-048`), Gate A–F Verification & 6 Owner Checkpoints.
+
+---
+
 ## Latest Safe-Pause Handoff — V12 Roadmap (2026-12-19)
 
 > **Start here if you are taking over V12 development:**
