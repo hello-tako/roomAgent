@@ -1047,53 +1047,106 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         createdEmployeeId = createId("emp");
       }
     }
-    let adoptionStarted = false;
-    let joinStarted = false;
+    let cleanupAttempted = false;
 
     const cleanupProvisioned = async () => {
-      if (!ownsReservation) return;
-      // Also covers a lost D1 response. Never undo an issued or already picked-up token.
-      const reserved = await c.env.DB.prepare(
-        `SELECT 1 FROM v11_pair_claims
-         WHERE id = ? AND org_id = ? AND room_id = ? AND approved_employee_id = ?
-           AND status IN ('pending', 'expired') AND issued_at IS NULL`,
+      if (!ownsReservation || cleanupAttempted) return;
+      cleanupAttempted = true;
+      // Step 1: Atomic D1 fence — mark the reserved guest 'suspended' WHILE keeping
+      // v11_pair_claims.approved_employee_id locked so concurrent approve/reject cannot
+      // race with DO rollback, re-adopt/re-join the guest, or leak an active plan seat.
+      const fenced = await c.env.DB.prepare(
+        `UPDATE employees
+         SET status = 'suspended', updated_at = ?
+         WHERE org_id = ? AND id = ? AND is_guest = 1 AND status = 'active'
+           AND EXISTS (
+             SELECT 1 FROM v11_pair_claims
+             WHERE id = ? AND org_id = ? AND room_id = ? AND approved_employee_id = ?
+               AND status IN ('pending', 'expired') AND issued_at IS NULL
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM gateway_tokens
+             WHERE org_id = ? AND actor_type = 'employee' AND actor_id = ?
+           )`,
       )
-        .bind(claim.id, manager.orgId, manager.roomId, createdEmployeeId)
-        .first();
-      if (!reserved) return;
+        .bind(
+          new Date().toISOString(),
+          manager.orgId,
+          createdEmployeeId,
+          claim.id,
+          manager.orgId,
+          manager.roomId,
+          createdEmployeeId,
+          manager.orgId,
+          createdEmployeeId,
+        )
+        .run();
+      if ((fenced.meta.changes ?? 0) !== 1) return;
       const guest = {
         orgId: manager.orgId,
         roomId: manager.roomId,
         actorId: provisionActorId,
         employeeId: createdEmployeeId,
       };
-      if (joinStarted) {
-        const left = await roomStub.leavePairedGuest(guest);
-        if (left.decision !== "ALLOW" && left.reason !== "NOT_MEMBER") {
-          throw new Error("PAIR_LEAVE_FAILED");
-        }
+      const left = await roomStub.leavePairedGuest(guest);
+      if (left.decision !== "ALLOW" && left.reason !== "NOT_MEMBER") {
+        throw new Error("PAIR_LEAVE_FAILED");
       }
-      if (adoptionStarted) {
-        const removed = await orgStub.removePairedGuest(guest);
-        if (removed.decision !== "ALLOW") throw new Error("PAIR_REMOVE_FAILED");
-      }
+      const removed = await orgStub.removePairedGuest(guest);
+      if (removed.decision !== "ALLOW") throw new Error("PAIR_REMOVE_FAILED");
+      // Step 2: Atomically purge suspended guest rows and release the claim reservation.
+      const suspendedGuestGuard = `AND EXISTS (
+        SELECT 1 FROM employees e
+        WHERE e.org_id = ? AND e.id = ? AND e.is_guest = 1 AND e.status = 'suspended'
+      ) AND NOT EXISTS (
+        SELECT 1 FROM gateway_tokens
+        WHERE org_id = ? AND actor_type = 'employee' AND actor_id = ?
+      )`;
       await c.env.DB.batch([
-        c.env.DB.prepare("DELETE FROM room_memberships WHERE org_id = ? AND employee_id = ?").bind(
+        c.env.DB.prepare(
+          `DELETE FROM room_memberships WHERE org_id = ? AND employee_id = ? ${suspendedGuestGuard}`,
+        ).bind(
           manager.orgId,
           createdEmployeeId,
-        ),
-        c.env.DB.prepare("DELETE FROM employee_roles WHERE org_id = ? AND employee_id = ?").bind(
           manager.orgId,
           createdEmployeeId,
-        ),
-        c.env.DB.prepare("DELETE FROM employees WHERE org_id = ? AND id = ?").bind(
           manager.orgId,
           createdEmployeeId,
         ),
         c.env.DB.prepare(
-          `UPDATE v11_pair_claims SET approved_employee_id = NULL
-           WHERE id = ? AND org_id = ? AND room_id = ? AND approved_employee_id = ? AND issued_at IS NULL`,
-        ).bind(claim.id, manager.orgId, manager.roomId, createdEmployeeId),
+          `DELETE FROM employee_roles WHERE org_id = ? AND employee_id = ? ${suspendedGuestGuard}`,
+        ).bind(
+          manager.orgId,
+          createdEmployeeId,
+          manager.orgId,
+          createdEmployeeId,
+          manager.orgId,
+          createdEmployeeId,
+        ),
+        c.env.DB.prepare(
+          `DELETE FROM employees
+           WHERE org_id = ? AND id = ? AND is_guest = 1 AND status = 'suspended'
+             AND NOT EXISTS (
+               SELECT 1 FROM gateway_tokens
+               WHERE org_id = ? AND actor_type = 'employee' AND actor_id = ?
+             )`,
+        ).bind(manager.orgId, createdEmployeeId, manager.orgId, createdEmployeeId),
+        c.env.DB.prepare(
+          `UPDATE v11_pair_claims
+           SET approved_employee_id = NULL
+           WHERE id = ? AND org_id = ? AND room_id = ? AND approved_employee_id = ?
+             AND status IN ('pending', 'expired') AND issued_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM employees WHERE org_id = ? AND id = ?
+             )`,
+        ).bind(
+          claim.id,
+          manager.orgId,
+          manager.roomId,
+          createdEmployeeId,
+          manager.orgId,
+          createdEmployeeId,
+        ),
       ]);
     };
 
@@ -1158,7 +1211,6 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         return jsonErr(c, 500, "INTERNAL", "Default employee role was not found.");
       }
 
-      adoptionStarted = true;
       const adopted = await orgStub.adoptPairedGuest({
         orgId: manager.orgId,
         actorId: provisionActorId,
@@ -1182,7 +1234,6 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
         return jsonErr(c, 403, "NO_SCOPE", "No requested scopes can be granted to this employee.");
       }
 
-      joinStarted = true;
       const joined = await roomStub.joinPairedGuest({
         orgId: manager.orgId,
         roomId: manager.roomId,
@@ -1312,8 +1363,17 @@ export function registerV11KnockPairRoutes(app: ApiApp): void {
 
     const res = await c.env.DB.prepare(
       `UPDATE v11_pair_claims
-       SET status = 'rejected', approved_by_user_id = ?
-       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending' AND approved_employee_id IS NULL`,
+       SET status = 'rejected', approved_by_user_id = ?, approved_employee_id = NULL
+       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending' AND issued_at IS NULL
+         AND (
+           approved_employee_id IS NULL
+           OR NOT EXISTS (
+             SELECT 1 FROM employees e
+             WHERE e.org_id = v11_pair_claims.org_id
+               AND e.id = v11_pair_claims.approved_employee_id
+               AND e.status = 'active'
+           )
+         )`,
     )
       .bind(manager.actorId, claimId, manager.orgId, manager.roomId)
       .run();

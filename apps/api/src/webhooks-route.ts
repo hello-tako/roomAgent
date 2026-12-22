@@ -1,4 +1,4 @@
-import { createId, isId } from "@ai-company/domain";
+import { createId, isId, isUltraFlagEnabled } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
@@ -534,7 +534,7 @@ export async function protectSigningSecret(env: Env, plaintext: string): Promise
       !Object.prototype.hasOwnProperty.call(rawEnv, "WEBHOOK_ENCRYPTION_KEY") &&
       !("WEBHOOK_ENCRYPTION_KEY" in rawEnv) &&
       !rawEnv.ENV &&
-      rawEnv.W1_SECURITY_HARDENING_ENABLED !== "1";
+      !isUltraFlagEnabled(rawEnv, "W1_SECURITY_HARDENING_ENABLED");
     if (!isUntouchedLegacyVitestHarness) {
       throw new WebhookKeyMissingError();
     }

@@ -9,6 +9,7 @@ import { RoomSearchBar } from "./RoomSearchBar";
 import { useRoomCopy } from "./room-i18n";
 import {
   QUICK_REACTION_EMOJIS,
+  computeLatestReadMarker,
   isApprovalEvent,
   isPendingApprovalEvent,
   registerOutsideDismiss,
@@ -127,8 +128,7 @@ export function RoomMessageList({
           ev.type === "message.delta",
       );
     }
-    if (filter === "approvals") return visible.filter(isApprovalEvent);
-    return visible;
+    return filter === "approvals" ? visible.filter(isApprovalEvent) : visible;
   }, [events, filter]);
 
   const { oldestSeq, latestSeq } = useMemo(() => {
@@ -181,15 +181,19 @@ export function RoomMessageList({
   }, [events, latestSeq, onReadToBottom]);
 
   const triggerLoadMore = () => {
-    if (!hasMore || loadingMore) return;
+    if (!hasMore || loadingMore || loadMorePendingRef.current) return;
+    loadMorePendingRef.current = true;
     const el = scrollRef.current;
     if (el && typeof el.scrollHeight === "number") {
       prevScrollHeightRef.current = el.scrollHeight;
-      loadMorePendingRef.current = true;
     }
-    void onLoadMore().finally(() => {
-      loadMorePendingRef.current = false;
-    });
+    void onLoadMore()
+      .catch(() => {
+        prevScrollHeightRef.current = null;
+      })
+      .finally(() => {
+        loadMorePendingRef.current = false;
+      });
   };
 
   const handleScroll = () => {
@@ -230,27 +234,10 @@ export function RoomMessageList({
 
   const clearOutsideHit = useCallback(() => setOutsideHit(null), []);
 
-  const latestReadMarker = useMemo(() => {
-    const others = readReceipts.filter((r) => r.user_id !== currentUserId && r.last_read_seq > 0);
-    if (others.length === 0 || events.length === 0) return null;
-    const maxRead = Math.max(...others.map((r) => r.last_read_seq));
-    let targetSeq: number | null = null;
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      const ev = events[i];
-      if (ev && ev.seq > 0 && ev.seq <= maxRead) {
-        targetSeq = ev.seq;
-        break;
-      }
-    }
-    if (targetSeq === null) return null;
-    const readers = others.filter((r) => r.last_read_seq >= targetSeq);
-    if (readers.length === 0) return null;
-    return {
-      seq: targetSeq,
-      count: readers.length,
-      names: readers.map((r) => r.display_name || memberNames.get(r.user_id) || r.user_id),
-    };
-  }, [currentUserId, events, memberNames, readReceipts]);
+  const latestReadMarker = useMemo(
+    () => computeLatestReadMarker(events, readReceipts, currentUserId, memberNames),
+    [currentUserId, events, memberNames, readReceipts],
+  );
 
   const typingLabel = useMemo(() => {
     if (typingActors.length === 0) return "";
@@ -261,25 +248,26 @@ export function RoomMessageList({
   }, [memberNames, t, typingActors]);
 
   const showPending = canModerate && pendingApprovals.length > 0 && filter !== "messages";
+  const maxWidthClass = operatorMode ? "max-w-5xl" : "max-w-3xl";
+
+  const tabs = [
+    { id: "all", label: t("filterAll"), testId: "filter-all" },
+    { id: "messages", label: t("filterMessages"), testId: "filter-messages" },
+    {
+      id: "approvals",
+      label:
+        totalApprovalsCount > 0
+          ? `${t("filterApprovals")} (${totalApprovalsCount})`
+          : t("filterApprovals"),
+      testId: "filter-approvals",
+    },
+  ] as const;
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-surface)]/80 px-3 py-1.5 sm:px-4">
         <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap">
-          {(
-            [
-              { id: "all", label: t("filterAll"), testId: "filter-all" },
-              { id: "messages", label: t("filterMessages"), testId: "filter-messages" },
-              {
-                id: "approvals",
-                label:
-                  totalApprovalsCount > 0
-                    ? `${t("filterApprovals")} (${totalApprovalsCount})`
-                    : t("filterApprovals"),
-                testId: "filter-approvals",
-              },
-            ] as const
-          ).map((tab) => (
+          {tabs.map((tab) => (
             <button
               key={tab.id}
               type="button"
@@ -351,7 +339,7 @@ export function RoomMessageList({
         data-testid="room-message-scroll"
         className="flex-1 overflow-y-auto px-3 py-4 sm:px-5"
       >
-        <div className={`mx-auto space-y-2.5 ${operatorMode ? "max-w-5xl" : "max-w-3xl"}`}>
+        <div className={`mx-auto space-y-2.5 ${maxWidthClass}`}>
           {hasMore && (
             <div className="flex justify-center pb-1">
               <button
@@ -568,8 +556,11 @@ export function RoomMessageList({
         </div>
       </div>
 
-      {unseenCount > 0 && (
-        <div className="pointer-events-none absolute right-0 bottom-8 left-0 z-10 flex justify-center">
+      <div
+        aria-live="polite"
+        className="pointer-events-none absolute right-0 bottom-8 left-0 z-10 flex justify-center"
+      >
+        {unseenCount > 0 && (
           <button
             type="button"
             data-testid="new-messages-pill"
@@ -583,15 +574,15 @@ export function RoomMessageList({
             </span>
             <ArrowDown className="h-3.5 w-3.5" />
           </button>
-        </div>
-      )}
+        )}
+      </div>
       {typingLabel && (
         <div
           data-testid="typing-indicator"
           aria-live="polite"
           className="px-4 pb-1 text-[11.5px] italic text-[var(--k-text-muted)]"
         >
-          <div className={`mx-auto ${operatorMode ? "max-w-5xl" : "max-w-3xl"}`}>{typingLabel}</div>
+          <div className={`mx-auto ${maxWidthClass}`}>{typingLabel}</div>
         </div>
       )}
     </div>

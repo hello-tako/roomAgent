@@ -23,8 +23,12 @@ function adapter(config: WakeDaemonConfig["agents"][number]["adapter"]): AgentRu
     return new LlmApiAdapter({
       provider: config.provider,
       model: config.model,
-      apiKey: process.env[config.api_key_env] ?? "",
+      apiKey: config.api_key_env ? (process.env[config.api_key_env] ?? "") : "",
+      baseUrl: config.base_url,
+      allowLoopbackHttp: config.allow_loopback_http,
+      extraHeaders: config.extra_headers,
       maxToolSteps: config.max_tool_steps,
+      maxMentions: config.max_mentions,
     });
   if (config.kind === "cli_process")
     return new CliProcessAdapter({

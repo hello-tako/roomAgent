@@ -1,4 +1,4 @@
-import { createId, isId, sameSecret, sha256Hex } from "@ai-company/domain";
+import { createId, isId, isUltraFlagEnabled, sameSecret, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { generateGatewayToken, isGatewayBearerToken, randomHex } from "./gateway-auth";
 import {
@@ -338,9 +338,9 @@ async function clearTotpUserFailures(db: D1Database, userId: string): Promise<vo
 
 export { extractCookieSessionToken, verifyDoubleSubmitCsrf };
 
-/** Returns true only when W1_SECURITY_HARDENING_ENABLED is set to "1". */
+/** Returns true when W1_SECURITY_HARDENING_ENABLED (or its parent release bundle) is enabled. */
 export function isW1SecurityHardeningEnabled(env: Env): boolean {
-  return (env as unknown as Record<string, unknown>).W1_SECURITY_HARDENING_ENABLED === "1";
+  return isUltraFlagEnabled(env, "W1_SECURITY_HARDENING_ENABLED");
 }
 
 /** Encodes raw bytes into RFC 4648 uppercase Base32 without padding. */

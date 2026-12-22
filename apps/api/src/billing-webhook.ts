@@ -1,4 +1,10 @@
-import { PLANS, flagOn, isId, sha256Hex, type BillingInterval } from "@ai-company/domain";
+import {
+  PLANS,
+  isId,
+  isUltraFlagEnabled,
+  sha256Hex,
+  type BillingInterval,
+} from "@ai-company/domain";
 import type { Context } from "hono";
 import { TEAM_MAX_SEATS, TEAM_MIN_SEATS } from "./billing-plans";
 import {
@@ -599,7 +605,7 @@ export async function handleDodoWebhook(
   const requestId = c.get("requestId") ?? `req_${randomHex(8)}`;
   const e = c.env as BillingEnv;
 
-  if (options.requireBillingEnabled !== false && !flagOn(e.BILLING_ENABLED)) {
+  if (options.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return c.json(billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."), 503);
   }
 

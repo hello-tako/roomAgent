@@ -927,7 +927,7 @@ async function createEmployee(c: Ctx): Promise<Response> {
       }
     } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
       return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
-    } else if ((c.env as unknown as { BILLING_ENABLED?: unknown }).BILLING_ENABLED === "1") {
+    } else if (isUltraFlagEnabled(c.env, "BILLING_ENABLED")) {
       const agentLimit = await assertAgentSeatAvailable(c.env, actor.orgId);
       if (agentLimit) {
         c.header("cache-control", "no-store");

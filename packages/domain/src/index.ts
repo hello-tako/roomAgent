@@ -13,6 +13,15 @@ export { createId, isId, type IdPrefix } from "./ids";
 export { randomSecret, sameSecret, sha256Hex } from "./secret";
 export { assertExternalRef, assertName, assertRoleCode } from "./validation";
 export {
+  LEGACY_FLAG_TO_RELEASE_BUNDLE,
+  PRODUCT_RELEASE_FLAGS,
+  PRODUCT_RELEASE_FLAG_GROUPS,
+  ULTRA_FLAGS,
+  isUltraFlagEnabled,
+  type ProductReleaseFlagName,
+  type UltraFlagName,
+} from "./flags";
+export {
   flagOn,
   isV7GatewayEnabled,
   ADAPTER_TYPES,

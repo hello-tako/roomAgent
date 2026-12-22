@@ -11,6 +11,12 @@ type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
 
 const THREAD_ID_RE = /^thr_[0-9a-f]{32}$/;
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,80}$/;
+
+function resolveIdempotencyKey(raw: string | undefined, prefix: string): string {
+  const trimmed = raw?.trim();
+  return trimmed && IDEMPOTENCY_KEY_RE.test(trimmed) ? trimmed : `${prefix}_${randomHex(12)}`;
+}
 const TASK_MENTION_RE = /\btask_[0-9a-f]{32}\b/g;
 const VISIBLE_THREADS = `SELECT * FROM w3_message_threads t
   WHERE t.org_id = ? AND t.room_id = ?
@@ -370,6 +376,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
     };
 
     if (actor.actorType === "employee") {
+      const threadIdemKey = resolveIdempotencyKey(c.req.header("x-idempotency-key"), "w3_thread");
       const moderation = await moderateEmployeeMessageIfNeeded(c.env, {
         orgId: actor.orgId,
         roomId: actor.roomId,
@@ -378,8 +385,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
         threadId,
         metadata: {
           source: "w3_thread_create",
-          idempotency_key:
-            c.req.header("x-idempotency-key")?.trim() || `w3_thread_${randomHex(12)}`,
+          idempotency_key: threadIdemKey,
           thread_title: title,
           title_only: initialBody === null,
           root_event_seq: rootEventSeq,
@@ -618,8 +624,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
     }
 
     if (actor.actorType === "employee") {
-      const idempotencyKey =
-        c.req.header("x-idempotency-key")?.trim() || `w3_reply_${randomHex(12)}`;
+      const idempotencyKey = resolveIdempotencyKey(c.req.header("x-idempotency-key"), "w3_reply");
       const moderation = await moderateEmployeeMessageIfNeeded(c.env, {
         orgId: actor.orgId,
         roomId: actor.roomId,
@@ -732,11 +737,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
         assigneeId = spec.assignee_id;
       }
 
-      const rawIdemKey = c.req.header("x-idempotency-key");
-      const idempotencyKey =
-        rawIdemKey && /^[A-Za-z0-9_-]{8,80}$/.test(rawIdemKey)
-          ? rawIdemKey
-          : `w3_thr_${randomHex(12)}`;
+      const idempotencyKey = resolveIdempotencyKey(c.req.header("x-idempotency-key"), "w3_thr");
 
       const taskStub = c.env.TASK.getByName(`tasks:${actor.orgId}`);
       const created = await taskStub.execute({

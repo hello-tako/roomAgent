@@ -1,4 +1,4 @@
-import { isId, sameSecret, sha256Hex } from "@ai-company/domain";
+import { isId, isUltraFlagEnabled, sameSecret, sha256Hex } from "@ai-company/domain";
 import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
 import { configuredOrigin } from "./http-guard";
 import {
@@ -353,7 +353,7 @@ async function resolveHumanCookieSessionInternal(
   orgId: string,
   cookieCtx?: HttpCookieContext,
 ): Promise<ResolvedHttpPrincipalDetails> {
-  if ((env as unknown as Record<string, unknown>).W1_SECURITY_HARDENING_ENABLED !== "1") {
+  if (!isUltraFlagEnabled(env, "W1_SECURITY_HARDENING_ENABLED")) {
     return {
       decision: "DENY",
       reason: "SESSION_INVALID",

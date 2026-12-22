@@ -1234,7 +1234,7 @@ export async function authenticateBillingActor(
 
 /** `GET /billing/plans` derived directly from `packages/domain/src/plans.ts`. */
 export function buildPublicPlansResponse(e: BillingEnv): Record<string, unknown> {
-  const billing = flagOn(e.BILLING_ENABLED);
+  const billing = isUltraFlagEnabled(e, "BILLING_ENABLED");
   const pricing = flagOn(e.PRICING_PUBLIC);
 
   const plans = PLAN_CODES.map((code) => {
@@ -1418,7 +1418,7 @@ export async function getOrgBillingSummary(
   return {
     status: 200,
     body: {
-      billing_enabled: flagOn(e.BILLING_ENABLED),
+      billing_enabled: isUltraFlagEnabled(e, "BILLING_ENABLED"),
       can_manage: canManage,
       is_owner: actor.isOwner,
       status: rawStatus,
@@ -1534,7 +1534,7 @@ export async function createCheckoutSession(
   input: CreateCheckoutInput,
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
-  if (input.requireBillingEnabled !== false && !flagOn(e.BILLING_ENABLED)) {
+  if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
       body: billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),
@@ -1903,7 +1903,7 @@ export async function changeSubscriptionPlan(
   input: ChangePlanInput,
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
-  if (input.requireBillingEnabled !== false && !flagOn(e.BILLING_ENABLED)) {
+  if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
       body: billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),
@@ -2213,7 +2213,7 @@ export async function updateSubscriptionSeats(
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
-  if (input.requireBillingEnabled !== false && !flagOn(e.BILLING_ENABLED)) {
+  if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
       body: billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),
@@ -2385,7 +2385,7 @@ export async function cancelSubscription(
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
-  if (input.requireBillingEnabled !== false && !flagOn(e.BILLING_ENABLED)) {
+  if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
       body: billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),
@@ -2501,7 +2501,7 @@ export async function reactivateSubscription(
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
-  if (input.requireBillingEnabled !== false && !flagOn(e.BILLING_ENABLED)) {
+  if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
       body: billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),
@@ -2685,7 +2685,7 @@ export async function refundSubscription(
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
-  if (input.requireBillingEnabled !== false && !flagOn(e.BILLING_ENABLED)) {
+  if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
       body: billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),
@@ -3122,7 +3122,7 @@ export async function createPortalSession(
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
-  if (input.requireBillingEnabled !== false && !flagOn(e.BILLING_ENABLED)) {
+  if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
       body: billingErrorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),

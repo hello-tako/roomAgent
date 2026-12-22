@@ -391,3 +391,30 @@ export function applyReactionDelta(
   else next.set(seq, list);
   return next;
 }
+
+export function computeLatestReadMarker(
+  events: readonly { seq: number }[],
+  readReceipts: readonly { user_id: string; last_read_seq: number; display_name?: string | null }[],
+  currentUserId: string,
+  memberNames: Map<string, string>,
+): { seq: number; count: number; names: string[] } | null {
+  const others = readReceipts.filter((r) => r.user_id !== currentUserId && r.last_read_seq > 0);
+  if (others.length === 0 || events.length === 0) return null;
+  const maxRead = Math.max(...others.map((r) => r.last_read_seq));
+  let targetSeq: number | null = null;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev && ev.seq > 0 && ev.seq <= maxRead) {
+      targetSeq = ev.seq;
+      break;
+    }
+  }
+  if (targetSeq === null) return null;
+  const readers = others.filter((r) => r.last_read_seq >= targetSeq);
+  if (readers.length === 0) return null;
+  return {
+    seq: targetSeq,
+    count: readers.length,
+    names: readers.map((r) => r.display_name || memberNames.get(r.user_id) || r.user_id),
+  };
+}

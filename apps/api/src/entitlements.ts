@@ -22,6 +22,7 @@ import {
   type PlanLimits,
   type Tier,
 } from "./billing-plans";
+import { isUltraFlagEnabled } from "./ultra-flags";
 
 export type EntitlementStatus = "free" | "trialing" | "active" | "grace";
 
@@ -102,6 +103,7 @@ type Db = {
   DB: D1Database;
   BILLING_ENABLED?: string;
   W7_ENTITLEMENTS_V2_ENABLED?: string;
+  COMMERCIAL_BILLING_ENABLED?: string;
   BILLING_OVERAGE_ENABLED?: string;
 };
 
@@ -114,8 +116,14 @@ const DAY_MS = 86_400_000;
 
 export function enforcementEnabled(env: unknown): boolean {
   if (!env || typeof env !== "object") return false;
-  const e = env as { BILLING_ENABLED?: unknown; W7_ENTITLEMENTS_V2_ENABLED?: unknown };
-  return flagOn(e.BILLING_ENABLED) || flagOn(e.W7_ENTITLEMENTS_V2_ENABLED);
+  const e = env as {
+    BILLING_ENABLED?: unknown;
+    W7_ENTITLEMENTS_V2_ENABLED?: unknown;
+    COMMERCIAL_BILLING_ENABLED?: unknown;
+  };
+  if (flagOn(e.BILLING_ENABLED) || flagOn(e.W7_ENTITLEMENTS_V2_ENABLED)) return true;
+  if (e.BILLING_ENABLED !== undefined || e.W7_ENTITLEMENTS_V2_ENABLED !== undefined) return false;
+  return isUltraFlagEnabled(e, "W7_ENTITLEMENTS_V2_ENABLED");
 }
 
 const TIER_RANK: Record<Tier, number> = { free: 0, pro: 1, team: 2 };

@@ -8,6 +8,30 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 2. **Quản lý bằng config + git:** Luôn cấu hình biến qua `apps/api/wrangler.kumiro*.jsonc` hoặc env build Vite, không bật/tắt thủ công trên Cloudflare Dashboard vì lần deploy kế tiếp sẽ ghi đè.
 3. **Không sửa `apps/api/wrangler.jsonc`:** File cũ bị khóa; chỉ cấu hình `apps/api/wrangler.kumiro.jsonc` hoặc `apps/api/wrangler.kumiro.staging.jsonc`.
 
+## 10 Product Release Flags chuẩn (V14-004 — Lớp gom nhóm tương thích ngược)
+
+Thay vì phải bật thủ công 78 flag rời rạc, `apps/api/src/ultra-flags.ts` cung cấp **10 Product Release Flags** chuẩn. Tất cả mặc định `"0"` trên production.
+
+**Quy tắc ưu tiên fail-closed:**
+
+- Nếu flag con được đặt rõ `"1"` -> luôn **BẬT**.
+- Nếu flag con được đặt rõ `"0"` -> luôn **TẮT** (ghi đè ngay cả khi Product Release Flag cha đang `"1"`).
+- Nếu flag con không được đặt (`undefined`) -> kế thừa từ Product Release Flag cha.
+- 4 cờ thương mại/pháp lý nhạy cảm (`BILLING_OVERAGE_ENABLED`, `BILLING_EXTENDED_PLANS_ENABLED`, `DATA_RESIDENCY_ENABLED`, `MARKETPLACE_REVSHARE_ENABLED`) **không thuộc bất kỳ nhóm nào** và luôn phải bật tường minh.
+
+| Product Release Flag                | Mặc định Prod | Staging | Nhóm tính năng & flag kế thừa                                                                                                                                                                                                                                                                             |
+| ----------------------------------- | ------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CORE_GATEWAY_ENABLED`              | `"0"`         | `"1"`   | Nền V7 Gateway + W1 Security/Rate-limit/Audit/Privacy/Observability + W2 Directory/MCP/Memory/Risky Approvals + W3 Collab/Artifacts/Threads + W6 Console/Onboarding/Landing + W8 Docs/Status + V9 Edge Perf/Streaming/One-Click/Glass-Box/Firewall                                                        |
+| `COMMERCIAL_BILLING_ENABLED`        | `"0"`         | `"1"`   | `BILLING_ENABLED` + W7 Metering/Dodo Lifecycle/Entitlements V2/Team RBAC V2/Admin Ops/Privacy Analytics/Referrals + W8 System Emails (`mail.kumiro.dev`)                                                                                                                                                  |
+| `PERSONAL_AGENTS_PROTOCOL_ENABLED`  | `"0"`         | `"1"`   | `V11_MCP_2_CIMD_ENABLED`, `V11_KNOCK_PAIR_ENABLED`, `W5_PUBLIC_API_SDK_ENABLED`, `V10_PROTOCOL_MESH_ENABLED`                                                                                                                                                                                              |
+| `AUTONOMOUS_NERVOUS_SYSTEM_ENABLED` | `"0"`         | `"1"`   | `V14_WAKE_OUTBOX_ENABLED`, `V14_AGENT_OS_ENABLED`, `V14_AMBIENT_CLASSIFIER_ENABLED`, `V14_LIVING_MEMORY_ENABLED`, `V10_KNOWLEDGE_GRAPH_V2_ENABLED`                                                                                                                                                        |
+| `CLOUD_AUTOPILOT_RUNNER_ENABLED`    | `"0"`         | `"1"`   | `V9_STARTER_AGENT_ENABLED`, `V11_HOSTED_RUNNER_V2_ENABLED`, `W2_COST_GUARD_ENABLED`, `V9_FINOPS_ROUTER_KMS_V2_ENABLED`, `V14_AGENT_TURN_WORKFLOW_ENABLED`                                                                                                                                                 |
+| `EMAIL_TO_ROOM_ENABLED`             | `"0"`         | `"1"`   | `V11_EMAIL_ROOM_BRIDGE_ENABLED` (`rooms.kumiro.dev` 2 chiều)                                                                                                                                                                                                                                              |
+| `CLOUD_SANDBOX_AND_SEARCH_ENABLED`  | `"0"`         | `"1"`   | `W2_CF_SANDBOX_ENABLED`, `V9_CLOUD_WORKTREES_ENABLED`, `W3_SHARE_EXPORT_ENABLED`, `W4_RESEARCH_CITATIONS_ENABLED`, `V14_WEB_TOOLS_ENABLED`                                                                                                                                                                |
+| `MISSIONS_AND_SWARM_ENABLED`        | `"0"`         | `"1"`   | `V14_MISSIONS_ENABLED`, `W2_DAG_PLANNER_ENABLED`, `W2_SCHEDULES_ENABLED`, `W4_PACKS_*` / `W4_GALLERY_*` / `W4_CUSTOM_PACKS_*`, `V10_SWARM_ORCHESTRATOR_ENABLED`, `V10_TIME_TRAVEL_BRANCHING_ENABLED`, `V9_OTEL_EVAL_GATE_ENABLED`, `V9_PUBLIC_REPLAY_PLG_ENABLED`                                         |
+| `OMNICHANNEL_BRIDGES_ENABLED`       | `"0"`         | `"1"`   | `W5_CHAT_CONNECTORS_ENABLED`, `W5_TOOL_CONNECTORS_ENABLED`, `W6_PWA_PUSH_ENABLED`, `V9_ECOSYSTEM_2WAY_ENABLED`                                                                                                                                                                                            |
+| `ENTERPRISE_SUITE_ENABLED`          | `"0"`         | `"0"`   | Đóng băng các tính năng enterprise nặng (`W7_ENTERPRISE_ENABLED`, `W4_COMMERCE_APPROVAL_GATE_ENABLED`, `W5_MARKETPLACE_ENABLED`, `V9_WEBAUTHN_STEPUP_ENABLED`, `V9_ABAC_SIMULATOR_ENABLED`, `V9_DPOP_MERKLE_ADMIN2_ENABLED`, `V10_LIVE_DOMAIN_WORKFLOWS_ENABLED`, `V10_COMPLIANCE_SIEM_WATCHDOG_ENABLED`) |
+
 ## Flag hiện có (V6–V8)
 
 | Flag                         | Phạm vi              | Mặc định Prod                | Mô tả                                                                                                                                              |

@@ -2,30 +2,119 @@ import { readFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { z } from "zod";
+import { isLoopbackHostname, validateLlmBaseUrl } from "./ssrf.js";
 
-const adapterSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("llm_api"),
-    provider: z.enum(["openai", "gemini", "anthropic"]),
-    model: z.string().min(1),
-    api_key_env: z.string().min(1),
-    max_tool_steps: z.number().int().min(1).max(64).default(12),
-  }),
-  z.object({
-    kind: z.literal("cli_process"),
-    command: z.enum(["codex", "claude", "gemini"]),
-    args: z.array(z.string()).default([]),
-    repo_root: z.string().min(1),
-    worktree_dir: z.string().min(1),
-    timeout_ms: z.number().int().positive().default(300_000),
-  }),
-  z.object({
-    kind: z.literal("webhook"),
-    url_env: z.string().min(1),
-    signing_secret_env: z.string().min(1),
-    timeout_ms: z.number().int().positive().default(30_000),
-  }),
+export const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+export const RESERVED_LLM_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "x-api-key",
+  "x-goog-api-key",
+  "anthropic-version",
+  "host",
+  "content-type",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "upgrade",
+  "te",
+  "cookie",
+  "session",
+  "bearer",
+  "x-employee-id",
 ]);
+
+const llmApiAdapterSchema = z
+  .object({
+    kind: z.literal("llm_api"),
+    provider: z.enum(["openai", "openai_compatible", "gemini", "anthropic"]),
+    model: z.string().min(1),
+    api_key_env: z.string().min(1).optional(),
+    base_url: z.string().url().optional(),
+    allow_loopback_http: z.boolean().default(false),
+    extra_headers: z.record(z.string()).optional(),
+    max_tool_steps: z.number().int().min(1).max(64).default(12),
+    max_mentions: z.number().int().min(1).max(10).default(5),
+  })
+  .strict();
+
+const adapterSchema = z
+  .discriminatedUnion("kind", [
+    llmApiAdapterSchema,
+    z.object({
+      kind: z.literal("cli_process"),
+      command: z.enum(["codex", "claude", "gemini"]),
+      args: z.array(z.string()).default([]),
+      repo_root: z.string().min(1),
+      worktree_dir: z.string().min(1),
+      timeout_ms: z.number().int().positive().default(300_000),
+    }),
+    z.object({
+      kind: z.literal("webhook"),
+      url_env: z.string().min(1),
+      signing_secret_env: z.string().min(1),
+      timeout_ms: z.number().int().positive().default(30_000),
+    }),
+  ])
+  .superRefine((val, ctx) => {
+    if (val.kind !== "llm_api") return;
+    if (val.provider === "openai_compatible" && !val.base_url) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["base_url"],
+        message: "base_url is required when provider is openai_compatible",
+      });
+    }
+    if ((val.provider === "gemini" || val.provider === "anthropic") && val.base_url) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["base_url"],
+        message: "base_url is only supported for openai and openai_compatible providers",
+      });
+    }
+    let validatedBaseUrl: URL | null = null;
+    if (val.base_url) {
+      try {
+        validatedBaseUrl = validateLlmBaseUrl(val.base_url, val.allow_loopback_http);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["base_url"],
+          message: "base_url failed SSRF/URL validation",
+        });
+      }
+    }
+    const canOmitApiKey =
+      val.allow_loopback_http &&
+      validatedBaseUrl !== null &&
+      isLoopbackHostname(validatedBaseUrl.hostname);
+    if (!val.api_key_env && !canOmitApiKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["api_key_env"],
+        message:
+          "api_key_env is required unless base_url is a loopback endpoint with allow_loopback_http",
+      });
+    }
+    if (val.extra_headers) {
+      for (const [key, value] of Object.entries(val.extra_headers)) {
+        if (!HEADER_NAME_RE.test(key) || RESERVED_LLM_HEADERS.has(key.toLowerCase())) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["extra_headers", key],
+            message: `Invalid or reserved header name: ${key}`,
+          });
+        }
+        if (/[\r\n\0]/.test(value)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["extra_headers", key],
+            message: "Header value must not contain CR, LF, or NUL characters",
+          });
+        }
+      }
+    }
+  });
 export const configSchema = z.object({
   mcp_url: z
     .string()

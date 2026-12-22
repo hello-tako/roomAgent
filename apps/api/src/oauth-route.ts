@@ -724,7 +724,7 @@ async function resolveActiveCookieSession(
     }
   | { ok: false; code: "MISSING" | "SESSION_INVALID" | "CSRF_INVALID" | "TOTP_REQUIRED" }
 > {
-  if ((c.env as unknown as Record<string, unknown>).W1_SECURITY_HARDENING_ENABLED !== "1") {
+  if (!isUltraFlagEnabled(c.env, "W1_SECURITY_HARDENING_ENABLED")) {
     return { ok: false, code: "SESSION_INVALID" };
   }
   const cookieHeader = c.req.header("cookie");

@@ -168,3 +168,10 @@
 - **Production package dry-run:** `api`, `landing`, `web`, `admin` all completed `wrangler deploy --dry-run` using `wrangler.kumiro.jsonc`. No upload, migration, Cloudflare mutation, secret change, or production flag change occurred. Built bundle gzip sizes were Landing `111,103/204,800 B` and Web `134,346/358,400 B`.
 - **Full monorepo `pnpm test`:** stopped after the API Miniflare run emitted runtime cancellation/network-disconnect errors and did not produce a clean summary. It is excluded from pass counts. The latest clean isolated API evidence remains `153/153` files and `954/954` tests from the prior refresh above.
 - **Gate F:** still unrun. Live Dodo, email, OAuth, Neo.FPT.ai, and real agent credentials remain owner-gated. No `VERIFIED_LIVE` or production-ready claim is made.
+
+### V14 Phase 0 — Unify & Stabilize (`v14/p0-unify-stabilize`) `2026-12-22`
+
+- **Scope (`V14-001`..`V14-005`):** Refactored `RoomMessageList.tsx` to `590` LOC (`<= 600`), serialized root `pnpm test` via `--workspace-concurrency=1`, consolidated 53 legacy flags into 10 canonical Product Release Flags (`packages/domain/src/flags.ts`) with fail-closed staging/preflight alignment, hardened `packages/wake-daemon` SSRF/header/mention-cap guards, and hardened Knock & Pair cleanup + thread idempotency.
+- **Full Monorepo `pnpm test` (`V14-002`):** **3/3 consecutive runs PASSED** (`33m58s`, `--retry=0`, `0` flakes): API `154/154` files (`960/960` tests), Node scripts `83/83`, Python SDK `9/9`, and all workspace packages PASS.
+- **Gate B/C/D/E:** `format`, `lint --max-warnings=0`, `typecheck`, `test:operator` (`379/379`), migrations (`33/33`), `d1_preflight.py` (`manifest`/`plan`/`config`), `secret-safety.mjs` (`0/1638`), `check-ui-hygiene.mjs --check-dist` (`0` violations), real Playwright + `@axe-core/playwright` (`16/16` pages, `0` violations, full Knock & Pair E2E), and independent Gate E Round 3 (**PASS**: `0 CRITICAL | 0 HIGH | 0 MEDIUM | 1 LOW`).
+- **Detailed V14 tracker:** see `docs/spec/v14/EXECUTION_LOG.md` (`5.2%` weighted, `AUTOMATED_REAL_LOCAL`; Gate F still unrun).

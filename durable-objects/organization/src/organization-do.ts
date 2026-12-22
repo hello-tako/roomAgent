@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  isUltraFlagEnabled,
   isV7GatewayEnabled,
   DomainError,
   createId,
@@ -302,7 +303,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (
       actorType === "human" &&
       actorId !== snap.ownerHumanId &&
-      this.env.W7_TEAM_RBAC_V2_ENABLED === "1"
+      isUltraFlagEnabled(this.env, "W7_TEAM_RBAC_V2_ENABLED")
     ) {
       let w7Row: { role: string; room_scope_json: string } | null;
       try {
@@ -1637,7 +1638,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         return () => {};
       });
     });
-    return allow(applied ? applied.version : this.policyVersion());
+    if (applied) {
+      await this.project(applied, [this.policyProjection(command.orgId, applied.version)]);
+      return allow(applied.version);
+    }
+    return allow(this.policyVersion());
   }
 
   private async verifyPairedGuestCaller(
@@ -1685,7 +1690,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (blocked) {
       return { ok: false, decision: deny("SECURITY_BLOCK", this.policyVersion()) };
     }
-    if (actorId !== snap.ownerHumanId && this.env.W7_TEAM_RBAC_V2_ENABLED === "1") {
+    if (actorId !== snap.ownerHumanId && isUltraFlagEnabled(this.env, "W7_TEAM_RBAC_V2_ENABLED")) {
       try {
         const w7Row = await this.env.DB.prepare(
           `SELECT role FROM w7_org_role_bindings
@@ -1784,8 +1789,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (!verified.ok) {
       return verified.decision;
     }
-    if (!verified.empStatus) {
-      return deny("TENANT_BOUNDARY", this.policyVersion());
+    if (verified.empStatus !== "active") {
+      return deny(
+        verified.empStatus === "suspended" ? "SUSPENDED_AGENT_DENY" : "TENANT_BOUNDARY",
+        this.policyVersion(),
+      );
     }
     const empStatus = verified.empStatus;
     let missing = false;
@@ -1905,7 +1913,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         return () => {};
       });
     });
-    return allow(applied ? applied.version : this.policyVersion());
+    if (applied) {
+      await this.project(applied, [this.policyProjection(command.orgId, applied.version)]);
+      return allow(applied.version);
+    }
+    return allow(this.policyVersion());
   }
 
   // A role created after hydration is invisible until its D1 row is copied into authority sqlite.

@@ -5,6 +5,7 @@ import {
   redactSecrets,
   createId,
   isId,
+  isUltraFlagEnabled,
   resolveRoomMentions,
   sha256Hex,
   type TaskCommandName,
@@ -928,7 +929,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     ) {
       return deny("NO_PERMISSION", this.seq());
     }
-    if (!isOwner && this.env.W7_TEAM_RBAC_V2_ENABLED === "1") {
+    if (!isOwner && isUltraFlagEnabled(this.env, "W7_TEAM_RBAC_V2_ENABLED")) {
       try {
         const w7Row = await this.env.DB.prepare(
           `SELECT role FROM w7_org_role_bindings
@@ -1836,7 +1837,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
         ("actorType" in command && command.actorType === "human") ||
         ("platform" in command && command.allowAgentTrigger === true);
       const expandAll =
-        allowBroadcast && this.env.V11_KNOCK_PAIR_ENABLED === "1" && recipients.includes("@all");
+        allowBroadcast &&
+        isUltraFlagEnabled(this.env, "V11_KNOCK_PAIR_ENABLED") &&
+        recipients.includes("@all");
       const expandHere = allowBroadcast && recipients.includes("@here");
       if (!expandAll && !expandHere) {
         targets = direct;
@@ -2033,8 +2036,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
           },
         );
       } else if (
-        this.env.V11_MCP_2_CIMD_ENABLED === "1" ||
-        this.env.V11_KNOCK_PAIR_ENABLED === "1"
+        isUltraFlagEnabled(this.env, "V11_MCP_2_CIMD_ENABLED") ||
+        isUltraFlagEnabled(this.env, "V11_KNOCK_PAIR_ENABLED")
       ) {
         await this.enqueueAgentWakes(
           command.orgId,
@@ -2166,8 +2169,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
           },
         );
       } else if (
-        this.env.V11_MCP_2_CIMD_ENABLED === "1" ||
-        this.env.V11_KNOCK_PAIR_ENABLED === "1"
+        isUltraFlagEnabled(this.env, "V11_MCP_2_CIMD_ENABLED") ||
+        isUltraFlagEnabled(this.env, "V11_KNOCK_PAIR_ENABLED")
       ) {
         const wakeTargets = allowTrigger && mentionsJson !== null ? targets : [];
         await this.enqueueAgentWakes(
@@ -2759,7 +2762,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   private isV7Enabled(): boolean {
-    return this.env.V7_GATEWAY_ENABLED === "1" || this.env.V7_GATEWAY_ENABLED === "true";
+    return isUltraFlagEnabled(this.env, "V7_GATEWAY_ENABLED");
   }
 
   private async loadParticipantModes(
@@ -4037,7 +4040,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         duplicate: true,
       };
     }
-    if ((this.env as { V9_STREAMING_ENABLED?: string }).V9_STREAMING_ENABLED === "1") {
+    if (isUltraFlagEnabled(this.env, "V9_STREAMING_ENABLED")) {
       this.broadcast(applied.envelope);
       await this.project(input.orgId, input.roomId, applied);
     } else {
@@ -4829,7 +4832,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         });
       }
     });
-    if ((this.env as { V9_STREAMING_ENABLED?: string }).V9_STREAMING_ENABLED === "1") {
+    if (isUltraFlagEnabled(this.env, "V9_STREAMING_ENABLED")) {
       this.broadcastRaw({
         v: 1,
         type: "deliveries.batch_created",
@@ -4877,11 +4880,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
       mcpEventData?: RoomData;
     },
   ): Promise<void> {
-    const v7Enabled = this.env.V7_GATEWAY_ENABLED === "1" || this.env.V7_GATEWAY_ENABLED === "true";
+    const v7Enabled = this.isV7Enabled();
     const mcpEventsEnabled =
       v7Enabled ||
-      this.env.V11_MCP_2_CIMD_ENABLED === "1" ||
-      this.env.V11_KNOCK_PAIR_ENABLED === "1";
+      isUltraFlagEnabled(this.env, "V11_MCP_2_CIMD_ENABLED") ||
+      isUltraFlagEnabled(this.env, "V11_KNOCK_PAIR_ENABLED");
     if (!this.env.AGENT_DELIVERY || (!v7Enabled && !mcpEventsEnabled)) {
       return;
     }
@@ -5644,7 +5647,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const userIds = [...distinctUsers];
     const memberships = new Map<string, { role: string; status: string }>();
     const roomManagers = new Set<string>();
-    const w7Enabled = this.env.W7_TEAM_RBAC_V2_ENABLED === "1";
+    const w7Enabled = isUltraFlagEnabled(this.env, "W7_TEAM_RBAC_V2_ENABLED");
     const w7Roles = new Map<string, string>();
     const chunkSize = 80;
 

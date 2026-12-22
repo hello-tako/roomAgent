@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   createId,
   isId,
+  isUltraFlagEnabled,
   isV7GatewayEnabled,
   randomSecret,
   sameSecret,
@@ -2169,7 +2170,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
   }
 
   private isV9EdgePerfEnabled(): boolean {
-    return this.env.V9_EDGE_PERF_ENABLED === "1";
+    return isUltraFlagEnabled(this.env, "V9_EDGE_PERF_ENABLED");
   }
 
   private async refreshAlarm(closingSocket?: WebSocket | Set<WebSocket>): Promise<void> {

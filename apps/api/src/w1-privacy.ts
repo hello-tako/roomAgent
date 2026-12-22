@@ -1,4 +1,4 @@
-import { flagOn, isId, redactSecrets, sha256Hex } from "@ai-company/domain";
+import { isId, isUltraFlagEnabled, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import {
   cancelDodoSubscriptionImmediate,
@@ -60,7 +60,7 @@ export type OrgDeletionExecutionResult =
 
 /** Returns true only when W1_PRIVACY_LIFECYCLE_ENABLED is set to "1". */
 export function isW1PrivacyLifecycleEnabled(env: Env): boolean {
-  return (env as unknown as Record<string, unknown>).W1_PRIVACY_LIFECYCLE_ENABLED === "1";
+  return isUltraFlagEnabled(env, "W1_PRIVACY_LIFECYCLE_ENABLED");
 }
 
 /** Returns true if a scheduled deletion timestamp is valid and at or past nowMs. */
@@ -174,7 +174,7 @@ export async function executeOrgDeletion(
     .map((row) => row.dodo_subscription_id)
     .filter((subId) => isRealUpstreamDodoSubId(subId));
   const hasDodoApiKey = Boolean(env?.DODO_PAYMENTS_API_KEY?.trim());
-  const mustCancelUpstream = flagOn(env?.BILLING_ENABLED) || isDeployedEnv(env?.ENV);
+  const mustCancelUpstream = isUltraFlagEnabled(env, "BILLING_ENABLED") || isDeployedEnv(env?.ENV);
 
   if (realActiveSubIds.length > 0 && !hasDodoApiKey && mustCancelUpstream) {
     const placeholders = realActiveSubIds.map(() => "?").join(", ");

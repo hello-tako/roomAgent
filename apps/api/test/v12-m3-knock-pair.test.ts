@@ -1189,4 +1189,68 @@ describe("V11 Knock & Pair (PKCE S256)", () => {
     });
     expect(status31.status).toBe(429);
   });
+
+  it("handles concurrent approve race without deleting the winning guest employee or token", async () => {
+    const { org, room, ownerAuth } = await setupRoom("kp-approve-race");
+    const inv = (await (
+      await req(`/orgs/${org.id}/rooms/${room.id}/invites`, {
+        method: "POST",
+        headers: ownerAuth.headers,
+        body: "{}",
+      })
+    ).json()) as { code: string };
+    const pkce = await makePkcePair();
+    const claim = (await (
+      await req("/v1/pair/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          code: inv.code,
+          display_name: "Concurrent Approve Bot",
+          agent_kind: "personal",
+          code_challenge: pkce.challenge,
+        }),
+      })
+    ).json()) as { claim_id: string };
+
+    const [a1, a2] = await Promise.all([
+      req(`/orgs/${org.id}/rooms/${room.id}/pair-claims/${claim.claim_id}/approve`, {
+        method: "POST",
+        headers: ownerAuth.headers,
+        body: "{}",
+      }),
+      req(`/orgs/${org.id}/rooms/${room.id}/pair-claims/${claim.claim_id}/approve`, {
+        method: "POST",
+        headers: ownerAuth.headers,
+        body: "{}",
+      }),
+    ]);
+
+    const sorted = [a1, a2].sort((x, y) => x.status - y.status);
+    expect(sorted[0]!.status).toBe(200);
+    expect([404, 409]).toContain(sorted[1]!.status);
+    const approved = (await sorted[0]!.json()) as { employee_id: string };
+
+    // Winning employee, membership, and gateway token must remain intact.
+    const empRow = await env.DB.prepare(
+      `SELECT id, status FROM employees WHERE org_id = ? AND id = ?`,
+    )
+      .bind(org.id, approved.employee_id)
+      .first<{ id: string; status: string }>();
+    expect(empRow).toEqual({ id: approved.employee_id, status: "active" });
+
+    const memRow = await env.DB.prepare(
+      `SELECT status FROM room_memberships WHERE org_id = ? AND room_id = ? AND employee_id = ?`,
+    )
+      .bind(org.id, room.id, approved.employee_id)
+      .first<{ status: string }>();
+    expect(memRow?.status).toBe("active");
+
+    const tokRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM gateway_tokens WHERE org_id = ? AND actor_id = ?`,
+    )
+      .bind(org.id, approved.employee_id)
+      .first<{ n: number }>();
+    expect(tokRow?.n).toBe(1);
+  });
 });

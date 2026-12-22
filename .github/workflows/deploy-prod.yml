@@ -73,6 +73,7 @@ jobs:
         run: |
           node handoff/c1-a2/operator/secret-safety.mjs
           node handoff/c1-a2/operator/c1-runner.mjs --verify-bundle
+          node scripts/preflight-v7-prod.mjs --config apps/api/wrangler.kumiro.jsonc --print-required-secrets
           python3 scripts/d1_preflight.py manifest
           python3 scripts/d1_preflight.py config
           python3 scripts/test-migrations.py
@@ -105,6 +106,14 @@ jobs:
           pnpm --filter @ai-company/landing build
           pnpm --filter @ai-company/web build
           pnpm --filter @ai-company/admin build
+      - name: Verify required production Worker secrets before live deploy
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
+          CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_PROD_API_TOKEN }}"
+          CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          node scripts/preflight-v7-prod.mjs --config apps/api/wrangler.kumiro.jsonc --check-secrets-only --remote
       - name: Apply production D1 migrations before API deploy
         if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
         env:

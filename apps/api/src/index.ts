@@ -10,7 +10,7 @@ import {
   recordHealth,
 } from "./platform-control";
 import { sweepRecovery } from "./recovery";
-import { flagOn, sha256Hex, isId } from "@ai-company/domain";
+import { sha256Hex, isId } from "@ai-company/domain";
 import { Hono, type Context, type Next } from "hono";
 import { registerArtifactRoutes } from "./artifacts-route";
 import { registerGovernanceRoutes } from "./governance-route";
@@ -1528,7 +1528,7 @@ export default {
           error: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
         }),
       );
-    const billingEnabled = flagOn((env as { BILLING_ENABLED?: unknown }).BILLING_ENABLED);
+    const billingEnabled = isUltraFlagEnabled(env, "BILLING_ENABLED");
     const emailsEnabled = isUltraFlagEnabled(env, "W8_SYSTEM_EMAILS_ENABLED");
     if (billingEnabled && emailsEnabled) {
       ctx.waitUntil(

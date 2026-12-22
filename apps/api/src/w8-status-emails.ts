@@ -1,11 +1,4 @@
-import {
-  PLANS,
-  flagOn,
-  isId,
-  normalizePlanTier,
-  redactSecrets,
-  sha256Hex,
-} from "@ai-company/domain";
+import { PLANS, isId, normalizePlanTier, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import changelogEntriesJson from "../../../docs/changelog/entries.json";
 import {
@@ -33,6 +26,7 @@ import {
   type EmailProvider,
   type EmailTransport,
 } from "./email-transport";
+import { enforcementEnabled } from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
@@ -1428,10 +1422,7 @@ export async function sweepPlanHistoryRetention(
   pruned_search_index: number;
   pruned_reactions: number;
 }> {
-  if (
-    (!flagOn(env?.BILLING_ENABLED) && !isUltraFlagEnabled(env, "W7_ENTITLEMENTS_V2_ENABLED")) ||
-    !env?.DB
-  ) {
+  if (!enforcementEnabled(env) || !env?.DB) {
     return {
       pruned_outbox: 0,
       pruned_idempotency: 0,

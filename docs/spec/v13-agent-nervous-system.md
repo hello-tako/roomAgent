@@ -66,10 +66,10 @@ payloads at 1 MiB. Configure `webhook_server.secret_env` to enable it.
 The native backend path remains AgentDO stream delivery plus the existing
 `AGENT_DELIVERY` queue. MCP Streamable HTTP `events/subscribe` already provides
 the webhook path with callback challenge verification, encrypted secrets, DNS
-pinning, retries and active-membership checks. A RoomDO-owned coalescing outbox
-and public `wake_configure` / `breaker_reset` routes remain outside this commit.
-They require a separate rollout for DO-local batch state and a human-only
-breaker policy.
+pinning, retries and active-membership checks. `wake_configure` and the
+human-only `POST /ops/wake/breaker-reset` route are implemented on this branch;
+the RoomDO-owned coalescing outbox (`room_wake_outbox`) is deferred to the V14
+Phase 1 rollout for DO-local batch state.
 
 ## Independent audit delta
 

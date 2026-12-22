@@ -1273,7 +1273,7 @@ export function registerHumanMemberRoutes(app: App): void {
       );
     }
     if (rawCookieToken) {
-      if ((c.env as unknown as Record<string, unknown>).W1_SECURITY_HARDENING_ENABLED !== "1") {
+      if (!isUltraFlagEnabled(c.env, "W1_SECURITY_HARDENING_ENABLED")) {
         return c.json(
           {
             error: {
