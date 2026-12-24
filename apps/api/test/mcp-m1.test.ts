@@ -1085,7 +1085,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(truncData.truncated).toBe(true);
     expect(truncData.events.length).toBe(20);
     expect(String(truncData.hint ?? "")).toContain("room_context");
-  }, 15_000);
+  });
 
   it("interoperates end-to-end with the official @modelcontextprotocol/sdk StreamableHTTPClientTransport", async () => {
     const { org, employee, room } = await setupRoomWithEmployee("MCP SDK Client", "employee");
