@@ -18,7 +18,6 @@ import worker from "../src/index";
 import { callLlmWithTools } from "../src/llm-client";
 import {
   getUnifiedRoomBudgetSummary,
-  refundUnifiedBudget,
   reserveUnifiedBudget,
   settleUnifiedBudget,
 } from "../src/unified-budget";

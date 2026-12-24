@@ -395,7 +395,7 @@ async function runHttpDispatch({
     signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
-  let body = {};
+  let body;
   try {
     body = text ? JSON.parse(text) : {};
   } catch {

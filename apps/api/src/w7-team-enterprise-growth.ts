@@ -1,4 +1,4 @@
-import { createId, isId, sha256Hex } from "@ai-company/domain";
+import { isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono, MiddlewareHandler } from "hono";
 import { assertEntitlement, planLimitResponse } from "./entitlements";
 import { randomHex } from "./gateway-auth";
@@ -276,7 +276,9 @@ function canonicalScimPayload(value: unknown): string {
 }
 
 async function scimRecoveryIntentHash(intent: ScimRecoveryIntent): Promise<string> {
-  const { timestamp: _timestamp, ...stableIntent } = intent;
+  const stableIntent = Object.fromEntries(
+    Object.entries(intent).filter(([key]) => key !== "timestamp"),
+  );
   return sha256Hex(canonicalScimPayload(stableIntent));
 }
 

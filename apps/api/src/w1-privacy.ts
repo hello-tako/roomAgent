@@ -63,6 +63,7 @@ async function deleteRemainingOrgRows(db: D1Database, orgId: string): Promise<vo
     } catch (error) {
       throw new Error(
         `ORG_DELETION_SCHEMA_INTROSPECTION_FAILED:table_info:${row.name}:${String(error)}`,
+        { cause: error },
       );
     }
     if (!(columns.results ?? []).some((column) => column.name === "org_id")) continue;
@@ -72,6 +73,7 @@ async function deleteRemainingOrgRows(db: D1Database, orgId: string): Promise<vo
     } catch (error) {
       throw new Error(
         `ORG_DELETION_SCHEMA_INTROSPECTION_FAILED:foreign_key_list:${row.name}:${String(error)}`,
+        { cause: error },
       );
     }
     refs.push({ name: row.name, parents: (fks.results ?? []).map((fk) => fk.table) });
@@ -95,22 +97,11 @@ async function deleteRemainingOrgRows(db: D1Database, orgId: string): Promise<vo
     try {
       await db.prepare(`DELETE FROM ${table} WHERE org_id = ?`).bind(orgId).run();
     } catch (error) {
-      throw new Error(`ORG_DELETION_TABLE_CLEANUP_FAILED:${table}:${String(error)}`);
+      throw new Error(`ORG_DELETION_TABLE_CLEANUP_FAILED:${table}:${String(error)}`, {
+        cause: error,
+      });
     }
   }
-}
-
-async function markDeletionRetryPending(
-  db: D1Database,
-  orgId: string,
-  nowIso: string,
-): Promise<void> {
-  await db
-    .prepare(
-      `UPDATE organizations SET deletion_status = 'deletion_retry_pending', updated_at = ? WHERE id = ?`,
-    )
-    .bind(nowIso, orgId)
-    .run();
 }
 
 export async function cleanupOrgArtifacts(artifacts: R2Bucket, orgId: string): Promise<void> {

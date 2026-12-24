@@ -64,7 +64,7 @@ const CREDENTIAL_NAME_SUFFIX_RE =
   /^[A-Za-z_$][A-Za-z0-9_$-]*(?:token|secret|password|jwt|credential|authorization|api[_-]?key|private[_-]?key)$/i;
 const SCALAR_LITERAL_RE = /^\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^\s,;}\]]+)/;
 const TYPED_ASSIGNMENT_RE =
-  /^\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[\w$.,\s<>\[\]|&-]{0,128}>|\s*\[\])?(?:\s*(?:\||&)\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[\w$.,\s<>\[\]|&-]{0,128}>|\s*\[\])?){0,8}\s*=\s*/;
+  /^\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[\w$.,\s<>[\]|&-]{0,128}>|\s*\[\])?(?:\s*(?:\||&)\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[\w$.,\s<>[\]|&-]{0,128}>|\s*\[\])?){0,8}\s*=\s*/;
 const AUTHORIZATION_HEADER_RE =
   /["']?\bauthorization\b["']?\s*[:=]\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^\s,;}\]]+)/gi;
 const LITERAL_JWT_RE = /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{32,}\b/g;

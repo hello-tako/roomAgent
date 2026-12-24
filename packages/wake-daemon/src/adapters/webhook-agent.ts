@@ -15,7 +15,6 @@ export class WebhookAgentAdapter implements AgentRunnerAdapter {
   }
   async run({
     batch,
-    client,
     context,
   }: Parameters<AgentRunnerAdapter["run"]>[0]): Promise<{ tool_calls_count: number }> {
     const safeBatch = sanitizeWakeBatch(batch);

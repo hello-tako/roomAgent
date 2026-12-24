@@ -135,12 +135,12 @@ async function recoverPairJournal(journalPath: string): Promise<void> {
     journal = JSON.parse(await readFile(journalPath, "utf8")) as PairJournal;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw new Error("PAIR_JOURNAL_CORRUPTED");
+    throw new Error("PAIR_JOURNAL_CORRUPTED", { cause: err });
   }
   if (journal.version !== 1 || !journal.employee_id || !journal.credentials_path) {
     throw new Error("PAIR_JOURNAL_CORRUPTED");
   }
-  let configCommitted = false;
+  let configCommitted: boolean;
   try {
     const config = JSON.parse(await readFile(journal.config_path, "utf8")) as Record<
       string,
@@ -384,14 +384,14 @@ export async function pairAgentWithRoom(opts: PairAgentOptions): Promise<PairAge
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
-    let existing: Record<string, unknown> = {};
+    let existing: Record<string, unknown>;
     try {
       existing = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
       if (!existing || Array.isArray(existing) || typeof existing !== "object")
         throw new Error("PAIR_CONFIG_MALFORMED");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") existing = {};
-      else if (err instanceof SyntaxError) throw new Error("PAIR_CONFIG_MALFORMED");
+      else if (err instanceof SyntaxError) throw new Error("PAIR_CONFIG_MALFORMED", { cause: err });
       else throw err;
     }
     const journal: PairJournal = {

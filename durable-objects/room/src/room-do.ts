@@ -5456,29 +5456,28 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!this.env.AGENT_DELIVERY || (!v7Enabled && !mcpEventsEnabled)) {
       return false;
     }
-    try {
-      const wantBridges = v7Enabled && options?.includeBridges !== false && body.trim().length > 0;
-      const wantWakes = v7Enabled && options?.allowAgentWakes !== false && targets.length > 0;
-      const wantMcpEvents =
-        mcpEventsEnabled &&
-        options?.allowAgentWakes !== false &&
-        options?.includeMcpEvents === true &&
-        Boolean(this.env.DB);
-      if (!wantBridges && !wantWakes && !wantMcpEvents) {
-        return false;
-      }
+    const wantBridges = v7Enabled && options?.includeBridges !== false && body.trim().length > 0;
+    const wantWakes = v7Enabled && options?.allowAgentWakes !== false && targets.length > 0;
+    const wantMcpEvents =
+      mcpEventsEnabled &&
+      options?.allowAgentWakes !== false &&
+      options?.includeMcpEvents === true &&
+      Boolean(this.env.DB);
+    if (!wantBridges && !wantWakes && !wantMcpEvents) {
+      return false;
+    }
 
-      const targetChunks: string[][] = [];
-      if (wantWakes) {
-        for (let i = 0; i < targets.length; i += 90) {
-          targetChunks.push(targets.slice(i, i + 90));
-        }
+    const targetChunks: string[][] = [];
+    if (wantWakes) {
+      for (let i = 0; i < targets.length; i += 90) {
+        targetChunks.push(targets.slice(i, i + 90));
       }
+    }
 
-      const [bridgesRes, pushChunks, runnerChunks, starterChunks, emailChunks] = await Promise.all([
-        wantBridges
-          ? this.env.DB.prepare(
-              `SELECT b.id, b.employee_id
+    const [bridgesRes, pushChunks, runnerChunks, starterChunks, emailChunks] = await Promise.all([
+      wantBridges
+        ? this.env.DB.prepare(
+            `SELECT b.id, b.employee_id
                FROM chat_app_bridges b
                JOIN employees e
                  ON e.org_id = b.org_id AND e.id = b.employee_id
@@ -5488,54 +5487,54 @@ export class RoomDO extends DurableObject<RoomEnv> {
                 AND m.status = 'active'
                WHERE b.org_id = ? AND b.room_id = ? AND b.status = 'active'
                LIMIT 20`,
-            )
-              .bind(orgId, roomId)
-              .all<{ id: string; employee_id: string }>()
-          : Promise.resolve({ results: [] as Array<{ id: string; employee_id: string }> }),
-        wantWakes
-          ? Promise.all(
-              targetChunks.map((chunk) => {
-                const ph = chunk.map(() => "?").join(",");
-                return this.env.DB.prepare(
-                  `SELECT id, employee_id FROM agent_push_targets WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
-                )
-                  .bind(orgId, ...chunk)
-                  .all<{ id: string; employee_id: string }>();
-              }),
-            )
-          : Promise.resolve([] as Array<{ results?: Array<{ id: string; employee_id: string }> }>),
-        wantWakes
-          ? Promise.all(
-              targetChunks.map((chunk) => {
-                const ph = chunk.map(() => "?").join(",");
-                return this.env.DB.prepare(
-                  `SELECT employee_id FROM hosted_agent_runners WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
-                )
-                  .bind(orgId, ...chunk)
-                  .all<{ employee_id: string }>();
-              }),
-            )
-          : Promise.resolve([] as Array<{ results?: Array<{ employee_id: string }> }>),
-        wantWakes && isUltraFlagEnabled(this.env, "V9_STARTER_AGENT_ENABLED")
-          ? Promise.all(
-              targetChunks.map((chunk) => {
-                const ph = chunk.map(() => "?").join(",");
-                return this.env.DB.prepare(
-                  `SELECT employee_id FROM v9_starter_agent_bindings
+          )
+            .bind(orgId, roomId)
+            .all<{ id: string; employee_id: string }>()
+        : Promise.resolve({ results: [] as Array<{ id: string; employee_id: string }> }),
+      wantWakes
+        ? Promise.all(
+            targetChunks.map((chunk) => {
+              const ph = chunk.map(() => "?").join(",");
+              return this.env.DB.prepare(
+                `SELECT id, employee_id FROM agent_push_targets WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
+              )
+                .bind(orgId, ...chunk)
+                .all<{ id: string; employee_id: string }>();
+            }),
+          )
+        : Promise.resolve([] as Array<{ results?: Array<{ id: string; employee_id: string }> }>),
+      wantWakes
+        ? Promise.all(
+            targetChunks.map((chunk) => {
+              const ph = chunk.map(() => "?").join(",");
+              return this.env.DB.prepare(
+                `SELECT employee_id FROM hosted_agent_runners WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
+              )
+                .bind(orgId, ...chunk)
+                .all<{ employee_id: string }>();
+            }),
+          )
+        : Promise.resolve([] as Array<{ results?: Array<{ employee_id: string }> }>),
+      wantWakes && isUltraFlagEnabled(this.env, "V9_STARTER_AGENT_ENABLED")
+        ? Promise.all(
+            targetChunks.map((chunk) => {
+              const ph = chunk.map(() => "?").join(",");
+              return this.env.DB.prepare(
+                `SELECT employee_id FROM v9_starter_agent_bindings
                    WHERE org_id = ? AND room_id = ? AND status = 'active' AND employee_id IN (${ph})`,
-                )
-                  .bind(orgId, roomId, ...chunk)
-                  .all<{ employee_id: string }>()
-                  .catch(() => ({ results: [] as Array<{ employee_id: string }> }));
-              }),
-            )
-          : Promise.resolve([] as Array<{ results?: Array<{ employee_id: string }> }>),
-        wantWakes && isUltraFlagEnabled(this.env, "V11_EMAIL_ROOM_BRIDGE_ENABLED")
-          ? Promise.all(
-              targetChunks.map((chunk) => {
-                const ph = chunk.map(() => "?").join(",");
-                return this.env.DB.prepare(
-                  `SELECT c.id, c.employee_id
+              )
+                .bind(orgId, roomId, ...chunk)
+                .all<{ employee_id: string }>()
+                .catch(() => ({ results: [] as Array<{ employee_id: string }> }));
+            }),
+          )
+        : Promise.resolve([] as Array<{ results?: Array<{ employee_id: string }> }>),
+      wantWakes && isUltraFlagEnabled(this.env, "V11_EMAIL_ROOM_BRIDGE_ENABLED")
+        ? Promise.all(
+            targetChunks.map((chunk) => {
+              const ph = chunk.map(() => "?").join(",");
+              return this.env.DB.prepare(
+                `SELECT c.id, c.employee_id
                    FROM v11_room_email_channels c
                    JOIN room_memberships m
                      ON m.org_id = c.org_id AND m.room_id = c.room_id
@@ -5543,131 +5542,131 @@ export class RoomDO extends DurableObject<RoomEnv> {
                    WHERE c.org_id = ? AND c.room_id = ? AND c.status = 'active'
                      AND c.direction IN ('outbound', 'bidirectional')
                      AND c.employee_id IN (${ph})`,
-                )
-                  .bind(orgId, roomId, ...chunk)
-                  .all<{ id: string; employee_id: string }>()
-                  .catch(() => ({ results: [] as Array<{ id: string; employee_id: string }> }));
-              }),
-            )
-          : Promise.resolve([] as Array<{ results?: Array<{ id: string; employee_id: string }> }>),
-      ]);
+              )
+                .bind(orgId, roomId, ...chunk)
+                .all<{ id: string; employee_id: string }>()
+                .catch(() => ({ results: [] as Array<{ id: string; employee_id: string }> }));
+            }),
+          )
+        : Promise.resolve([] as Array<{ results?: Array<{ id: string; employee_id: string }> }>),
+    ]);
 
-      const jobs: unknown[] = [];
+    const jobs: unknown[] = [];
 
-      for (const b of bridgesRes.results ?? []) {
-        if (actorType === "employee" && b.employee_id === actorId) continue;
-        if (options?.sourceBridgeId && b.id === options.sourceBridgeId) continue;
-        jobs.push({
-          kind: "v7_chat_bridge_outbound",
-          org_id: orgId,
+    for (const b of bridgesRes.results ?? []) {
+      if (actorType === "employee" && b.employee_id === actorId) continue;
+      if (options?.sourceBridgeId && b.id === options.sourceBridgeId) continue;
+      jobs.push({
+        kind: "v7_chat_bridge_outbound",
+        org_id: orgId,
+        room_id: roomId,
+        bridge_id: b.id,
+        employee_id: b.employee_id,
+        seq,
+        event_id: eventId,
+        actor_type: actorType,
+        actor_id: actorId,
+        body: body.slice(0, 1800),
+        attempt: 1,
+      });
+    }
+
+    const mentionSet = new Set(options?.mentionTargets ?? []);
+    const pushRows = pushChunks.flatMap((res) => res.results ?? []);
+    const pushDeliveryIds = await Promise.all(
+      pushRows.map(async (t) => `whd_${(await sha256Hex(`${eventId}:${t.id}`)).slice(0, 24)}`),
+    );
+    for (let idx = 0; idx < pushRows.length; idx += 1) {
+      const t = pushRows[idx]!;
+      const isMentioned = mentionSet.has(t.employee_id);
+      jobs.push({
+        kind: "v7_push_delivery",
+        job_kind: "agent_push",
+        org_id: orgId,
+        target_id: t.id,
+        delivery_id: pushDeliveryIds[idx]!,
+        event_id: eventId,
+        event_type: isMentioned ? "room.message.mentioned" : "room.message.created",
+        room_id: roomId,
+        seq,
+        employee_id: t.employee_id,
+        payload: {
           room_id: roomId,
-          bridge_id: b.id,
-          employee_id: b.employee_id,
           seq,
-          event_id: eventId,
           actor_type: actorType,
           actor_id: actorId,
-          body: body.slice(0, 1800),
-          attempt: 1,
-        });
-      }
+          body: body.slice(0, 1000),
+          mentioned: isMentioned,
+        },
+        attempt: 1,
+      });
+    }
 
-      const mentionSet = new Set(options?.mentionTargets ?? []);
-      const pushRows = pushChunks.flatMap((res) => res.results ?? []);
-      const pushDeliveryIds = await Promise.all(
-        pushRows.map(async (t) => `whd_${(await sha256Hex(`${eventId}:${t.id}`)).slice(0, 24)}`),
-      );
-      for (let idx = 0; idx < pushRows.length; idx += 1) {
-        const t = pushRows[idx]!;
-        const isMentioned = mentionSet.has(t.employee_id);
-        jobs.push({
-          kind: "v7_push_delivery",
-          job_kind: "agent_push",
-          org_id: orgId,
-          target_id: t.id,
-          delivery_id: pushDeliveryIds[idx]!,
-          event_id: eventId,
-          event_type: isMentioned ? "room.message.mentioned" : "room.message.created",
-          room_id: roomId,
-          seq,
-          employee_id: t.employee_id,
-          payload: {
-            room_id: roomId,
-            seq,
-            actor_type: actorType,
-            actor_id: actorId,
-            body: body.slice(0, 1000),
-            mentioned: isMentioned,
-          },
-          attempt: 1,
-        });
-      }
+    const queuedRunnerIds = new Set<string>();
+    for (const r of runnerChunks.flatMap((res) => res.results ?? [])) {
+      queuedRunnerIds.add(r.employee_id);
+      jobs.push({
+        kind: "v7_hosted_runner",
+        org_id: orgId,
+        room_id: roomId,
+        employee_id: r.employee_id,
+        trigger_seq: seq,
+        trigger_event_id: eventId,
+        actor_type: actorType,
+        actor_id: actorId,
+        body: body.slice(0, 1500),
+        attempt: 1,
+        ...(options?.threadId ? { thread_id: options.threadId } : {}),
+        ...(options?.triggerMessageId ? { trigger_message_id: options.triggerMessageId } : {}),
+      });
+    }
 
-      const queuedRunnerIds = new Set<string>();
-      for (const r of runnerChunks.flatMap((res) => res.results ?? [])) {
-        queuedRunnerIds.add(r.employee_id);
-        jobs.push({
-          kind: "v7_hosted_runner",
-          org_id: orgId,
-          room_id: roomId,
-          employee_id: r.employee_id,
-          trigger_seq: seq,
-          trigger_event_id: eventId,
-          actor_type: actorType,
-          actor_id: actorId,
-          body: body.slice(0, 1500),
-          attempt: 1,
-          ...(options?.threadId ? { thread_id: options.threadId } : {}),
-          ...(options?.triggerMessageId ? { trigger_message_id: options.triggerMessageId } : {}),
-        });
-      }
+    for (const s of starterChunks.flatMap((res) => res.results ?? [])) {
+      if (queuedRunnerIds.has(s.employee_id)) continue;
+      queuedRunnerIds.add(s.employee_id);
+      jobs.push({
+        kind: "v7_hosted_runner",
+        org_id: orgId,
+        room_id: roomId,
+        employee_id: s.employee_id,
+        trigger_seq: seq,
+        trigger_event_id: eventId,
+        actor_type: actorType,
+        actor_id: actorId,
+        body: body.slice(0, 1500),
+        attempt: 1,
+        ...(options?.threadId ? { thread_id: options.threadId } : {}),
+        ...(options?.triggerMessageId ? { trigger_message_id: options.triggerMessageId } : {}),
+      });
+    }
 
-      for (const s of starterChunks.flatMap((res) => res.results ?? [])) {
-        if (queuedRunnerIds.has(s.employee_id)) continue;
-        queuedRunnerIds.add(s.employee_id);
-        jobs.push({
-          kind: "v7_hosted_runner",
-          org_id: orgId,
-          room_id: roomId,
-          employee_id: s.employee_id,
-          trigger_seq: seq,
-          trigger_event_id: eventId,
-          actor_type: actorType,
-          actor_id: actorId,
-          body: body.slice(0, 1500),
-          attempt: 1,
-          ...(options?.threadId ? { thread_id: options.threadId } : {}),
-          ...(options?.triggerMessageId ? { trigger_message_id: options.triggerMessageId } : {}),
-        });
-      }
+    const emailLoopDepth =
+      typeof options?.emailLoopDepth === "number" &&
+      Number.isInteger(options.emailLoopDepth) &&
+      options.emailLoopDepth >= 0
+        ? options.emailLoopDepth
+        : 0;
+    for (const ch of emailChunks.flatMap((res) => res.results ?? [])) {
+      if (actorType === "employee" && ch.employee_id === actorId) continue;
+      jobs.push({
+        kind: "v11_email_room_wake",
+        org_id: orgId,
+        room_id: roomId,
+        channel_id: ch.id,
+        employee_id: ch.employee_id,
+        trigger_seq: seq,
+        event_id: eventId,
+        actor_type: actorType,
+        actor_id: actorId,
+        body: body.slice(0, 1500),
+        loop_depth: emailLoopDepth,
+        attempt: 1,
+      });
+    }
 
-      const emailLoopDepth =
-        typeof options?.emailLoopDepth === "number" &&
-        Number.isInteger(options.emailLoopDepth) &&
-        options.emailLoopDepth >= 0
-          ? options.emailLoopDepth
-          : 0;
-      for (const ch of emailChunks.flatMap((res) => res.results ?? [])) {
-        if (actorType === "employee" && ch.employee_id === actorId) continue;
-        jobs.push({
-          kind: "v11_email_room_wake",
-          org_id: orgId,
-          room_id: roomId,
-          channel_id: ch.id,
-          employee_id: ch.employee_id,
-          trigger_seq: seq,
-          event_id: eventId,
-          actor_type: actorType,
-          actor_id: actorId,
-          body: body.slice(0, 1500),
-          loop_depth: emailLoopDepth,
-          attempt: 1,
-        });
-      }
-
-      if (wantMcpEvents) {
-        const mcpSubsRes = await this.env.DB.prepare(
-          `SELECT s.id, s.employee_id, s.events_json
+    if (wantMcpEvents) {
+      const mcpSubsRes = await this.env.DB.prepare(
+        `SELECT s.id, s.employee_id, s.events_json
            FROM v11_mcp_event_subscriptions s
            JOIN organizations o
              ON o.id = s.org_id AND o.status = 'active'
@@ -5682,18 +5681,18 @@ export class RoomDO extends DurableObject<RoomEnv> {
            WHERE s.org_id = ? AND s.room_id = ? AND s.status = 'active' AND s.refresh_before > ?
            ORDER BY s.created_at ASC
            LIMIT 200`,
-        )
-          .bind(orgId, roomId, new Date().toISOString())
-          .all<{ id: string; employee_id: string; events_json: string }>()
-          .catch(() => ({
-            results: [] as Array<{ id: string; employee_id: string; events_json: string }>,
-          }));
-        const mcpSubs = mcpSubsRes.results ?? [];
-        if (mcpSubs.length > 0) {
-          let isSpeculative = false;
-          try {
-            const specRow = await this.env.DB.prepare(
-              `WITH RECURSIVE branch_chain(room_id, parent_room_id, branch_mode, status, depth) AS (
+      )
+        .bind(orgId, roomId, new Date().toISOString())
+        .all<{ id: string; employee_id: string; events_json: string }>()
+        .catch(() => ({
+          results: [] as Array<{ id: string; employee_id: string; events_json: string }>,
+        }));
+      const mcpSubs = mcpSubsRes.results ?? [];
+      if (mcpSubs.length > 0) {
+        let isSpeculative: boolean;
+        try {
+          const specRow = await this.env.DB.prepare(
+            `WITH RECURSIVE branch_chain(room_id, parent_room_id, branch_mode, status, depth) AS (
                  SELECT b.branch_room_id, b.parent_room_id, b.branch_mode, b.status, 0 AS depth
                  FROM v10_room_branches b
                  WHERE b.org_id = ? AND b.branch_room_id = ?
@@ -5706,116 +5705,110 @@ export class RoomDO extends DurableObject<RoomEnv> {
                SELECT 1 AS ok FROM branch_chain
                WHERE branch_mode = 'speculative' AND status = 'active'
                LIMIT 1`,
-            )
-              .bind(orgId, roomId, orgId)
-              .first<{ ok: number }>();
-            isSpeculative = specRow?.ok === 1;
-          } catch {
-            isSpeculative = true;
-            console.warn("mcp_events.branch_check_unavailable");
-          }
-          if (!isSpeculative) {
-            const payloadJson = JSON.stringify({
-              room_id: roomId,
-              seq,
-              event_id: eventId,
-              actor_type: actorType,
-              actor_id: actorId,
-              body: body.slice(0, 1500),
-              ...(options?.mcpEventData ?? {}),
-              ...(options?.threadId ? { thread_id: options.threadId } : {}),
-            });
-            let mcpQueued = 0;
-            const mcpTargetSet = options?.mcpTargetEmployeeIds
-              ? new Set(options.mcpTargetEmployeeIds)
-              : null;
-            for (const sub of mcpSubs) {
-              if (mcpQueued >= 50) break;
-              if (actorType === "employee" && sub.employee_id === actorId) continue;
-              if (mcpTargetSet && !mcpTargetSet.has(sub.employee_id)) continue;
-              let subscribed: string[] = [];
-              try {
-                const parsed: unknown = JSON.parse(sub.events_json);
-                if (Array.isArray(parsed)) {
-                  subscribed = parsed.filter((item): item is string => typeof item === "string");
-                }
-              } catch {
-                subscribed = [];
+          )
+            .bind(orgId, roomId, orgId)
+            .first<{ ok: number }>();
+          isSpeculative = specRow?.ok === 1;
+        } catch {
+          isSpeculative = true;
+          console.warn("mcp_events.branch_check_unavailable");
+        }
+        if (!isSpeculative) {
+          const payloadJson = JSON.stringify({
+            room_id: roomId,
+            seq,
+            event_id: eventId,
+            actor_type: actorType,
+            actor_id: actorId,
+            body: body.slice(0, 1500),
+            ...(options?.mcpEventData ?? {}),
+            ...(options?.threadId ? { thread_id: options.threadId } : {}),
+          });
+          let mcpQueued = 0;
+          const mcpTargetSet = options?.mcpTargetEmployeeIds
+            ? new Set(options.mcpTargetEmployeeIds)
+            : null;
+          for (const sub of mcpSubs) {
+            if (mcpQueued >= 50) break;
+            if (actorType === "employee" && sub.employee_id === actorId) continue;
+            if (mcpTargetSet && !mcpTargetSet.has(sub.employee_id)) continue;
+            let subscribed: string[] = [];
+            try {
+              const parsed: unknown = JSON.parse(sub.events_json);
+              if (Array.isArray(parsed)) {
+                subscribed = parsed.filter((item): item is string => typeof item === "string");
               }
-              const customEvent = options?.mcpEventType;
-              if (customEvent && subscribed.includes(customEvent)) {
-                jobs.push({
-                  kind: "v11_mcp_event_delivery",
-                  org_id: orgId,
-                  room_id: roomId,
-                  employee_id: sub.employee_id,
-                  subscription_id: sub.id,
-                  event_id: eventId,
-                  event_type: customEvent,
-                  payload_json: payloadJson,
-                  attempt: 1,
-                });
-                mcpQueued += 1;
-              }
-              if (
-                mentionSet.has(sub.employee_id) &&
-                subscribed.includes("room.message.mentioned")
-              ) {
-                jobs.push({
-                  kind: "v11_mcp_event_delivery",
-                  org_id: orgId,
-                  room_id: roomId,
-                  employee_id: sub.employee_id,
-                  subscription_id: sub.id,
-                  event_id: eventId,
-                  event_type: "room.message.mentioned",
-                  payload_json: payloadJson,
-                  attempt: 1,
-                });
-                mcpQueued += 1;
-              }
-              if (
-                mcpQueued < 50 &&
-                !customEvent &&
-                !options?.threadId &&
-                subscribed.includes("room.message.created")
-              ) {
-                jobs.push({
-                  kind: "v11_mcp_event_delivery",
-                  org_id: orgId,
-                  room_id: roomId,
-                  employee_id: sub.employee_id,
-                  subscription_id: sub.id,
-                  event_id: eventId,
-                  event_type: "room.message.created",
-                  payload_json: payloadJson,
-                  attempt: 1,
-                });
-                mcpQueued += 1;
-              }
+            } catch {
+              subscribed = [];
+            }
+            const customEvent = options?.mcpEventType;
+            if (customEvent && subscribed.includes(customEvent)) {
+              jobs.push({
+                kind: "v11_mcp_event_delivery",
+                org_id: orgId,
+                room_id: roomId,
+                employee_id: sub.employee_id,
+                subscription_id: sub.id,
+                event_id: eventId,
+                event_type: customEvent,
+                payload_json: payloadJson,
+                attempt: 1,
+              });
+              mcpQueued += 1;
+            }
+            if (mentionSet.has(sub.employee_id) && subscribed.includes("room.message.mentioned")) {
+              jobs.push({
+                kind: "v11_mcp_event_delivery",
+                org_id: orgId,
+                room_id: roomId,
+                employee_id: sub.employee_id,
+                subscription_id: sub.id,
+                event_id: eventId,
+                event_type: "room.message.mentioned",
+                payload_json: payloadJson,
+                attempt: 1,
+              });
+              mcpQueued += 1;
+            }
+            if (
+              mcpQueued < 50 &&
+              !customEvent &&
+              !options?.threadId &&
+              subscribed.includes("room.message.created")
+            ) {
+              jobs.push({
+                kind: "v11_mcp_event_delivery",
+                org_id: orgId,
+                room_id: roomId,
+                employee_id: sub.employee_id,
+                subscription_id: sub.id,
+                event_id: eventId,
+                event_type: "room.message.created",
+                payload_json: payloadJson,
+                attempt: 1,
+              });
+              mcpQueued += 1;
             }
           }
         }
       }
+    }
 
-      if (jobs.length === 0) return false;
+    if (jobs.length === 0) return false;
 
-      const queue = this.env.AGENT_DELIVERY;
-      const hasSendBatch = typeof (queue as { sendBatch?: unknown }).sendBatch === "function";
-      for (let i = 0; i < jobs.length; i += 100) {
-        const chunk = jobs.slice(i, i + 100);
-        if (hasSendBatch) {
-          await queue.sendBatch(chunk.map((msg) => ({ body: msg })));
-        } else {
-          for (const msg of chunk) {
-            await queue.send(msg);
-          }
+    const queue = this.env.AGENT_DELIVERY;
+    const hasSendBatch = typeof (queue as { sendBatch?: unknown }).sendBatch === "function";
+    for (let i = 0; i < jobs.length; i += 100) {
+      const chunk = jobs.slice(i, i + 100);
+      if (hasSendBatch) {
+        await queue.sendBatch(chunk.map((msg) => ({ body: msg })));
+      } else {
+        for (const msg of chunk) {
+          await queue.send(msg);
         }
       }
-      return true;
-    } catch (error) {
-      throw error;
     }
+    return true;
   }
 
   private enqueueWakeOutbox(input: {
@@ -5860,7 +5853,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           mentioned,
           at,
         };
-        let existing = this.ctx.storage.sql
+        const existing = this.ctx.storage.sql
           .exec<{
             id: string;
             events_json: string;

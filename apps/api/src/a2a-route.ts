@@ -1044,6 +1044,8 @@ export async function dispatchA2APushNotifications(
   dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
   egressProvider?: TrustedEgressProvider,
 ): Promise<{ attempted: number; delivered: number; blockedReason?: string }> {
+  // Retain the legacy positional parameter; outbound traffic uses only an explicit egress provider.
+  void fetcher;
   const egress = resolveTrustedEgressProvider(egressProvider);
   if ("ok" in egress) {
     return { attempted: 0, delivered: 0, blockedReason: egress.reason };

@@ -1564,7 +1564,7 @@ export async function createCheckoutSession(
     };
   }
 
-  let idempotencyKey = (input.callerIdempotencyKey ?? "").trim();
+  const idempotencyKey = (input.callerIdempotencyKey ?? "").trim();
   const hasCallerKey = idempotencyKey.length > 0;
   if (hasCallerKey && !/^[A-Za-z0-9_.:-]{8,80}$/.test(idempotencyKey)) {
     return {

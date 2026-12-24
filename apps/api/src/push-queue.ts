@@ -745,6 +745,8 @@ export async function executePushDeliveryJob(
   dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
   egressProvider?: TrustedEgressProvider,
 ) {
+  // Retain the legacy positional parameter; outbound traffic uses only an explicit egress provider.
+  void fetcher;
   const egress = resolveTrustedEgressProvider(egressProvider);
   const w2A2aPushAllowed =
     job.job_kind === "a2a_push" && isUltraFlagEnabled(env, "W2_MCP_MODERN_ENABLED");

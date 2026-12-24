@@ -107,11 +107,9 @@ function safeNonNegInt(value: number | undefined): number {
  * Keep this compatibility hook so callers cannot accidentally reintroduce an auto-refund.
  */
 export async function reapStaleBudgetReservations(
-  _env: Env,
-  _orgId: string,
-  _roomId: string,
-  _maxAgeMs?: number,
+  ...args: [env: Env, orgId: string, roomId: string, maxAgeMs?: number]
 ): Promise<number> {
+  void args;
   return 0;
 }
 
@@ -709,7 +707,7 @@ export async function settleUnifiedBudget(
          pricing_unknown = ?, updated_at = ?
      WHERE id = ? AND org_id = ? AND status = 'reserved'`,
   ).bind(settledCents, pt, ct, pricingUnknown ? 1 : 0, nowIso, input.reservationId, input.orgId);
-  let settlementChanges = 0;
+  let settlementChanges: number;
   if (canonicalRow) {
     const canonicalUpdateStmt = env.DB.prepare(
       `UPDATE w7_usage_events

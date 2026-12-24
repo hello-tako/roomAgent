@@ -17,12 +17,10 @@ import {
 import {
   createIpPinnedFetch,
   fetchWithTimeout,
-  resolveAndAssertSafeWebhookUrl,
   resolveAndPinSafeEgressTarget,
 } from "./webhooks-route";
 
 export type RunnerProvider = HostedRunnerProviderKind;
-
 export const STREAM_TTFT_TIMEOUT_MS = 12_000;
 export const STREAM_IDLE_TIMEOUT_MS = 15_000;
 export const STREAM_TOTAL_TIMEOUT_MS = 120_000;

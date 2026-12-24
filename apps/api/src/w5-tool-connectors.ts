@@ -1379,7 +1379,7 @@ export function registerW5ToolConnectorRoutes(
     }
 
     let httpStatus: number | null = null;
-    let ok = false;
+    let ok: boolean;
     let egressError: EgressDnsRebindError | null = null;
     try {
       const res = await fetchWithTimeout(
