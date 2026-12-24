@@ -27,7 +27,9 @@ class BootstrapTests(unittest.TestCase):
               "d1_databases":[{"binding":"DB","database_id":self.t["databaseId"],"database_name":"kumiro-prod-db"}],
               "r2_buckets":[{"binding":"ARTIFACTS","bucket_name":"kumiro-prod-artifacts"}],
               "queues":{key:[{"queue":q} for q in sorted(k.QUEUES)] for key in ("consumers","producers")},
-              "workflows":[{"binding":"PRODUCTION_TASK","name":"kumiro-prod-production-task"}],
+              "workflows":[
+                  {"binding":"PRODUCTION_TASK","name":"kumiro-prod-production-task","class_name":"ProductionTaskWorkflow"},
+                  {"binding":"AGENT_TURN","name":"kumiro-prod-agent-turn","class_name":"AgentTurnWorkflow"}],
               "durable_objects":{"bindings":[{"name":n.upper(),"class_name":n+"DO"} for n in ("Organization","Room","Agent","Task","Artifact")]},
               "routes":[{"pattern":api,"custom_domain":True}]}
         for entry in self.cfg["queues"]["producers"]:
@@ -64,7 +66,10 @@ class BootstrapTests(unittest.TestCase):
                 k.preflight(dict(self.t,**{key:new}),self.cfg,self.ev,self.m,self.path)
         for key, new in [("d1_databases",[]),("preview_urls",True),("r2_buckets",[]),("queues",{}),
                          ("vars",{"ENV":"prod-kumiro","LOCAL_PRODUCT_FIXTURE":"enabled"}),
-                         ("routes",[{"pattern":"legacy.invalid","custom_domain":True}]),("workflows",[])]:
+                         ("routes",[{"pattern":"legacy.invalid","custom_domain":True}]),
+                         ("workflows",[]),
+                         ("workflows",self.cfg["workflows"][:1]),
+                         ("workflows",self.cfg["workflows"] + [{"binding":"EXTRA","name":"extra","class_name":"ExtraWorkflow"}])]:
             with self.subTest(key=key),self.assertRaises(ValueError):
                 k.preflight(self.t,dict(self.cfg,**{key:new}),self.ev,self.m,self.path)
 

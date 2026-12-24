@@ -265,6 +265,7 @@ export function registerControlPlaneRoutes(
   app.post("/orgs/:orgId/tasks/:taskId/cancel-subtree", (c) => dagCommand(c, "cancel-subtree"));
   app.get("/orgs/:orgId/tasks/:taskId", (c) => task(c));
   app.post("/orgs/:orgId/tasks/:taskId/commands", (c) => taskCommand(c));
+  app.post("/orgs/:orgId/tasks/:taskId/compensation-review", (c) => compensationReview(c));
   app.get("/orgs/:orgId/leases", (c) => leases(c));
   app.get("/orgs/:orgId/github/repos", (c) => githubRepos(c));
   app.post("/orgs/:orgId/github/repos", (c) => linkGithubRepo(c, githubClientFactory));
@@ -1092,6 +1093,9 @@ async function deleteEmployee(c: Ctx): Promise<Response> {
     ),
     c.env.DB.prepare(
       `DELETE FROM v14_budget_reservations WHERE org_id = ? AND employee_id = ?`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(
+      `DELETE FROM v14_ambient_lead_claims WHERE org_id = ? AND lead_employee_id = ?`,
     ).bind(orgId, employeeId),
     c.env.DB.prepare(`DELETE FROM v14_ambient_eval_log WHERE org_id = ? AND employee_id = ?`).bind(
       orgId,
@@ -2412,7 +2416,7 @@ async function tasks(c: Ctx): Promise<Response> {
   const selectCols = wantDetails
     ? `id, title, objective, state, creator_type, creator_id, assignee_id, room_id,
        completion_policy, handoff_count, human_review_required, pause_reason, created_at, updated_at`
-    : `id, title, state, assignee_id, room_id, handoff_count, pause_reason, updated_at`;
+    : `id, title, state, assignee_id, room_id, handoff_count, human_review_required, pause_reason, updated_at`;
   let resultRows: TaskListRow[];
   if (actor.w7Role === "guest") {
     const scopedRoomIds = [...new Set(actor.w7RoomScope ?? [])];
@@ -2482,6 +2486,47 @@ async function taskCommand(c: Ctx): Promise<Response> {
     return jsonError(c, 404, "NOT_FOUND", "Task was not found.");
   }
   return sendTask(c, taskId);
+}
+
+async function compensationReview(c: Ctx): Promise<Response> {
+  const actor = await requireHuman(c, "task.cancel");
+  if (!actor.ok) return actor.response;
+  const taskId = c.req.param("taskId");
+  if (!isId(taskId, "task")) {
+    return jsonError(c, 404, "NOT_FOUND", "Task was not found.");
+  }
+  const body = await readBody(c, []);
+  if (!body.ok) return c.json(body.failure.body, body.failure.status as 400);
+  return mutate(c, actor.human.userId, `task:${taskId}:compensation-review`, async () => {
+    const result = await c.env.TASK.getByName(`tasks:${actor.orgId}`).markCompensationPending({
+      orgId: actor.orgId,
+      actorType: "human",
+      actorId: actor.human.userId,
+      taskId,
+      idempotencyKey: c.req.header("x-idempotency-key") ?? "",
+    });
+    if (result.decision !== "ALLOW") {
+      const status =
+        result.reason === "TENANT_BOUNDARY"
+          ? 404
+          : result.reason === "INVALID_INPUT" || result.reason === "INVALID_TRANSITION"
+            ? 400
+            : result.reason === "NO_PERMISSION"
+              ? 403
+              : 409;
+      return failure(status, result.reason, "Compensation review was rejected.");
+    }
+    return {
+      status: 200,
+      body: {
+        task_id: result.taskId ?? taskId,
+        state: result.state,
+        duplicate: result.duplicate,
+        human_review_required: result.humanReviewRequired,
+        pause_reason: result.pauseReason,
+      },
+    };
+  });
 }
 
 async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {

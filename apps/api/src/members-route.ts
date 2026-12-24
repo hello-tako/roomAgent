@@ -558,7 +558,7 @@ export type AcceptInviteResult =
     }
   | {
       ok: false;
-      status: 400 | 402 | 403 | 404 | 409 | 410;
+      status: 400 | 401 | 402 | 403 | 404 | 409 | 410;
       code: string;
       body: Record<string, unknown>;
     };
@@ -570,6 +570,7 @@ export async function acceptInviteForVerifiedUser(
     userId: string;
     verifiedEmail?: string | null;
     requestId: string;
+    pendingClaim?: { tokenDigest: string; claimId: string };
   },
 ): Promise<AcceptInviteResult> {
   const { userId, requestId } = input;
@@ -604,6 +605,28 @@ export async function acceptInviteForVerifiedUser(
   }
 
   const nowIso = new Date().toISOString();
+  const ownsPendingClaim = async () => {
+    if (!input.pendingClaim) return true;
+    const owner = await env.DB.prepare(
+      `SELECT 1 AS owned FROM oauth_pending_logins
+       WHERE token_digest = ? AND claim_id = ? AND consumed_at IS NULL AND expires_at > ?`,
+    )
+      .bind(input.pendingClaim.tokenDigest, input.pendingClaim.claimId, new Date().toISOString())
+      .first<{ owned: number }>();
+    return Boolean(owner?.owned);
+  };
+  const claimLostResult = (): AcceptInviteResult => ({
+    ok: false,
+    status: 401,
+    code: "OAUTH_SESSION_REQUIRED",
+    body: {
+      error: {
+        code: "OAUTH_SESSION_REQUIRED",
+        message: "OAuth session claim is no longer owned by this request.",
+        request_id: requestId,
+      },
+    },
+  });
   const invite = await findInviteByRawToken(env.DB, rawToken);
   if (!invite || invite.org_status !== "active") {
     return {
@@ -698,11 +721,25 @@ export async function acceptInviteForVerifiedUser(
   const consumed = await env.DB.prepare(
     `UPDATE organization_human_invites
      SET status = 'accepted', accepted_by_user_id = ?, accepted_at = ?
-     WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+     WHERE id = ? AND status = 'pending' AND expires_at > ?
+       AND (? IS NULL OR EXISTS (
+         SELECT 1 FROM oauth_pending_logins
+         WHERE token_digest = ? AND claim_id = ? AND consumed_at IS NULL AND expires_at > ?
+       ))`,
   )
-    .bind(userId, nowIso, invite.id, nowIso)
+    .bind(
+      userId,
+      nowIso,
+      invite.id,
+      nowIso,
+      input.pendingClaim?.tokenDigest ?? null,
+      input.pendingClaim?.tokenDigest ?? null,
+      input.pendingClaim?.claimId ?? null,
+      nowIso,
+    )
     .run();
   if ((consumed.meta?.changes ?? 0) !== 1) {
+    if (!(await ownsPendingClaim())) return claimLostResult();
     return {
       ok: false,
       status: 410,
@@ -727,6 +764,11 @@ export async function acceptInviteForVerifiedUser(
       .run()
       .catch(() => {});
   };
+
+  if (!(await ownsPendingClaim())) {
+    await rollbackConsume();
+    return claimLostResult();
+  }
 
   let upserted: Awaited<
     ReturnType<ReturnType<Env["ORGANIZATION"]["getByName"]>["upsertHumanMember"]>
@@ -759,6 +801,10 @@ export async function acceptInviteForVerifiedUser(
     };
   }
 
+  if (!(await ownsPendingClaim())) {
+    await rollbackConsume();
+    return claimLostResult();
+  }
   await syncW7RoleBindingFromMembership(
     env.DB,
     invite.org_id,

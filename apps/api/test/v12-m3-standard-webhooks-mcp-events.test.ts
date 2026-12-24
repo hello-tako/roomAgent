@@ -424,18 +424,16 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
         payload: { body: "hello" },
         attempt: 1,
       };
-      const outcome = await executePushDeliveryJob(
-        bindings,
-        job,
-        async (_u, init) => {
-          called = true;
-          headers = new Headers(init?.headers);
-          rawBody = String(init?.body ?? "");
-          return new Response("ok", { status: 200 });
-        },
-        2000,
-        publicDns,
-      );
+      const testFetcher: typeof fetch = async (_u, init) => {
+        called = true;
+        headers = new Headers(init?.headers);
+        rawBody = String(init?.body ?? "");
+        return new Response("ok", { status: 200 });
+      };
+      const outcome = await executePushDeliveryJob(bindings, job, testFetcher, 2000, publicDns, {
+        kind: "test",
+        fetcher: testFetcher,
+      });
       return { outcome, called, headers, rawBody, job };
     };
 
@@ -958,7 +956,10 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
     });
     try {
       const { batch, acked, retried } = makeBatch(AGENT_DELIVERY_QUEUE, [job]);
-      await handleQueue(batch, bindings);
+      await handleQueue(batch, bindings, undefined, {
+        kind: "test",
+        fetcher: globalThis.fetch,
+      });
       expect(acked).toEqual([0]);
       expect(retried).toEqual([]);
     } finally {
@@ -992,7 +993,7 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
     let currentJob: McpEventQueueJob = { ...job, event_id: createId("evt"), attempt: 1 };
     for (let attempt = 1; attempt < MAX_PUSH_ATTEMPTS; attempt += 1) {
       const res = await executeMcpEventJob(bindings, currentJob, {
-        fetcher: fail503,
+        egressProvider: { kind: "test", fetcher: fail503 },
         dnsFetcher: publicDns,
       });
       expect(res).toEqual({
@@ -1006,11 +1007,28 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
       expect(currentJob.attempt).toBe(attempt + 1);
     }
     const finalRes = await executeMcpEventJob(bindings, currentJob, {
-      fetcher: fail503,
+      egressProvider: { kind: "test", fetcher: fail503 },
       dnsFetcher: publicDns,
     });
     expect(finalRes).toEqual({ outcome: "dead_letter", httpStatus: 503 });
     expect(dlqNotices.length).toBe(1);
+    const noProviderJob: McpEventQueueJob = {
+      ...job,
+      event_id: createId("evt"),
+      attempt: 1,
+    };
+    const uncalledDns = vi.fn<typeof fetch>();
+    expect(await executeMcpEventJob(bindings, noProviderJob, { dnsFetcher: uncalledDns })).toEqual({
+      outcome: "dead_letter",
+      httpStatus: null,
+    });
+    expect(uncalledDns).not.toHaveBeenCalled();
+    const noProviderDlq = await env.DB.prepare(
+      `SELECT last_error FROM push_delivery_dead_letters WHERE org_id = ? AND event_id = ?`,
+    )
+      .bind(org.id, noProviderJob.event_id)
+      .first<{ last_error: string }>();
+    expect(noProviderDlq?.last_error).toBe("WORKERS_SOCKET_PINNING_UNAVAILABLE");
     const dlRow = await env.DB.prepare(
       `SELECT target_id, event_type, attempts, last_http_status FROM push_delivery_dead_letters WHERE org_id = ? AND event_id = ?`,
     )
@@ -1168,8 +1186,11 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
     });
     expect(
       await executeMcpEventJob(bindings, job, {
-        fetcher: async () => {
-          throw new Error("should not call revoked");
+        egressProvider: {
+          kind: "test",
+          fetcher: async () => {
+            throw new Error("should not call revoked");
+          },
         },
         dnsFetcher: publicDns,
       }),
@@ -1198,7 +1219,7 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
     ).toEqual({ outcome: "skipped" });
     expect(noDns).not.toHaveBeenCalled();
     const ssrfRes = await executeMcpEventJob(bindings, ssrfJob, {
-      fetcher: ssrfFetch,
+      egressProvider: { kind: "test", fetcher: ssrfFetch },
       dnsFetcher: privateDns,
     });
     expect(ssrfRes).toEqual({ outcome: "dead_letter", httpStatus: null });
@@ -1212,8 +1233,11 @@ describe("M3-C: Standard Webhooks & MCP 2.0 Events", () => {
       .run();
     expect(
       await executeMcpEventJob(bindings, ssrfJob, {
-        fetcher: async () => {
-          throw new Error("should not call left member");
+        egressProvider: {
+          kind: "test",
+          fetcher: async () => {
+            throw new Error("should not call left member");
+          },
         },
         dnsFetcher: publicDns,
       }),

@@ -588,6 +588,101 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
     expect(hasId(host.container, "tasks-tab-prs")).toBe(true);
   });
 
+  it("confirms operator compensation review and hides normal commands once pending", async () => {
+    let reviewPending = false;
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      const path = new URL(input).pathname;
+      const method = init?.method ?? "GET";
+      if (path === `/orgs/${ORG}/employees`) return Response.json({ items: [], next_cursor: null });
+      if (path === `/orgs/${ORG}/tasks` && method === "GET") {
+        return Response.json({
+          items: [
+            {
+              id: "tsk_review_candidate",
+              title: "Review candidate",
+              state: reviewPending ? "PAUSED" : "CREATED",
+              assignee_id: null,
+              room_id: "room_1",
+              handoff_count: 0,
+              human_review_required: reviewPending ? 1 : 0,
+              pause_reason: reviewPending ? "COMPENSATION_PENDING" : null,
+              updated_at: "2026-12-24T00:00:00Z",
+            },
+          ],
+          next_cursor: null,
+        });
+      }
+      if (path === `/orgs/${ORG}/tasks/tsk_review_candidate` && method === "GET") {
+        return Response.json({
+          task: {
+            id: "tsk_review_candidate",
+            title: "Review candidate",
+            objective: "Hold for an operator to review.",
+            state: reviewPending ? "PAUSED" : "CREATED",
+            creator_type: "human",
+            creator_id: "usr_1",
+            assignee_id: null,
+            room_id: "room_1",
+            completion_policy: "ARTIFACT_APPROVED",
+            handoff_count: 0,
+            human_review_required: reviewPending ? 1 : 0,
+            pause_reason: reviewPending ? "COMPENSATION_PENDING" : null,
+            created_at: "2026-12-24T00:00:00Z",
+            updated_at: "2026-12-24T00:00:00Z",
+          },
+          dependencies: [],
+          artifacts: [],
+          reviews: [],
+          approvals: [],
+        });
+      }
+      if (
+        path === `/orgs/${ORG}/tasks/tsk_review_candidate/compensation-review` &&
+        method === "POST"
+      ) {
+        reviewPending = true;
+        return Response.json({
+          task_id: "tsk_review_candidate",
+          state: "PAUSED",
+          duplicate: false,
+          human_review_required: 1,
+          pause_reason: "COMPENSATION_PENDING",
+        });
+      }
+      if (path === `/orgs/${ORG}/rooms/room_1/ops/board`) {
+        return Response.json({ tasks: [], next_offset: null });
+      }
+      if (path === `/orgs/${ORG}/github/repos`) return Response.json({ repositories: [] });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await render(<TasksPage />, "/app/tasks?tab=list");
+    const row = host.container
+      .all()
+      .find((node) => node.tagName === "tr" && node.text().includes("Review candidate"));
+    if (!row) throw new Error("Missing review candidate task row");
+    await click(row);
+    expect(hasId(host.container, "compensation-review-start")).toBe(true);
+    expect(hasId(host.container, "compensation-review-pending")).toBe(false);
+
+    await click(byId(host.container, "compensation-review-start"));
+    const confirm = host.container
+      .all()
+      .find((node) => node.tagName === "button" && node.text().includes("Mark for review"));
+    if (!confirm) throw new Error("Missing operator review confirmation button");
+    await click(confirm);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining(`/orgs/${ORG}/tasks/tsk_review_candidate/compensation-review`),
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(hasId(host.container, "compensation-review-pending")).toBe(true);
+    expect(hasId(host.container, "compensation-review-start")).toBe(false);
+    expect(host.container.text()).toContain("Manual compensation review pending");
+    expect(host.container.text()).not.toContain("Start / resume");
+  });
+
   it("renders friendly unavailable banner on 404 FEATURE_DISABLED without role-permission blame", async () => {
     vi.stubGlobal(
       "fetch",

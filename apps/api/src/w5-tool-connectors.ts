@@ -1198,7 +1198,6 @@ export function registerW5ToolConnectorRoutes(
     const externalDeliveryId = input.external_delivery_id ?? `sync_${randomHex(12)}`;
     const now = new Date().toISOString();
     const tsSec = Math.floor(Date.now() / 1000);
-
     const requestBody =
       plan.method === "POST"
         ? JSON.stringify({
@@ -1210,14 +1209,10 @@ export function registerW5ToolConnectorRoutes(
             payload: input.payload,
           })
         : undefined;
-
     const sigHex =
       requestBody !== undefined
         ? await hmacSha256Hex(plainSecret, `outbound:${tsSec}:${requestBody}`)
         : await hmacSha256Hex(plainSecret, `outbound:${tsSec}:GET:${verifiedTargetUrl.pathname}`);
-
-    let httpStatus: number | null = null;
-    let ok: boolean;
     let remoteSummary: Record<string, unknown> = summarizePayload(
       connector.provider,
       eventType,
@@ -1264,6 +1259,128 @@ export function registerW5ToolConnectorRoutes(
       });
     }
 
+    const ownerToken = `w5claim_${randomHex(16)}`;
+    const claimNowMs = Date.now();
+    const claimLeaseUntilMs = claimNowMs + Math.max(120_000, OUTBOUND_TIMEOUT_MS + 60_000);
+    const claim = await c.env.DB.prepare(
+      `INSERT INTO w5_tool_sync_delivery_claims (
+         org_id, connector_id, direction, external_delivery_id, state,
+         owner_token, lease_until_ms, updated_at
+       ) VALUES (?, ?, ?, ?, 'processing', ?, ?, ?)
+       ON CONFLICT(connector_id, direction, external_delivery_id) DO NOTHING`,
+    )
+      .bind(
+        actor.orgId,
+        connector.id,
+        direction,
+        externalDeliveryId,
+        ownerToken,
+        claimLeaseUntilMs,
+        now,
+      )
+      .run();
+
+    if (claim.meta.changes === 0) {
+      let priorClaim = await c.env.DB.prepare(
+        `SELECT state, lease_until_ms FROM w5_tool_sync_delivery_claims
+         WHERE org_id = ? AND connector_id = ? AND direction = ? AND external_delivery_id = ?`,
+      )
+        .bind(actor.orgId, connector.id, direction, externalDeliveryId)
+        .first<{ state: string; lease_until_ms: number }>();
+      if (priorClaim?.state === "processing" && priorClaim.lease_until_ms <= claimNowMs) {
+        await c.env.DB.prepare(
+          `UPDATE w5_tool_sync_delivery_claims
+           SET state = 'uncertain', lease_until_ms = 0, updated_at = ?
+           WHERE org_id = ? AND connector_id = ? AND direction = ? AND external_delivery_id = ?
+             AND state = 'processing' AND lease_until_ms <= ?`,
+        )
+          .bind(now, actor.orgId, connector.id, direction, externalDeliveryId, claimNowMs)
+          .run();
+        priorClaim = await c.env.DB.prepare(
+          `SELECT state, lease_until_ms FROM w5_tool_sync_delivery_claims
+           WHERE org_id = ? AND connector_id = ? AND direction = ? AND external_delivery_id = ?`,
+        )
+          .bind(actor.orgId, connector.id, direction, externalDeliveryId)
+          .first<{ state: string; lease_until_ms: number }>();
+      }
+      if (priorClaim?.state === "processing") {
+        return c.json(
+          {
+            ok: false,
+            duplicate: false,
+            connector_id: connector.id,
+            external_delivery_id: externalDeliveryId,
+            status: "processing",
+            error: {
+              code: "SYNC_ALREADY_IN_PROGRESS",
+              message: "A sync with this delivery ID is already in progress.",
+              request_id: c.get("requestId"),
+            },
+          },
+          409,
+        );
+      }
+      const priorDelivery = await c.env.DB.prepare(
+        `SELECT status FROM w5_tool_sync_deliveries
+         WHERE org_id = ? AND connector_id = ? AND direction = ? AND external_delivery_id = ?`,
+      )
+        .bind(actor.orgId, connector.id, direction, externalDeliveryId)
+        .first<{ status: string }>();
+      return c.json({
+        ok: true,
+        duplicate: true,
+        connector_id: connector.id,
+        external_delivery_id: externalDeliveryId,
+        status: priorDelivery?.status ?? priorClaim?.state ?? "unknown",
+      });
+    }
+
+    const deliveryId = `w5td_${randomHex(16)}`;
+    const insertedDelivery = await c.env.DB.prepare(
+      `INSERT INTO w5_tool_sync_deliveries (
+         id, org_id, connector_id, direction, event_type, external_delivery_id,
+         payload_summary_json, status, http_status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'failed', NULL, ?)
+       ON CONFLICT(connector_id, direction, external_delivery_id) DO NOTHING`,
+    )
+      .bind(
+        deliveryId,
+        actor.orgId,
+        connector.id,
+        direction,
+        eventType,
+        externalDeliveryId,
+        JSON.stringify(remoteSummary),
+        now,
+      )
+      .run();
+    if (insertedDelivery.meta.changes === 0) {
+      const priorDelivery = await c.env.DB.prepare(
+        `SELECT id, status FROM w5_tool_sync_deliveries
+         WHERE org_id = ? AND connector_id = ? AND direction = ? AND external_delivery_id = ?`,
+      )
+        .bind(actor.orgId, connector.id, direction, externalDeliveryId)
+        .first<{ id: string; status: string }>();
+      await c.env.DB.prepare(
+        `UPDATE w5_tool_sync_delivery_claims
+         SET state = 'finished', lease_until_ms = 0, updated_at = ?
+         WHERE org_id = ? AND connector_id = ? AND direction = ? AND external_delivery_id = ?
+           AND owner_token = ? AND state = 'processing'`,
+      )
+        .bind(now, actor.orgId, connector.id, direction, externalDeliveryId, ownerToken)
+        .run();
+      return c.json({
+        ok: true,
+        duplicate: true,
+        connector_id: connector.id,
+        external_delivery_id: externalDeliveryId,
+        status: priorDelivery?.status ?? "unknown",
+      });
+    }
+
+    let httpStatus: number | null = null;
+    let ok = false;
+    let egressError: EgressDnsRebindError | null = null;
     try {
       const res = await fetchWithTimeout(
         outboundFetcher,
@@ -1292,45 +1409,43 @@ export function registerW5ToolConnectorRoutes(
         };
       }
     } catch (err) {
-      if (err instanceof EgressDnsRebindError) {
-        return jsonError(c, 400, err.code, err.message);
-      }
+      if (err instanceof EgressDnsRebindError) egressError = err;
       ok = false;
     }
 
-    const deliveryId = `w5td_${randomHex(16)}`;
     const finalStatus = ok ? (direction === "outbound" ? "delivered" : "synced") : "failed";
-
-    await c.env.DB.prepare(
-      `INSERT INTO w5_tool_sync_deliveries (
-         id, org_id, connector_id, direction, event_type, external_delivery_id,
-         payload_summary_json, status, http_status, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(connector_id, direction, external_delivery_id) DO UPDATE SET
-         status = excluded.status,
-         http_status = excluded.http_status,
-         payload_summary_json = excluded.payload_summary_json`,
-    )
-      .bind(
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `UPDATE w5_tool_sync_deliveries
+         SET status = ?, http_status = ?, payload_summary_json = ?
+         WHERE id = ? AND org_id = ? AND connector_id = ? AND direction = ? AND external_delivery_id = ?`,
+      ).bind(
+        finalStatus,
+        httpStatus,
+        JSON.stringify(remoteSummary),
         deliveryId,
         actor.orgId,
         connector.id,
         direction,
-        eventType,
         externalDeliveryId,
-        JSON.stringify(remoteSummary),
-        finalStatus,
-        httpStatus,
-        now,
-      )
-      .run();
-
+      ),
+      c.env.DB.prepare(
+        `UPDATE w5_tool_sync_delivery_claims
+         SET state = 'finished', lease_until_ms = 0, updated_at = ?
+         WHERE org_id = ? AND connector_id = ? AND direction = ? AND external_delivery_id = ?
+           AND owner_token = ? AND state = 'processing'`,
+      ).bind(now, actor.orgId, connector.id, direction, externalDeliveryId, ownerToken),
+    ]);
     await recordRoomActivity(
       c.env.DB,
       actor,
       ok ? `w5.tool.sync.${direction}` : "w5.tool.sync.failed",
       `${connector.provider}:${externalDeliveryId}`,
     );
+
+    if (egressError) {
+      return jsonError(c, 400, egressError.code, egressError.message);
+    }
 
     if (!ok) {
       return c.json(

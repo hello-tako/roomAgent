@@ -14,7 +14,9 @@ import {
   createIpPinnedFetch,
   protectSigningSecret,
   resolveAndPinSafeEgressTarget,
+  resolveTrustedEgressProvider,
   revealSigningSecret,
+  type TrustedEgressProvider,
 } from "./webhooks-route";
 
 const MAX_A2A_BODY_BYTES = 65_536;
@@ -1040,7 +1042,13 @@ export async function dispatchA2APushNotifications(
   fetcher: typeof fetch = fetch,
   timeoutMs: number = A2A_PUSH_TIMEOUT_MS,
   dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
-): Promise<{ attempted: number; delivered: number }> {
+  egressProvider?: TrustedEgressProvider,
+): Promise<{ attempted: number; delivered: number; blockedReason?: string }> {
+  const egress = resolveTrustedEgressProvider(egressProvider);
+  if ("ok" in egress) {
+    return { attempted: 0, delivered: 0, blockedReason: egress.reason };
+  }
+  const outboundFetcher = egress.fetcher;
   const rows = await env.DB.prepare(
     `SELECT id, push_url, push_token_hash, context_id, room_id
      FROM a2a_tasks
@@ -1075,9 +1083,10 @@ export async function dispatchA2APushNotifications(
         typeof payload.event_id === "string" ? payload.event_id : `${taskId}:${eventType}`,
         eventType,
         payload,
-        fetcher,
+        outboundFetcher,
         timeoutMs,
         dnsFetcher,
+        egressProvider,
       );
       if (outcome) {
         if (outcome === "delivered") {
@@ -1113,7 +1122,7 @@ export async function dispatchA2APushNotifications(
           headers["x-a2a-notification-token"] = notificationToken;
         }
         const pinnedFetcher = createIpPinnedFetch(
-          fetcher,
+          outboundFetcher,
           pinned.hostname,
           pinned.pinnedIps,
           dnsFetcher,

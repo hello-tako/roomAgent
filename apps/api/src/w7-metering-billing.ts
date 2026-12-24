@@ -183,6 +183,22 @@ interface OverageLedgerRow {
   estimated_cents: number;
   billed_status: W7BilledStatus;
   created_at: string;
+  source_event_id?: string;
+}
+
+interface UsageEventRow {
+  event_id: string;
+  org_id: string;
+  period_ym: string;
+  created_at: string;
+  status: "pending" | "metered" | "completed";
+  payload_json: string;
+  previous_meter_json: string;
+  live_snapshot_json: string;
+  quota_snapshot_json: string;
+  rate_snapshot_json: string;
+  overage_enabled: number;
+  completed_at: string | null;
 }
 
 export interface W7PlanSpec {
@@ -248,6 +264,13 @@ const ACTIVE_TASK_STATES = new Set([
 
 const recordMeterSchema = z
   .object({
+    event_id: z
+      .string()
+      .trim()
+      .min(8)
+      .max(160)
+      .regex(/^[A-Za-z0-9_.:-]+$/)
+      .optional(),
     period_ym: z.string().regex(PERIOD_YM_RE, "period_ym must be YYYY-MM").optional(),
     agent_messages: z.number().int().min(0).max(10_000_000).optional().default(0),
     tasks_completed: z.number().int().min(0).max(10_000_000).optional().default(0),
@@ -495,6 +518,22 @@ function estimateOverageMetricCents(
     return ratePerGbCents > 0 ? Math.ceil((overageUnits / GIB_BYTES) * ratePerGbCents) : 0;
   }
   return Math.round(overageUnits * overageRateCentsFor(env, metric));
+}
+
+function estimateOveragePerUnitCents(env: W7Env, metric: W7OverageMetric): number {
+  if (!isOverageEnabled(env)) return 0;
+  if (metric !== "storage_bytes") return overageRateCentsFor(env, metric);
+  const gbRaw = env.OVERAGE_RATE_STORAGE_GB_CENTS ?? env.OVERAGE_RATE_STORAGE_GIB_CENTS;
+  if (gbRaw !== undefined) {
+    const ratePerGbCents = envInt(gbRaw, 25);
+    return ratePerGbCents > 0 ? ratePerGbCents / GIB_BYTES : 0;
+  }
+  const byteRaw = env.OVERAGE_RATE_STORAGE_BYTE_CENTS ?? env.OVERAGE_RATE_STORAGE_BYTES_CENTS;
+  if (byteRaw !== undefined) {
+    const parsed = Number(byteRaw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+  return 25 / GIB_BYTES;
 }
 
 function jsonErr(
@@ -1186,6 +1225,7 @@ export async function recordServerUsageMeters(
   env: Env,
   orgId: string,
   rawDelta: {
+    event_id?: string;
     period_ym?: string;
     agent_messages?: number;
     tasks_completed?: number;
@@ -1211,43 +1251,27 @@ export async function recordServerUsageMeters(
   const nowIso = new Date().toISOString();
   const periodYm = input.period_ym ?? nowIso.slice(0, 7);
 
-  const updated = await env.DB.prepare(
-    `INSERT INTO w7_usage_meters (
-       org_id, period_ym, agent_messages, tasks_completed, runner_minutes,
-       storage_bytes, packs_installed, integrations_active, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(org_id, period_ym) DO UPDATE SET
-       agent_messages = w7_usage_meters.agent_messages + excluded.agent_messages,
-       tasks_completed = w7_usage_meters.tasks_completed + excluded.tasks_completed,
-       runner_minutes = w7_usage_meters.runner_minutes + excluded.runner_minutes,
-       storage_bytes = w7_usage_meters.storage_bytes + excluded.storage_bytes,
-       packs_installed = w7_usage_meters.packs_installed + excluded.packs_installed,
-       integrations_active = w7_usage_meters.integrations_active + excluded.integrations_active,
-       updated_at = excluded.updated_at
-     RETURNING *`,
-  )
-    .bind(
-      orgId,
-      periodYm,
-      input.agent_messages,
-      input.tasks_completed,
-      input.runner_minutes,
-      input.storage_bytes,
-      input.packs_installed,
-      input.integrations_active,
-      nowIso,
-    )
-    .first<UsageMeterRow>();
-
-  if (!updated) return null;
+  // Schema is migration-owned. Request paths must never execute DDL. Legacy callers without
+  // an event id receive a unique id, while retriable producers must pass their stable id.
+  const eventId = input.event_id?.trim() || `legacy:${orgId}:${periodYm}:${randomHex(16)}`;
+  const storageEventId = `${orgId}:${eventId}`;
+  const eventPayload = {
+    agent_messages: input.agent_messages,
+    tasks_completed: input.tasks_completed,
+    runner_minutes: input.runner_minutes,
+    storage_bytes: input.storage_bytes,
+    packs_installed: input.packs_installed,
+    integrations_active: input.integrations_active,
+  };
+  const payloadJson = JSON.stringify(eventPayload);
 
   const w7Env = env as W7Env;
   const useEdgeCache = isUltraFlagEnabled(env, "V9_EDGE_PERF_ENABLED");
   const mutatesResourceCounts =
-    input.packs_installed !== 0 ||
-    input.integrations_active !== 0 ||
-    input.storage_bytes !== 0 ||
-    input.tasks_completed !== 0;
+    eventPayload.packs_installed !== 0 ||
+    eventPayload.integrations_active !== 0 ||
+    eventPayload.storage_bytes !== 0 ||
+    eventPayload.tasks_completed !== 0;
 
   let subRow: SubscriptionV2Row | null;
   let live: W7LiveAggregates;
@@ -1263,9 +1287,7 @@ export async function recordServerUsageMeters(
       subRow = cached.subRow;
       live = cached.live;
     } else {
-      if (cached && orgMap) {
-        orgMap.delete(orgId);
-      }
+      if (cached && orgMap) orgMap.delete(orgId);
       [subRow, live] = await Promise.all([
         getSubscriptionRow(env.DB, orgId),
         computeLiveAggregates(env.DB, orgId, periodYm),
@@ -1277,9 +1299,7 @@ export async function recordServerUsageMeters(
         }
         if (orgMap.size >= W7_LIVE_AGGREGATE_CACHE_MAX_ORGS && !orgMap.has(orgId)) {
           const oldestKey = orgMap.keys().next().value;
-          if (oldestKey !== undefined) {
-            orgMap.delete(oldestKey);
-          }
+          if (oldestKey !== undefined) orgMap.delete(oldestKey);
         }
         orgMap.set(orgId, {
           expiresAt: Date.now() + W7_LIVE_AGGREGATE_CACHE_TTL_MS,
@@ -1295,84 +1315,200 @@ export async function recordServerUsageMeters(
       computeLiveAggregates(env.DB, orgId, periodYm),
     ]);
   }
+
   const effective = resolveEffectivePlanState(subRow);
   const quotas = effectiveQuotas(w7Env, effective.planCode, effective.seatQuantity);
+  const quotaSnapshot = Object.fromEntries(
+    OVERAGE_METRICS.map((metric) => [metric, quotas[metric]]),
+  ) as Record<W7OverageMetric, number>;
+  const overageEnabledAtEvent = isOverageEnabled(w7Env);
+  const rateSnapshot = Object.fromEntries(
+    OVERAGE_METRICS.map((metric) => [
+      metric,
+      {
+        unit_rate_cents: overageEnabledAtEvent ? overageRateCentsFor(w7Env, metric) : 0,
+        estimate_per_unit_cents: overageEnabledAtEvent
+          ? estimateOveragePerUnitCents(w7Env, metric)
+          : 0,
+      },
+    ]),
+  ) as Record<W7OverageMetric, { unit_rate_cents: number; estimate_per_unit_cents: number }>;
+  const liveSnapshot = {
+    tasks_completed: live.tasks_completed,
+    storage_bytes: live.storage_bytes,
+  };
 
-  const prevMeter = {
-    agent_messages: Math.max(0, Number(updated.agent_messages) - input.agent_messages),
-    tasks_completed: Math.max(0, Number(updated.tasks_completed) - input.tasks_completed),
-    runner_minutes: Math.max(0, Number(updated.runner_minutes) - input.runner_minutes),
-    storage_bytes: Math.max(0, Number(updated.storage_bytes) - input.storage_bytes),
-    packs_installed: Math.max(0, Number(updated.packs_installed) - input.packs_installed),
-    integrations_active: Math.max(
-      0,
-      Number(updated.integrations_active) - input.integrations_active,
+  // The AFTER INSERT trigger snapshots the previous meter and applies the delta in the same
+  // SQLite transaction. If either write fails, the event claim also rolls back.
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO w7_usage_events (
+       event_id, org_id, period_ym, created_at, payload_json,
+       live_snapshot_json, quota_snapshot_json, rate_snapshot_json, overage_enabled
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      storageEventId,
+      orgId,
+      periodYm,
+      nowIso,
+      payloadJson,
+      JSON.stringify(liveSnapshot),
+      JSON.stringify(quotaSnapshot),
+      JSON.stringify(rateSnapshot),
+      overageEnabledAtEvent ? 1 : 0,
+    )
+    .run();
+
+  const event = await env.DB.prepare(
+    `SELECT event_id, org_id, period_ym, created_at, status, payload_json,
+            previous_meter_json, live_snapshot_json, quota_snapshot_json,
+            rate_snapshot_json, overage_enabled, completed_at
+       FROM w7_usage_events
+      WHERE event_id = ? AND org_id = ?`,
+  )
+    .bind(storageEventId, orgId)
+    .first<UsageEventRow>();
+  if (
+    !event ||
+    event.period_ym !== periodYm ||
+    event.payload_json !== payloadJson ||
+    (event.status !== "metered" && event.status !== "completed")
+  ) {
+    return null;
+  }
+
+  let previousMeter: typeof eventPayload;
+  let eventLive: typeof liveSnapshot;
+  let eventQuotas: Record<W7OverageMetric, number>;
+  let eventRates: Record<
+    W7OverageMetric,
+    { unit_rate_cents: number; estimate_per_unit_cents: number }
+  >;
+  try {
+    previousMeter = JSON.parse(event.previous_meter_json) as typeof eventPayload;
+    eventLive = JSON.parse(event.live_snapshot_json) as typeof liveSnapshot;
+    eventQuotas = JSON.parse(event.quota_snapshot_json) as Record<W7OverageMetric, number>;
+    eventRates = JSON.parse(event.rate_snapshot_json) as Record<
+      W7OverageMetric,
+      { unit_rate_cents: number; estimate_per_unit_cents: number }
+    >;
+  } catch {
+    return null;
+  }
+  if (
+    !Object.values(previousMeter).every(Number.isFinite) ||
+    !Object.values(eventLive).every(Number.isFinite) ||
+    !OVERAGE_METRICS.every(
+      (metric) =>
+        Number.isFinite(eventQuotas[metric]) &&
+        Number.isFinite(eventRates[metric]?.unit_rate_cents) &&
+        Number.isFinite(eventRates[metric]?.estimate_per_unit_cents),
+    )
+  ) {
+    return null;
+  }
+
+  const updated = await env.DB.prepare(
+    `SELECT * FROM w7_usage_meters WHERE org_id = ? AND period_ym = ?`,
+  )
+    .bind(orgId, periodYm)
+    .first<UsageMeterRow>();
+  if (!updated) return null;
+
+  const previousUsage: Record<W7OverageMetric, number> = {
+    agent_messages: previousMeter.agent_messages,
+    tasks_completed: Math.max(previousMeter.tasks_completed, eventLive.tasks_completed),
+    runner_minutes: previousMeter.runner_minutes,
+    storage_bytes: Math.max(previousMeter.storage_bytes, eventLive.storage_bytes),
+  };
+  const eventNextUsage: Record<W7OverageMetric, number> = {
+    agent_messages: previousMeter.agent_messages + eventPayload.agent_messages,
+    tasks_completed: Math.max(
+      previousMeter.tasks_completed + eventPayload.tasks_completed,
+      eventLive.tasks_completed,
+    ),
+    runner_minutes: previousMeter.runner_minutes + eventPayload.runner_minutes,
+    storage_bytes: Math.max(
+      previousMeter.storage_bytes + eventPayload.storage_bytes,
+      eventLive.storage_bytes,
     ),
   };
-
-  const prevUsage: Record<W7OverageMetric, number> = {
-    agent_messages: prevMeter.agent_messages,
-    tasks_completed: Math.max(prevMeter.tasks_completed, live.tasks_completed),
-    runner_minutes: prevMeter.runner_minutes,
-    storage_bytes: Math.max(prevMeter.storage_bytes, live.storage_bytes),
-  };
-
-  const nextUsage: Record<W7OverageMetric, number> = {
+  const currentUsage: Record<W7OverageMetric, number> = {
     agent_messages: Number(updated.agent_messages),
     tasks_completed: Math.max(Number(updated.tasks_completed), live.tasks_completed),
     runner_minutes: Number(updated.runner_minutes),
     storage_bytes: Math.max(Number(updated.storage_bytes), live.storage_bytes),
   };
+  const overage = computeOveragePreview(w7Env, currentUsage, quotas);
 
-  const overage = computeOveragePreview(w7Env, nextUsage, quotas);
-
-  const recordedLedger: OverageLedgerRow[] = [];
-  if (isOverageEnabled(w7Env)) {
+  const ledgerCandidates: OverageLedgerRow[] = [];
+  if (event.overage_enabled === 1) {
     for (const metric of OVERAGE_METRICS) {
-      const includedUnits = quotas[metric];
-      const prevTotal = prevUsage[metric];
-      const nextTotal = nextUsage[metric];
-      const deltaOverage = Math.max(0, nextTotal - Math.max(includedUnits, prevTotal));
-      if (deltaOverage > 0) {
-        const unitRateCents = overageRateCentsFor(w7Env, metric);
-        const estimatedCents = estimateOverageMetricCents(w7Env, metric, deltaOverage);
-        const ledgerRow: OverageLedgerRow = {
-          id: `ovg_${randomHex(12)}`,
-          org_id: orgId,
-          period_ym: periodYm,
-          metric,
-          included_units: includedUnits,
-          used_units: nextTotal,
-          overage_units: deltaOverage,
-          unit_rate_cents: unitRateCents,
-          estimated_cents: estimatedCents,
-          billed_status: "recorded_preview",
-          created_at: nowIso,
-        };
-        await env.DB.prepare(
-          `INSERT INTO w7_overage_ledger (
-             id, org_id, period_ym, metric, included_units, used_units,
-             overage_units, unit_rate_cents, estimated_cents, billed_status, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-          .bind(
-            ledgerRow.id,
-            ledgerRow.org_id,
-            ledgerRow.period_ym,
-            ledgerRow.metric,
-            ledgerRow.included_units,
-            ledgerRow.used_units,
-            ledgerRow.overage_units,
-            ledgerRow.unit_rate_cents,
-            ledgerRow.estimated_cents,
-            ledgerRow.billed_status,
-            ledgerRow.created_at,
-          )
-          .run();
-        recordedLedger.push(ledgerRow);
-      }
+      const includedUnits = eventQuotas[metric];
+      const nextTotal = eventNextUsage[metric];
+      const deltaOverage = Math.max(0, nextTotal - Math.max(includedUnits, previousUsage[metric]));
+      if (deltaOverage <= 0) continue;
+      const rates = eventRates[metric];
+      const estimatedCents =
+        metric === "storage_bytes"
+          ? Math.ceil(deltaOverage * rates.estimate_per_unit_cents)
+          : Math.round(deltaOverage * rates.estimate_per_unit_cents);
+      ledgerCandidates.push({
+        id: `ovg_${randomHex(12)}`,
+        org_id: orgId,
+        period_ym: periodYm,
+        metric,
+        included_units: includedUnits,
+        used_units: nextTotal,
+        overage_units: deltaOverage,
+        unit_rate_cents: rates.unit_rate_cents,
+        estimated_cents: estimatedCents,
+        billed_status: "recorded_preview",
+        created_at: event.created_at,
+        source_event_id: storageEventId,
+      });
     }
   }
+
+  // Ledger rows and completion state commit together. A failed ledger insert leaves the event
+  // in "metered" so a replay can reconstruct the exact original ledger from stored snapshots.
+  const completionStatements = ledgerCandidates.map((row) =>
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO w7_overage_ledger (
+         id, org_id, period_ym, metric, included_units, used_units,
+         overage_units, unit_rate_cents, estimated_cents, billed_status, created_at, source_event_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      row.id,
+      row.org_id,
+      row.period_ym,
+      row.metric,
+      row.included_units,
+      row.used_units,
+      row.overage_units,
+      row.unit_rate_cents,
+      row.estimated_cents,
+      row.billed_status,
+      row.created_at,
+      storageEventId,
+    ),
+  );
+  completionStatements.push(
+    env.DB.prepare(
+      `UPDATE w7_usage_events
+          SET status = 'completed', completed_at = COALESCE(completed_at, ?)
+        WHERE event_id = ? AND org_id = ? AND status IN ('metered', 'completed')`,
+    ).bind(nowIso, storageEventId, orgId),
+  );
+  await env.DB.batch(completionStatements);
+
+  const ledgerResult = await env.DB.prepare(
+    `SELECT * FROM w7_overage_ledger
+      WHERE org_id = ? AND period_ym = ? AND source_event_id = ?
+      ORDER BY metric`,
+  )
+    .bind(orgId, periodYm, storageEventId)
+    .all<OverageLedgerRow>();
 
   return {
     org_id: orgId,
@@ -1382,7 +1518,7 @@ export async function recordServerUsageMeters(
     estimated_cents: overage.estimated_cents,
     billed_status: overage.billed_status,
     overage_items: overage.items,
-    recorded_ledger: recordedLedger,
+    recorded_ledger: ledgerResult.results ?? [],
   };
 }
 
@@ -1516,7 +1652,14 @@ export function registerW7MeteringBillingRoutes(
       return jsonErr(c, 400, "INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input.");
     }
 
-    const recorded = await recordServerUsageMeters(c.env, orgId, parsed.data);
+    const eventId = c.req.header("idempotency-key") ?? (rawBody.event_id as string | undefined);
+    if (!eventId) {
+      return jsonErr(c, 400, "INVALID_IDEMPOTENCY_KEY", "A stable usage event id is required.");
+    }
+    const recorded = await recordServerUsageMeters(c.env, orgId, {
+      ...parsed.data,
+      event_id: eventId,
+    });
     if (!recorded) {
       return jsonErr(c, 500, "METERING_WRITE_FAILED", "Could not update usage meters.");
     }
@@ -1950,6 +2093,7 @@ export function registerW7MeteringBillingRoutes(
       actorUserId: actor.actorId,
       invoiceId: parsed.data.invoice_id,
       reason: parsed.data.reason,
+      callerIdempotencyKey: c.req.header("idempotency-key"),
       requireBillingEnabled: false,
       fetcher: options.fetcher,
     });

@@ -2,6 +2,7 @@
  * V14 Phase 1 Tests: Unified Nervous System Coalescing Outbox, Canonical `wake_events=2`,
  * Progress-Aware Anti-Loop, Autopilot Modes (L1/L2/L3), and 1-Click Breaker Reset (V14-011 & V14-012).
  */
+import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
@@ -158,7 +159,8 @@ describe("V14-011 & V14-012: Coalescing Outbox, wake_events=2 & Progress-Aware A
       force: true,
     });
     expect(whilePaused.dispatched).toBe(0);
-    expect(whilePaused.throttled).toBe(1);
+    // The already-streamed queue retry and the new paused message remain separate durable batches.
+    expect(whilePaused.throttled).toBe(2);
 
     const resumed = await stub.applyControl({ ...owner, roomId: room.id, action: "resume" });
     expect(resumed.decision).toBe("ALLOW");
@@ -168,6 +170,13 @@ describe("V14-011 & V14-012: Coalescing Outbox, wake_events=2 & Progress-Aware A
       force: true,
     });
     expect(afterResume.dispatched).toBe(1);
+    await new Promise((r) => setTimeout(r, 40));
+    const resumedWakeFrames = received.filter((f) => f.v === 2 && f.type === "wake.dispatch");
+    expect(resumedWakeFrames).toHaveLength(2);
+    expect(resumedWakeFrames[1]!.coalesced_count).toBe(1);
+    expect(String((resumedWakeFrames[1]!.data as Record<string, unknown>).body ?? "")).toContain(
+      "queued while paused",
+    );
 
     // Invalid autopilot/turn payloads MUST return 400 INVALID_INPUT (M7)
     expect(
@@ -199,6 +208,72 @@ describe("V14-011 & V14-012: Coalescing Outbox, wake_events=2 & Progress-Aware A
     ).toBe(400);
 
     clientWs.close();
+  });
+
+  it("retains sent and dead wake outbox rows when later batches are appended", async () => {
+    const { org, owner, room, stub, coder, token } = await setupAutopilotRoom("v14-outbox-history");
+    const autopilot = await api(`/orgs/${org.id}/rooms/${room.id}/autopilot`, {
+      method: "PUT",
+      token,
+      json: { autopilot_mode: "L2" },
+    });
+    expect(autopilot.status).toBe(200);
+    const postWake = (key: string, body: string) =>
+      stub.postMessage({
+        ...owner,
+        roomId: room.id,
+        body,
+        mentionsJson: JSON.stringify([coder.id]),
+        idempotencyKey: key,
+      });
+    const readRows = () =>
+      runInDurableObject(stub, (_, state) =>
+        state.storage.sql
+          .exec<{ id: string; delivery_status: string }>(
+            `SELECT id, delivery_status FROM room_wake_outbox
+             WHERE org_id = ? AND room_id = ? AND target_employee_id = ? AND lane = 'P0'`,
+            org.id,
+            room.id,
+            coder.id,
+          )
+          .toArray(),
+      );
+
+    expect((await postWake("v14_outbox_first", "@Coder first batch")).decision).toBe("ALLOW");
+    const initialRows = await readRows();
+    expect(initialRows).toHaveLength(1);
+    const sentId = initialRows[0]!.id;
+    await runInDurableObject(stub, (_, state) =>
+      state.storage.sql.exec(
+        `UPDATE room_wake_outbox
+         SET delivery_status = 'sent', stream_accepted = 1, queue_accepted = 1
+         WHERE id = ?`,
+        sentId,
+      ),
+    );
+
+    expect((await postWake("v14_outbox_second", "@Coder second batch")).decision).toBe("ALLOW");
+    let rows = await readRows();
+    expect(rows).toHaveLength(2);
+    expect(rows.find((row) => row.id === sentId)?.delivery_status).toBe("sent");
+    const deadId = rows.find((row) => row.id !== sentId)!.id;
+    await runInDurableObject(stub, (_, state) =>
+      state.storage.sql.exec(
+        `UPDATE room_wake_outbox SET delivery_status = 'dead', attempts = 10 WHERE id = ?`,
+        deadId,
+      ),
+    );
+
+    expect((await postWake("v14_outbox_third", "@Coder third batch")).decision).toBe("ALLOW");
+    rows = await readRows();
+    expect(rows).toHaveLength(3);
+    expect(rows.find((row) => row.id === sentId)?.delivery_status).toBe("sent");
+    expect(rows.find((row) => row.id === deadId)?.delivery_status).toBe("dead");
+    expect(
+      rows.some(
+        (row) => row.id !== sentId && row.id !== deadId && row.delivery_status === "pending",
+      ),
+    ).toBe(true);
   });
 
   it("allows 10+ productive coder->reviewer->fix->pass mission hops without TURN_CAP while tripping IDLE_CHAT_LOOP at turn 4 and REVIEW_DEADLOCK at 4 identical rejects", async () => {

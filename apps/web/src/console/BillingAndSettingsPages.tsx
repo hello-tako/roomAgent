@@ -364,6 +364,13 @@ export function SettingsPage() {
       );
       pushToast({ tone: "warning", title: "Workspace permanently deleted" });
     } catch (err) {
+      if (err instanceof ApiError && err.details?.deletion_status === "deletion_cleanup_pending") {
+        setPrivacyPolicy((prev) =>
+          prev
+            ? { ...prev, deletion_status: "deletion_cleanup_pending", can_execute: false }
+            : prev,
+        );
+      }
       if (err instanceof ApiError && err.status === 404) {
         setPrivacyFeature("disabled");
         setPrivacyError(null);
@@ -519,7 +526,9 @@ export function SettingsPage() {
     }
   };
 
+  const deletionCleanupPending = privacyPolicy?.deletion_status === "deletion_cleanup_pending";
   const deletionScheduled =
+    deletionCleanupPending ||
     privacyPolicy?.deletion_status === "pending_deletion" ||
     (Boolean(privacyPolicy?.deletion_scheduled_for) &&
       !privacyPolicy?.deletion_cancelled_at &&
@@ -726,6 +735,8 @@ export function SettingsPage() {
             <Badge tone="danger">Error</Badge>
           ) : privacyPolicy?.deletion_status === "deleted" ? (
             <Badge tone="danger">Deleted</Badge>
+          ) : deletionCleanupPending ? (
+            <Badge tone="danger">Cleanup in progress</Badge>
           ) : deletionScheduled ? (
             <Badge tone="danger">Deletion scheduled</Badge>
           ) : (
@@ -878,10 +889,14 @@ export function SettingsPage() {
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="text-[13.5px] font-semibold text-[var(--k-danger)]">
-                      Workspace deletion scheduled
+                      {deletionCleanupPending
+                        ? "Workspace deletion cleanup in progress"
+                        : "Workspace deletion scheduled"}
                     </div>
-                    <p className="mt-0.5 font-mono text-[12px] text-[var(--k-text-secondary)]">
-                      Scheduled for {privacyPolicy?.deletion_scheduled_for} (7-day grace window).
+                    <p className="mt-0.5 text-[12px] text-[var(--k-text-secondary)]">
+                      {deletionCleanupPending
+                        ? "Cleanup has started. Cancellation is no longer available."
+                        : `Scheduled for ${privacyPolicy?.deletion_scheduled_for} (7-day grace window).`}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -896,14 +911,16 @@ export function SettingsPage() {
                         Execute permanent deletion
                       </button>
                     )}
-                    <button
-                      type="button"
-                      disabled={privacyBusy}
-                      onClick={() => void handleCancelDeletion()}
-                      className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text)] disabled:opacity-50"
-                    >
-                      Cancel deletion request
-                    </button>
+                    {!deletionCleanupPending && (
+                      <button
+                        type="button"
+                        disabled={privacyBusy}
+                        onClick={() => void handleCancelDeletion()}
+                        className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text)] disabled:opacity-50"
+                      >
+                        Cancel deletion request
+                      </button>
+                    )}
                   </div>
                 </div>
               ) : privacyPolicy?.deletion_status === "deleted" ? (

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { setTestOtpDeliveryHook } from "../src/email-otp-route";
 import { COOKIE_SESSION_NAME, CSRF_COOKIE_NAME } from "../src/http-principal";
 import worker from "../src/index";
+import { acceptInviteForVerifiedUser } from "../src/members-route";
 import { createStudio, organizationStub } from "./helpers";
 
 // Synthetic fixtures only; zero secret-shaped literals and zero D1 shims.
@@ -325,26 +326,42 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
     expect(wsRes.status).toBe(200);
     expect(((await wsRes.json()) as { workspaces: unknown[] }).workspaces).toEqual([]);
 
-    const acceptRes = await callApi(
-      "/oauth/google/accept-invite",
-      {
-        method: "POST",
-        headers: {
-          cookie: `oauth_pending_google=${cb.pendingCookie}`,
-          origin: WEB_ORIGIN,
-          "x-kumiro-bff": "1",
-          "content-type": "application/json",
+    const pendingTokenDigest = await sha256Hex(cb.pendingCookie);
+    const staleClaimId = `stale-${randomHex(12)}`;
+    const claimedAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    const claimNow = new Date().toISOString();
+    const staleClaim = await env.DB.prepare(
+      `UPDATE oauth_pending_logins SET claimed_at = ?, claim_id = ?
+       WHERE token_digest = ? AND consumed_at IS NULL AND expires_at > ?`,
+    )
+      .bind(claimedAt, staleClaimId, pendingTokenDigest, claimNow)
+      .run();
+    expect(staleClaim.meta.changes).toBe(1);
+
+    const sendAcceptInvite = () =>
+      callApi(
+        "/oauth/google/accept-invite",
+        {
+          method: "POST",
+          headers: {
+            cookie: `oauth_pending_google=${cb.pendingCookie}`,
+            origin: WEB_ORIGIN,
+            "x-kumiro-bff": "1",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            invite_token: memberInvite.rawToken,
+            source: "signup",
+            terms_accepted: true,
+            terms_version: "2026-12-17",
+            privacy_version: "2026-12-17",
+          }),
         },
-        body: JSON.stringify({
-          invite_token: memberInvite.rawToken,
-          source: "signup",
-          terms_accepted: true,
-          terms_version: "2026-12-17",
-          privacy_version: "2026-12-17",
-        }),
-      },
-      testEnv,
-    );
+        testEnv,
+      );
+    const concurrentAccepts = await Promise.all([sendAcceptInvite(), sendAcceptInvite()]);
+    expect(concurrentAccepts.map((res) => res.status).sort((a, b) => a - b)).toEqual([200, 401]);
+    const acceptRes = concurrentAccepts.find((res) => res.status === 200)!;
     expect(acceptRes.status).toBe(200);
     const accepted = (await acceptRes.json()) as {
       workspace: { id: string; name: string };
@@ -380,11 +397,27 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
 
     // Pending login row was consumed.
     const pendingRow = await env.DB.prepare(
-      `SELECT consumed_at, oauth_identity_id FROM oauth_pending_logins WHERE token_digest = ?`,
+      `SELECT consumed_at, oauth_identity_id, claimed_at, claim_id
+       FROM oauth_pending_logins WHERE token_digest = ?`,
     )
       .bind(await sha256Hex(cb.pendingCookie))
-      .first<{ consumed_at: string | null; oauth_identity_id: string }>();
+      .first<{
+        consumed_at: string | null;
+        oauth_identity_id: string;
+        claimed_at: string | null;
+        claim_id: string | null;
+      }>();
     expect(pendingRow?.consumed_at).toBeTruthy();
+    expect(pendingRow?.claimed_at).toBeNull();
+    expect(pendingRow?.claim_id).toBeNull();
+
+    const staleOwnerConsume = await env.DB.prepare(
+      `UPDATE oauth_pending_logins SET consumed_at = ?, claimed_at = NULL, claim_id = NULL
+       WHERE token_digest = ? AND claim_id = ? AND consumed_at IS NULL AND expires_at > ?`,
+    )
+      .bind(new Date().toISOString(), pendingTokenDigest, staleClaimId, new Date().toISOString())
+      .run();
+    expect(staleOwnerConsume.meta.changes).toBe(0);
 
     // Non-owner did not write into oauth_workspace_links.
     const linkCount = await env.DB.prepare(
@@ -455,6 +488,63 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
     expect(acceptOwnerRes.status).toBe(200);
     expect(readSetCookie(acceptOwnerRes.headers, COOKIE_SESSION_NAME)).toBeTruthy();
     expect(await memberCount(testEnv, org.id, ownerBearer)).toBe(3);
+  });
+
+  it("does not consume an invite or upsert membership when its OAuth claim has been taken over", async () => {
+    const testEnv = makeEnv();
+    const { org } = await createStudio("Stale Claim Invite Org");
+    const ownerBearer = await issueBearer(org.id, org.createdByUserId);
+    const inviteeEmail = `stale-owner-${randomHex(4)}@example.invalid`;
+    const { inviteId, rawToken } = await createInvite(
+      testEnv,
+      org.id,
+      ownerBearer,
+      inviteeEmail,
+      "member",
+    );
+    const callback = await runGoogleOAuthCallback(
+      testEnv,
+      `goog-stale-${randomHex(6)}`,
+      inviteeEmail,
+      "Stale Claim Invitee",
+    );
+    const tokenDigest = await sha256Hex(callback.pendingCookie);
+    const pending = await env.DB.prepare(
+      `SELECT user_id FROM oauth_pending_logins WHERE token_digest = ?`,
+    )
+      .bind(tokenDigest)
+      .first<{ user_id: string }>();
+    expect(pending?.user_id).toBeTruthy();
+
+    const currentOwnerId = `owner-${randomHex(12)}`;
+    const takeover = await env.DB.prepare(
+      `UPDATE oauth_pending_logins SET claimed_at = ?, claim_id = ?
+       WHERE token_digest = ? AND consumed_at IS NULL AND expires_at > ?`,
+    )
+      .bind(new Date().toISOString(), currentOwnerId, tokenDigest, new Date().toISOString())
+      .run();
+    expect(takeover.meta.changes).toBe(1);
+
+    const result = await acceptInviteForVerifiedUser(env, {
+      rawToken,
+      userId: pending!.user_id,
+      verifiedEmail: inviteeEmail,
+      requestId: "req_stale_claim_fixture",
+      pendingClaim: { tokenDigest, claimId: `stale-${randomHex(12)}` },
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      status: 401,
+      code: "OAUTH_SESSION_REQUIRED",
+    });
+
+    const invite = await env.DB.prepare(
+      `SELECT status, accepted_by_user_id FROM organization_human_invites WHERE id = ?`,
+    )
+      .bind(inviteId)
+      .first<{ status: string; accepted_by_user_id: string | null }>();
+    expect(invite).toEqual({ status: "pending", accepted_by_user_id: null });
+    expect(await memberCount(testEnv, org.id, ownerBearer)).toBe(1);
   });
 
   it("rejects wrong email (403), unknown/expired/replayed invite (404/410), and seat cap (402) with no session cookie", async () => {

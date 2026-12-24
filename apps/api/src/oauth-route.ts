@@ -71,10 +71,12 @@ type PendingRow = {
   oauth_identity_id: string | null;
   user_id: string | null;
   link_required: number;
+  claimed_at: string | null;
 };
 
 const STATE_TTL_SECONDS = 300;
 const PENDING_TTL_SECONDS = 600;
+const PENDING_CLAIM_LEASE_MS = 30_000;
 export const OAUTH_SESSION_TTL_SECONDS = 8 * 3600;
 const OAUTH_COOKIE_MAX_AGE_SECONDS = 604_800;
 const MAX_OAUTH_BODY_BYTES = 16_384;
@@ -359,7 +361,7 @@ async function readPending(c: Ctx, provider: Provider): Promise<PendingRow | nul
   if (!raw || !/^[A-Za-z0-9_-]{43}$/.test(raw)) return null;
   const row = await c.env.DB.prepare(
     `SELECT token_digest, provider, provider_subject, email, profile_name, oauth_identity_id,
-            user_id, link_required
+            user_id, link_required, claimed_at
      FROM oauth_pending_logins
      WHERE token_digest = ? AND consumed_at IS NULL AND expires_at > ?`,
   )
@@ -368,14 +370,50 @@ async function readPending(c: Ctx, provider: Provider): Promise<PendingRow | nul
   return row && row.provider === provider ? row : null;
 }
 
+/** Claim before side effects; the owner token fences stale workers after lease takeover. */
+async function claimPending(c: Ctx, row: PendingRow): Promise<string | null> {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const leaseCutoff = new Date(now.getTime() - PENDING_CLAIM_LEASE_MS).toISOString();
+  const claimId = crypto.randomUUID().replaceAll("-", "");
+  const result = await c.env.DB.prepare(
+    `UPDATE oauth_pending_logins SET claimed_at = ?, claim_id = ?
+     WHERE token_digest = ? AND consumed_at IS NULL AND expires_at > ?
+       AND (claimed_at IS NULL OR claimed_at <= ?)`,
+  )
+    .bind(nowIso, claimId, row.token_digest, nowIso, leaseCutoff)
+    .run();
+  return (result.meta?.changes ?? 0) === 1 ? claimId : null;
+}
+
+async function ownsPendingClaim(c: Ctx, row: PendingRow, claimId: string): Promise<boolean> {
+  const now = new Date().toISOString();
+  const owner = await c.env.DB.prepare(
+    `SELECT 1 AS owned FROM oauth_pending_logins
+     WHERE token_digest = ? AND claim_id = ? AND consumed_at IS NULL AND expires_at > ?`,
+  )
+    .bind(row.token_digest, claimId, now)
+    .first<{ owned: number }>();
+  return Boolean(owner?.owned);
+}
+
+async function releasePendingClaim(c: Ctx, row: PendingRow, claimId: string): Promise<void> {
+  await c.env.DB.prepare(
+    `UPDATE oauth_pending_logins SET claimed_at = NULL, claim_id = NULL
+     WHERE token_digest = ? AND claim_id = ? AND consumed_at IS NULL`,
+  )
+    .bind(row.token_digest, claimId)
+    .run();
+}
+
 /** Single use: exactly one request can consume a pending sign-in. */
-async function consumePending(c: Ctx, row: PendingRow): Promise<boolean> {
+async function consumePending(c: Ctx, row: PendingRow, claimId: string): Promise<boolean> {
   const now = new Date().toISOString();
   const result = await c.env.DB.prepare(
-    `UPDATE oauth_pending_logins SET consumed_at = ?
-     WHERE token_digest = ? AND consumed_at IS NULL AND expires_at > ?`,
+    `UPDATE oauth_pending_logins SET consumed_at = ?, claimed_at = NULL, claim_id = NULL
+     WHERE token_digest = ? AND claim_id = ? AND consumed_at IS NULL AND expires_at > ?`,
   )
-    .bind(now, row.token_digest, now)
+    .bind(now, row.token_digest, claimId, now)
     .run();
   const providerCookie = pendingCookieName(row.provider);
   const header = c.req.header("cookie");
@@ -829,9 +867,12 @@ async function linkAndIssue(
   status: 200 | 201 = 201,
   extra: Record<string, unknown> = {},
   isOwner = true,
+  claimStillOwned?: () => Promise<boolean>,
 ) {
   const nowIso = new Date().toISOString();
   const orgStub = c.env.ORGANIZATION.getByName(`org:${workspaceId}`);
+  const ensureClaimOwner = async () => !claimStillOwned || (await claimStillOwned());
+  if (!(await ensureClaimOwner())) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   if (isOwner) {
     await c.env.DB.prepare(
       `INSERT INTO oauth_workspace_links (oauth_identity_id, linked_by_user_id, org_id, created_at)
@@ -840,9 +881,11 @@ async function linkAndIssue(
       .bind(identityId, userId, workspaceId, nowIso)
       .run();
   }
+  if (!(await ensureClaimOwner())) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   await c.env.DB.prepare("UPDATE oauth_identities SET last_login_at = ? WHERE id = ?")
     .bind(nowIso, identityId)
     .run();
+  if (!(await ensureClaimOwner())) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   // `oauth_workspace_links_owner` trigger (0026) and OrganizationDO.issueOAuthHumanSession currently
   // require `created_by_user_id`; active non-owner members use the trusted member-checked RPC.
   const issued = isOwner
@@ -857,6 +900,7 @@ async function linkAndIssue(
         userId,
         ttlSeconds: OAUTH_SESSION_TTL_SECONDS,
       });
+  if (!(await ensureClaimOwner())) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
@@ -865,6 +909,7 @@ async function linkAndIssue(
     return error(c, "TOTP_CHECK_FAILED", 503);
   }
   const familyId = crypto.randomUUID();
+  if (!(await ensureClaimOwner())) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   await c.env.DB.prepare(`UPDATE human_sessions SET family_id = ? WHERE id = ? AND org_id = ?`)
     .bind(familyId, issued.sessionId, workspaceId)
     .run();
@@ -1460,8 +1505,11 @@ async function session(c: Ctx) {
     .bind(workspaceId, pending.user_id, pending.user_id)
     .first<{ id: string; created_by_user_id: string }>();
   if (!member) return error(c, "WORKSPACE_FORBIDDEN", 403);
-  if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
-  return linkAndIssue(
+  const claimId = await claimPending(c, pending);
+  if (!claimId || !(await ownsPendingClaim(c, pending, claimId))) {
+    return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  }
+  const issued = await linkAndIssue(
     c,
     pending.oauth_identity_id,
     pending.user_id,
@@ -1469,7 +1517,10 @@ async function session(c: Ctx) {
     201,
     {},
     member.created_by_user_id === pending.user_id,
+    () => ownsPendingClaim(c, pending, claimId),
   );
+  if (!(await consumePending(c, pending, claimId))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  return issued;
 }
 
 async function buildLegalConsentStmts(
@@ -1564,7 +1615,10 @@ async function onboard(c: Ctx) {
   if ((createdCount === 0 || source === "signup") && !termsAccepted) {
     return error(c, "TERMS_REQUIRED", 400);
   }
-  if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  const claimId = await claimPending(c, pending);
+  if (!claimId || !(await ownsPendingClaim(c, pending, claimId))) {
+    return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  }
   const useFirstWorkspaceGuard = maxWorkspaces === 1 || (!firstWsRow && createdCount === 0);
   let orgId: string;
   try {
@@ -1574,6 +1628,7 @@ async function onboard(c: Ctx) {
     );
     orgId = org.id;
   } catch {
+    await releasePendingClaim(c, pending, claimId);
     return error(c, "WORKSPACE_EXISTS", 409);
   }
   const nowIso = new Date().toISOString();
@@ -1637,8 +1692,17 @@ async function onboard(c: Ctx) {
     );
   }
   if (postCreateStmts.length > 0) {
-    await c.env.DB.batch(postCreateStmts);
+    if (!(await ownsPendingClaim(c, pending, claimId))) {
+      return error(c, "OAUTH_SESSION_REQUIRED", 401);
+    }
+    try {
+      await c.env.DB.batch(postCreateStmts);
+    } catch (err) {
+      await releasePendingClaim(c, pending, claimId);
+      throw err;
+    }
   }
+  if (!(await consumePending(c, pending, claimId))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   if (
     createdCount === 0 &&
     isUltraFlagEnabled(c.env, "W8_SYSTEM_EMAILS_ENABLED") &&
@@ -1700,22 +1764,33 @@ async function acceptInvite(c: Ctx) {
       : "invite";
   const termsAccepted = body?.terms_accepted === true;
 
-  // Keep `pending` unconsumed if invite validation fails; the invite itself is atomically
-  // consumed inside `acceptInviteForVerifiedUser`, then `pending` is consumed before issuance.
-  const result = await acceptInviteForVerifiedUser(c.env, {
-    rawToken: inviteToken,
-    userId: pending.user_id,
-    verifiedEmail: pending.email,
-    requestId: c.get("requestId"),
-  });
+  const claimId = await claimPending(c, pending);
+  if (!claimId || !(await ownsPendingClaim(c, pending, claimId))) {
+    return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  }
+  // The claim owner token is required to consume this login after the invite mutation.
+  let result: Awaited<ReturnType<typeof acceptInviteForVerifiedUser>>;
+  try {
+    result = await acceptInviteForVerifiedUser(c.env, {
+      rawToken: inviteToken,
+      userId: pending.user_id,
+      verifiedEmail: pending.email,
+      requestId: c.get("requestId"),
+      pendingClaim: { tokenDigest: pending.token_digest, claimId },
+    });
+  } catch (err) {
+    await releasePendingClaim(c, pending, claimId);
+    throw err;
+  }
   if (!result.ok) {
+    await releasePendingClaim(c, pending, claimId);
     c.header("cache-control", "no-store");
     return c.json(result.body, result.status);
   }
-  if (!(await consumePending(c, pending))) {
-    return error(c, "OAUTH_SESSION_REQUIRED", 401);
-  }
   if (termsAccepted) {
+    if (!(await ownsPendingClaim(c, pending, claimId))) {
+      return error(c, "OAUTH_SESSION_REQUIRED", 401);
+    }
     const consentStmts = await buildLegalConsentStmts(c, {
       userId: pending.user_id,
       orgId: result.orgId,
@@ -1724,6 +1799,9 @@ async function acceptInvite(c: Ctx) {
       nowIso: new Date().toISOString(),
     });
     await c.env.DB.batch(consentStmts);
+  }
+  if (!(await consumePending(c, pending, claimId))) {
+    return error(c, "OAUTH_SESSION_REQUIRED", 401);
   }
   return linkAndIssue(
     c,
@@ -1795,7 +1873,10 @@ async function link(c: Ctx) {
     .bind(workspaceId, userId, userId)
     .first<{ id: string; created_by_user_id: string }>();
   if (!member) return error(c, "WORKSPACE_FORBIDDEN", 403);
-  if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  const claimId = await claimPending(c, pending);
+  if (!claimId || !(await ownsPendingClaim(c, pending, claimId))) {
+    return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  }
   let identityId = pending.oauth_identity_id;
   if (!identityId) {
     identityId = `oauth_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -1818,9 +1899,11 @@ async function link(c: Ctx) {
         )
         .run();
     } catch {
+      await releasePendingClaim(c, pending, claimId);
       return error(c, "IDENTITY_CONFLICT", 409);
     }
   }
+  if (!(await consumePending(c, pending, claimId))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   return linkAndIssue(
     c,
     identityId,

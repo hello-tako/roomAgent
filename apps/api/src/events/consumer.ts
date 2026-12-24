@@ -37,6 +37,7 @@ import {
   isPushDeliveryJob,
   recordPushDeadLetter,
 } from "../push-queue";
+import type { TrustedEgressProvider } from "../webhooks-route";
 import { DeliveryInProgress } from "../room-approvals";
 import { isUltraFlagEnabled } from "../ultra-flags";
 import {
@@ -297,11 +298,12 @@ export async function handleQueue(
   batch: MessageBatch<unknown>,
   env: EventBindings,
   ctx?: Pick<ExecutionContext, "waitUntil">,
+  testEgressProvider?: TrustedEgressProvider & { kind: "test" },
 ): Promise<void> {
   void ctx;
   for (const message of batch.messages) {
     try {
-      await dispatch(batch.queue, message, env);
+      await dispatch(batch.queue, message, env, testEgressProvider);
       message.ack();
     } catch (error) {
       if (error instanceof DeliveryInProgress) {
@@ -318,13 +320,14 @@ async function dispatch(
   queue: string,
   message: Message<unknown>,
   env: EventBindings,
+  testEgressProvider?: TrustedEgressProvider & { kind: "test" },
 ): Promise<void> {
   if (queue === DOMAIN_EVENTS_QUEUE || queue.endsWith("-domain-events")) {
     await consumeDomain(message, env);
     return;
   }
   if (queue === AGENT_DELIVERY_QUEUE || queue.endsWith("-agent-delivery")) {
-    await consumeDelivery(message, env);
+    await consumeDelivery(message, env, testEgressProvider);
     return;
   }
   if (queue === DEAD_LETTER_QUEUE || queue.endsWith("-dead-letter")) {
@@ -537,7 +540,7 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
     }
   }
   if (event.type === "task.completed" || event.type === "review.recorded") {
-    await autoExtractLessonFromEvent(env, event).catch(() => {});
+    await autoExtractLessonFromEvent(env, event);
   }
   if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")) {
     const isTaskDone = event.type === "task.completed";
@@ -570,13 +573,25 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
   }
 }
 
-async function consumeDelivery(message: Message<unknown>, env: EventBindings): Promise<void> {
+async function consumeDelivery(
+  message: Message<unknown>,
+  env: EventBindings,
+  testEgressProvider?: TrustedEgressProvider & { kind: "test" },
+): Promise<void> {
   if (isMcpEventJob(message.body)) {
-    await executeMcpEventJob(env, message.body);
+    await executeMcpEventJob(env, message.body, { egressProvider: testEgressProvider });
     return;
   }
   if (isPushDeliveryJob(message.body)) {
-    if (isV7GatewayEnabled(env)) await executePushDeliveryJob(env, message.body);
+    if (isV7GatewayEnabled(env))
+      await executePushDeliveryJob(
+        env,
+        message.body,
+        undefined,
+        undefined,
+        undefined,
+        testEgressProvider,
+      );
     return;
   }
   if (isHostedRunnerJob(message.body)) {
@@ -589,7 +604,7 @@ async function consumeDelivery(message: Message<unknown>, env: EventBindings): P
   }
   if (isEmailRoomWakeJob(message.body)) {
     const emailRes = await executeEmailRoomWakeJob(env, message.body);
-    if (emailRes.outcome === "failed" && emailRes.retryable) {
+    if (emailRes.outcome === "stale" || (emailRes.outcome === "failed" && emailRes.retryable)) {
       throw new EventDeliveryError(emailRes.reason ?? "EMAIL_WAKE_RETRY");
     }
     return;

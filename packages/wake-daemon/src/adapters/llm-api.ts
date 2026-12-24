@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { redactExactSecrets } from "@ai-company/wake-core";
 import { HEADER_NAME_RE, RESERVED_LLM_HEADERS } from "../config.js";
 import type { AgentRunnerInput } from "../dispatcher.js";
 import type { McpClient } from "../mcp-client.js";
@@ -14,6 +15,8 @@ const allowed = new Set(
   ),
 );
 const hidden = /^(session|bearer|authorization|x-employee-id)$/i;
+const sensitivePrompt =
+  /((?:secret|token|password|bearer|authorization|api[_-]?key|private[_-]?key)\s*[:=]\s*)([^\s,}\]]+)/gi;
 
 const compatToolCallSchema = z.object({
   id: z.string().min(1),
@@ -232,8 +235,11 @@ export class LlmApiAdapter {
             : { name, input_schema: inputSchema },
     );
 
+    const safePrompt = redactExactSecrets(prompt.replace(sensitivePrompt, "$1[REDACTED]"), [
+      apiKey,
+    ]);
     const history: Obj[] = [
-      gem ? { role: "user", parts: [{ text: prompt }] } : { role: "user", content: prompt },
+      gem ? { role: "user", parts: [{ text: safePrompt }] } : { role: "user", content: safePrompt },
     ];
 
     let count = 0;

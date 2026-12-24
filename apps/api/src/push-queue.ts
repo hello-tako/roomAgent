@@ -21,8 +21,10 @@ import {
   protectSigningSecret,
   requireHumanManager,
   resolveAndPinSafeEgressTarget,
+  resolveTrustedEgressProvider,
   revealSigningSecret,
   signWebhookPayload,
+  type TrustedEgressProvider,
   WebhookKeyMissingError,
 } from "./webhooks-route";
 
@@ -212,11 +214,16 @@ export async function recordPushDeadLetter(
     error: string;
     payload: unknown;
     expiredApprovalId?: string;
+    idempotencyKey?: string;
   },
   emitQueue = true,
 ): Promise<string> {
-  // Queue redelivery must not duplicate a recovery timeout or its DLQ notice.
-  const id = i.expiredApprovalId ? `pdl_${i.expiredApprovalId}` : makeG2Id("pdl");
+  // Queue redelivery must not duplicate recovery timeouts or deterministic policy blocks.
+  const id = i.idempotencyKey
+    ? `pdl_${i.idempotencyKey}`
+    : i.expiredApprovalId
+      ? `pdl_${i.expiredApprovalId}`
+      : makeG2Id("pdl");
   const now = new Date().toISOString();
   const payloadJson = serializeDeadLetterPayload(i.payload);
   const inserted = await env.DB.prepare(`${SQL.insDl} ON CONFLICT(id) DO NOTHING`)
@@ -352,6 +359,7 @@ export async function gateDirectPush(
   fetcher: typeof fetch,
   timeoutMs: number,
   dnsFetcher?: typeof fetch,
+  egressProvider?: TrustedEgressProvider,
 ) {
   if (
     !roomId ||
@@ -362,6 +370,7 @@ export async function gateDirectPush(
   const required = await requiresOutboundApproval(env, orgId, roomId);
   if (required === false) return;
   if (required === null) return "skipped";
+  if (kind === "a2a_push" && !egressProvider) return "WORKERS_SOCKET_PINNING_UNAVAILABLE";
   const job: PushDeliveryQueueJob = {
     kind: "v7_push_delivery",
     job_kind: kind,
@@ -374,7 +383,8 @@ export async function gateDirectPush(
     payload,
     attempt: 1,
   };
-  return (await executePushDeliveryJob(env, job, fetcher, timeoutMs, dnsFetcher)).outcome;
+  return (await executePushDeliveryJob(env, job, fetcher, timeoutMs, dnsFetcher, egressProvider))
+    .outcome;
 }
 
 function parseAgentPushKind(raw: unknown): AgentPushTargetKind | null {
@@ -526,10 +536,10 @@ function formatAgentPushBody(
 }
 
 export interface ExecuteMcpEventDeps {
-  fetcher?: typeof fetch;
   dnsFetcher?: typeof fetch;
   timeoutMs?: number;
   now?: () => number;
+  egressProvider?: TrustedEgressProvider;
 }
 
 export async function executeMcpEventJob(
@@ -537,7 +547,6 @@ export async function executeMcpEventJob(
   job: McpEventQueueJob,
   deps?: ExecuteMcpEventDeps,
 ) {
-  const fetcher: typeof fetch = deps?.fetcher ?? ((...a) => globalThis.fetch(...a));
   const dnsFetcher: typeof fetch = deps?.dnsFetcher ?? ((...a) => globalThis.fetch(...a));
   const timeoutMs = deps?.timeoutMs ?? 5_000;
   const nowMs = deps?.now ? deps.now() : Date.now();
@@ -611,6 +620,12 @@ export async function executeMcpEventJob(
       payload: { ...job, attempt },
     });
 
+  const egress = resolveTrustedEgressProvider(deps?.egressProvider);
+  if ("ok" in egress) {
+    await dl(null, egress.reason);
+    return { outcome: "dead_letter" as const, httpStatus: null };
+  }
+
   let plainSecret: string;
   try {
     plainSecret = await decryptPushSecret(env, job.org_id, sub.secret_enc, true);
@@ -676,7 +691,7 @@ export async function executeMcpEventJob(
   let nonRetryable = false;
   try {
     const pinnedFetcher = createIpPinnedFetch(
-      fetcher,
+      egress.fetcher,
       pinned.hostname,
       pinned.pinnedIps,
       dnsFetcher,
@@ -728,7 +743,9 @@ export async function executePushDeliveryJob(
   fetcher: typeof fetch = (...a) => globalThis.fetch(...a),
   timeoutMs = 5_000,
   dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
+  egressProvider?: TrustedEgressProvider,
 ) {
+  const egress = resolveTrustedEgressProvider(egressProvider);
   const w2A2aPushAllowed =
     job.job_kind === "a2a_push" && isUltraFlagEnabled(env, "W2_MCP_MODERN_ENABLED");
   if (!isV7GatewayEnabled(env) && !w2A2aPushAllowed) return { outcome: "skipped" as const };
@@ -852,6 +869,28 @@ export async function executePushDeliveryJob(
       payload: job,
     });
 
+  if ("ok" in egress) {
+    const nowIso = new Date().toISOString();
+    const idempotencyKey = await sha256Hex(
+      JSON.stringify(["egress-provider-unavailable", job.org_id, job.delivery_id, egress.reason]),
+    );
+    await upsertOrgDelivery(env, job, "blocked_ssrf", null, egress.reason, nowIso);
+    await recordPushDeadLetter(env, {
+      orgId: job.org_id,
+      jobKind: job.job_kind,
+      targetId: job.target_id,
+      eventId: job.event_id,
+      eventType: job.event_type,
+      attempts: job.attempt,
+      httpStatus: null,
+      error: egress.reason,
+      payload: job,
+      idempotencyKey,
+    });
+    return { outcome: "dead_letter" as const, httpStatus: null, reason: egress.reason };
+  }
+  const outboundFetcher = egress.fetcher;
+
   let approval;
   if (typeof roomId === "string" && job.job_kind !== "agent_push") {
     if (job.payload.room_id && job.payload.room_id !== roomId)
@@ -945,7 +984,7 @@ export async function executePushDeliveryJob(
       headers["X-MCP-Subscription-Id"] = targetSubscriptionId;
     }
     const pinnedFetcher = createIpPinnedFetch(
-      fetcher,
+      outboundFetcher,
       pinned.hostname,
       pinned.pinnedIps,
       dnsFetcher,

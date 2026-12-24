@@ -69,6 +69,42 @@ const STATIC_COPY = {
   none: ["None", "Không có", "なし"],
   startResume: ["Start / Resume", "Bắt đầu / Tiếp tục", "開始 / 再開"],
   pause: ["Pause", "Tạm dừng", "一時停止"],
+  compReviewAction: [
+    "Move to manual compensation review",
+    "Chuyển sang chờ người vận hành xem xét bù trừ",
+    "手動補償レビューに回す",
+  ],
+  compReviewPending: [
+    "Manual compensation review pending",
+    "Đang chờ người vận hành xem xét bù trừ",
+    "オペレーターによる補償レビュー待ち",
+  ],
+  compReviewDetails: [
+    "This only pauses the task for operator review; it does not cancel the task or perform compensation.",
+    "Thao tác này chỉ tạm dừng để người vận hành xem xét; không hủy tác vụ hay tự thực hiện bù trừ.",
+    "タスクを一時停止してオペレーター確認に回すだけで、キャンセルや補償処理は実行しません。",
+  ],
+  compReviewConfirmTitle: [
+    "Move task to manual review?",
+    "Chuyển tác vụ sang chờ người vận hành xem xét?",
+    "タスクを手動レビューに回しますか？",
+  ],
+  compReviewConfirmDescription: [
+    "The task will be paused and marked for operator review. No cancellation, refund, or automatic compensation will occur.",
+    "Tác vụ sẽ được tạm dừng và đánh dấu để người vận hành xem xét. Không hủy, hoàn tiền hay tự động bù trừ.",
+    "タスクを一時停止し、オペレーター確認対象として記録します。キャンセル、返金、自動補償は行いません。",
+  ],
+  compReviewConfirmLabel: ["Mark for review", "Đánh dấu chờ xem xét", "レビュー対象にする"],
+  compReviewSuccess: [
+    "Task marked for manual operator review",
+    "Đã đánh dấu tác vụ để người vận hành xem xét",
+    "タスクをオペレーター確認対象にしました",
+  ],
+  compReviewError: [
+    "Could not mark the task for review",
+    "Không thể đánh dấu tác vụ để xem xét",
+    "タスクをレビュー対象にできませんでした",
+  ],
   noArtifacts: [
     "No PR artifacts attached yet.",
     "Chưa có kết quả PR nào được đính kèm.",

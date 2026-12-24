@@ -318,6 +318,7 @@ export async function runDueRoomSchedules(
       const costCheck = await checkAndRecordTaskCost(env, {
         orgId: s.org_id,
         roomId: s.room_id,
+        idempotencyKey: `w2_schedule_${s.id}_${s.next_run_at}`,
         employeeId: "*",
         provider: "default",
         model: "default",

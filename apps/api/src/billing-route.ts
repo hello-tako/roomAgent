@@ -142,7 +142,7 @@ async function checkout(c: Ctx, orgScoped: boolean): Promise<Response> {
     rawSeats: body.seats ?? body.seat_quantity,
     rawRefCode: body.ref_code,
     callerIdempotencyKey: c.req.header("idempotency-key"),
-    requireIdempotencyKey: !orgScoped,
+    requireIdempotencyKey: true,
     requireBillingEnabled: true,
     allowExtendedPlans: false,
   });
@@ -294,6 +294,7 @@ async function refund(c: Ctx): Promise<Response> {
     invoiceId:
       typeof body.invoice_id === "string" ? body.invoice_id.trim().slice(0, 120) : undefined,
     reason: typeof body.reason === "string" ? body.reason.slice(0, 300) : undefined,
+    callerIdempotencyKey: c.req.header("idempotency-key"),
     requireBillingEnabled: true,
   });
   return c.json(outcome.body, outcome.status);

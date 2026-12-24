@@ -1181,14 +1181,20 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
       .bind(whId, org.id, org.createdByUserId, now, now)
       .run();
     const hangingFetch: typeof fetch = () => new Promise<Response>(() => {});
+    const webhookDnsFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ Answer: [{ type: 1, data: "93.184.216.34" }] }), {
+        status: 200,
+        headers: { "content-type": "application/dns-json" },
+      });
     const whTimeoutRes = await dispatchOrgWebhooks(
       env,
       org.id,
       "task.created",
       "evt_timeout_1",
       { ok: true },
-      hangingFetch,
+      webhookDnsFetch,
       50,
+      { kind: "test", fetcher: hangingFetch },
     );
     expect(whTimeoutRes.failed).toBe(1);
     const whDel = await env.DB.prepare(
@@ -1219,6 +1225,7 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
       hangingFetch,
       50,
       publicDohFetch,
+      { kind: "test", fetcher: hangingFetch },
     );
     expect(a2aTimeoutRes.attempted).toBe(1);
     expect(a2aTimeoutRes.delivered).toBe(0);

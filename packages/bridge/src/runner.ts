@@ -97,6 +97,22 @@ const MANDATORY_DENY_ENV_PATTERNS: readonly RegExp[] = [
   /^ROOMAGENT_/i,
 ];
 
+/**
+ * Environment variables required for a child CLI to start without exposing the
+ * bridge host's credentials or unrelated configuration. Keep this list narrow:
+ * agent-specific credentials must be supplied through the agent's own login or
+ * another explicit, non-environment mechanism.
+ */
+const CHILD_ENV_ALLOWLIST: readonly string[] = [
+  "PATH",
+  "LANG",
+  "LANGUAGE",
+  "LC_*",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+];
+
 function matchesEnvPattern(key: string, pattern: string): boolean {
   const trimmed = pattern.trim();
   if (!trimmed) {
@@ -117,8 +133,8 @@ export interface BuildAgentEnvOptions {
 /**
  * Builds a sanitized environment for the child agent process:
  * - Always strips GITHUB_TOKEN, GH_TOKEN, CF_ACCESS_*, and ROOMAGENT_*
- * - Applies optional denylist and allowlist (exact names or prefix* globs)
- * - Preserves remaining variables needed by agent CLIs (e.g. PATH, GEMINI_API_KEY)
+ * - Keeps only the fixed child startup allowlist, then applies any narrower
+ *   caller allowlist and denylist (exact names or prefix* globs)
  */
 export function buildAgentEnv(
   sourceEnv: NodeJS.ProcessEnv = process.env,
@@ -126,7 +142,7 @@ export function buildAgentEnv(
 ): NodeJS.ProcessEnv {
   const denylist = options.denylist ?? [];
   const allowlist = options.allowlist ?? [];
-  const hasAllowlist = allowlist.length > 0;
+  const hasAllowlist = options.allowlist !== undefined;
   const result: NodeJS.ProcessEnv = {};
 
   for (const [key, value] of Object.entries(sourceEnv)) {
@@ -134,6 +150,9 @@ export function buildAgentEnv(
       continue;
     }
     if (MANDATORY_DENY_ENV_PATTERNS.some((re) => re.test(key))) {
+      continue;
+    }
+    if (!isChildEnvVariableAllowed(key)) {
       continue;
     }
     if (denylist.some((pattern) => matchesEnvPattern(key, pattern))) {
@@ -146,6 +165,10 @@ export function buildAgentEnv(
   }
 
   return result;
+}
+
+function isChildEnvVariableAllowed(key: string): boolean {
+  return CHILD_ENV_ALLOWLIST.some((pattern) => matchesEnvPattern(key, pattern));
 }
 
 export interface RunAgentOptions {
@@ -187,9 +210,17 @@ export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgen
   };
   writeHeader(`[bridge] starting agent: ${options.command} ${options.args.join(" ")}`);
 
+  // Never pass the host environment through implicitly. The configured
+  // allowlist remains accepted for compatibility, but can only select from the
+  // fixed non-sensitive startup variables above.
+  const requestedAllowlist = options.envAllowlist ?? [];
+  const childAllowlist = CHILD_ENV_ALLOWLIST.filter(
+    (key) =>
+      requestedAllowlist.length === 0 || requestedAllowlist.some((p) => matchesEnvPattern(key, p)),
+  );
   const childEnv = buildAgentEnv(options.env ?? process.env, {
     ...(options.envDenylist ? { denylist: options.envDenylist } : {}),
-    ...(options.envAllowlist ? { allowlist: options.envAllowlist } : {}),
+    allowlist: childAllowlist.filter(isChildEnvVariableAllowed),
   });
 
   const hasStdin = options.stdinContent !== undefined;

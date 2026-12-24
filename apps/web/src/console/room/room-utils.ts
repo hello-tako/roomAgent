@@ -28,7 +28,7 @@ export const ATTACHMENT_ACCEPT_ATTR = [...ALLOWED_ATTACHMENT_MIMES, ".md", ".txt
   ",",
 );
 
-export type StageTab = "tasks" | "docs" | "members" | "code" | "media";
+export type StageTab = "tasks" | "docs" | "members" | "code" | "media" | "autonomy";
 export type TimelineFilter = "all" | "messages" | "approvals";
 export type ViewportTier = "wide" | "desktop" | "compact";
 
@@ -142,7 +142,14 @@ export function persistStageWidth(width: number): void {
 
 export function normalizeStageParam(raw: string | null): StageTab | null {
   if (!raw) return null;
-  if (raw === "tasks" || raw === "docs" || raw === "members" || raw === "code" || raw === "media") {
+  if (
+    raw === "tasks" ||
+    raw === "docs" ||
+    raw === "members" ||
+    raw === "code" ||
+    raw === "media" ||
+    raw === "autonomy"
+  ) {
     return raw;
   }
   if (raw === "agents") return "members";

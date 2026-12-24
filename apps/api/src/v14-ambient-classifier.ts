@@ -46,6 +46,39 @@ export interface AmbientCandidateProfile {
   ambient_threshold: number;
 }
 
+export interface AmbientLeadCandidate {
+  employee_id: string;
+  score: number;
+  threshold: number;
+  priority: number;
+}
+
+export function selectAmbientLead(
+  candidates: readonly AmbientLeadCandidate[],
+): AmbientLeadCandidate | null {
+  return (
+    candidates
+      .filter((candidate) => candidate.score >= candidate.threshold)
+      .slice()
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.priority - a.priority ||
+          a.employee_id.localeCompare(b.employee_id),
+      )[0] ?? null
+  );
+}
+
+interface AmbientLeadClaim {
+  decision: "wake" | "silent";
+  lead_employee_id: string | null;
+  score: number;
+  threshold: number;
+  reason: string | null;
+  model: string | null;
+  latency_ms: number;
+}
+
 export interface AmbientDecisionItem {
   employee_id: string;
   score: number;
@@ -105,29 +138,45 @@ async function resolveClassifierTarget(
   env: Env,
   orgId: string,
   roomId: string,
+  activeEmployeeIds: ReadonlySet<string>,
 ): Promise<ClassifierModelTarget | null> {
-  // 1. Prefer Neo.FPT.ai Starter LLM (fast, low cost, workspace-wide).
+  // A hosted runner is eligible only when it belongs to an active member of this room.
+  // The starter runner is likewise room-scoped by an active binding; never use an
+  // org-wide/default runner for an ambient wake.
   const starter = resolveStarterLlmConfig(env);
   if (starter) {
-    return {
-      provider: "openai_compatible",
-      model: starter.model,
-      baseUrl: starter.baseUrl,
-      apiKey: starter.apiKey,
-    };
+    try {
+      const binding = await env.DB.prepare(
+        `SELECT 1 AS ok FROM v9_starter_agent_bindings
+         WHERE org_id = ? AND room_id = ? AND status = 'active'
+           AND employee_id IN (${[...activeEmployeeIds].map(() => "?").join(",")}) LIMIT 1`,
+      )
+        .bind(orgId, roomId, ...activeEmployeeIds)
+        .first<{ ok: number }>();
+      if (binding?.ok === 1) {
+        return {
+          provider: "openai_compatible",
+          model: starter.model,
+          baseUrl: starter.baseUrl,
+          apiKey: starter.apiKey,
+        };
+      }
+    } catch {
+      // Missing binding tables fail closed; continue to member-scoped BYOK lookup.
+    }
   }
 
-  // 2. Fallback to org/room's cheapest active BYOK runner (prefers fast/low-cost presets and
-  // runners belonging to active members of this room).
+  // Fallback to the room roster's cheapest active BYOK runner.
   const rows = await env.DB.prepare(
     `SELECT r.provider, r.provider_preset, r.model, r.api_key_enc, r.base_url
      FROM hosted_agent_runners r
-     LEFT JOIN room_memberships rm
+     JOIN room_memberships rm
        ON rm.org_id = r.org_id
       AND rm.employee_id = r.employee_id
       AND rm.room_id = ?
       AND rm.status = 'active'
      WHERE r.org_id = ? AND r.status = 'active'
+     AND rm.employee_id IN (${[...activeEmployeeIds].map(() => "?").join(",")})
      ORDER BY CASE
        WHEN r.provider_preset IN ('fpt_neo', 'groq', 'gemini', 'deepseek')
          OR r.provider = 'gemini' THEN 0
@@ -135,11 +184,10 @@ async function resolveClassifierTarget(
          OR r.provider = 'openai_compatible' THEN 1
        ELSE 2
      END ASC,
-     CASE WHEN rm.employee_id IS NOT NULL THEN 0 ELSE 1 END ASC,
      r.updated_at DESC
      LIMIT 3`,
   )
-    .bind(roomId, orgId)
+    .bind(roomId, orgId, ...activeEmployeeIds)
     .all<{
       provider: string;
       provider_preset: string | null;
@@ -335,6 +383,7 @@ export async function evaluateProactiveAmbientWakes(
              AND l.room_id = ?
              AND l.employee_id = p.employee_id
              AND l.message_seq = ?
+             AND (l.delivery_status = 'sent' OR l.decision IN ('silent', 'error_silent'))
          )
        ORDER BY p.priority DESC, p.employee_id ASC`,
     )
@@ -379,74 +428,109 @@ export async function evaluateProactiveAmbientWakes(
   }
 
   const candidateIds = new Set(candidates.map((c) => c.employee_id));
+  const candidatePriorities = new Map(
+    topCandidateRows.map((row) => [row.employee_id, Number(row.priority ?? 50)]),
+  );
+  let claim = await env.DB.prepare(
+    `SELECT decision, lead_employee_id, score, threshold, reason, model, latency_ms
+     FROM v14_ambient_lead_claims
+     WHERE org_id = ? AND room_id = ? AND message_seq = ?
+     LIMIT 1`,
+  )
+    .bind(job.org_id, job.room_id, job.message_seq)
+    .first<AmbientLeadClaim>();
   let scoreMap: Map<string, { score: number; reason: string }> | null = null;
   let usedModel: string | null = null;
   let classifierFailed = false;
   let failReason = "CLASSIFIER_ERROR";
 
-  try {
-    if (options.classifierOverride) {
-      usedModel = "override";
-      const overrideRes = await options.classifierOverride({
-        messageBody: cleanBody,
-        candidates,
-      });
-      scoreMap = new Map();
-      for (const item of overrideRes) {
-        if (!candidateIds.has(item.employee_id)) continue;
-        const score = Math.max(0, Math.min(100, Math.round(Number(item.score))));
-        scoreMap.set(item.employee_id, {
-          score: Number.isFinite(score) ? score : 0,
-          reason: redactSecrets(String(item.reason ?? "")).slice(0, 160),
+  if (claim) {
+    usedModel = claim.model;
+    scoreMap = new Map(
+      candidates.map((candidate) => [
+        candidate.employee_id,
+        {
+          score:
+            claim?.decision === "wake" && claim.lead_employee_id === candidate.employee_id
+              ? claim.score
+              : 0,
+          reason:
+            claim?.decision === "wake" && claim.lead_employee_id === candidate.employee_id
+              ? claim.reason || "relevant"
+              : claim?.decision === "wake"
+                ? "routed_to_single_lead"
+                : claim?.reason || "already_routed_silent",
+        },
+      ]),
+    );
+  } else {
+    try {
+      if (options.classifierOverride) {
+        usedModel = "override";
+        const overrideRes = await options.classifierOverride({
+          messageBody: cleanBody,
+          candidates,
         });
-      }
-    } else {
-      const target = await resolveClassifierTarget(env, job.org_id, job.room_id);
-      if (!target) {
-        classifierFailed = true;
-        failReason = "NO_CLASSIFIER_MODEL";
+        scoreMap = new Map();
+        for (const item of overrideRes) {
+          if (!candidateIds.has(item.employee_id)) continue;
+          const score = Math.max(0, Math.min(100, Math.round(Number(item.score))));
+          scoreMap.set(item.employee_id, {
+            score: Number.isFinite(score) ? score : 0,
+            reason: redactSecrets(String(item.reason ?? "")).slice(0, 160),
+          });
+        }
       } else {
-        usedModel = `${target.provider}:${target.model}`;
-        const prompts = buildClassifierPrompts(cleanBody, candidates);
-        const call = await callByok(
-          target.provider,
-          target.model,
-          target.baseUrl,
-          target.apiKey,
-          prompts.systemPrompt,
-          prompts.userPrompt,
-          256,
-          options.fetcher ?? fetch,
-          options.timeoutMs ?? CLASSIFIER_TIMEOUT_MS,
-          options.dnsFetcher ?? fetch,
+        const target = await resolveClassifierTarget(
+          env,
+          job.org_id,
+          job.room_id,
+          new Set(activeUnmutedIds),
         );
-        if (!call.ok) {
+        if (!target) {
           classifierFailed = true;
-          failReason = call.error || "CLASSIFIER_CALL_FAILED";
+          failReason = "NO_CLASSIFIER_MODEL";
         } else {
-          const parsed = parseClassifierDecisions(call.reply, candidateIds);
-          if (!parsed) {
+          usedModel = `${target.provider}:${target.model}`;
+          const prompts = buildClassifierPrompts(cleanBody, candidates);
+          const call = await callByok(
+            target.provider,
+            target.model,
+            target.baseUrl,
+            target.apiKey,
+            prompts.systemPrompt,
+            prompts.userPrompt,
+            256,
+            options.fetcher ?? fetch,
+            options.timeoutMs ?? CLASSIFIER_TIMEOUT_MS,
+            options.dnsFetcher ?? fetch,
+          );
+          if (!call.ok) {
             classifierFailed = true;
-            failReason = "CLASSIFIER_INVALID_JSON";
+            failReason = call.error || "CLASSIFIER_CALL_FAILED";
           } else {
-            scoreMap = parsed;
+            const parsed = parseClassifierDecisions(call.reply, candidateIds);
+            if (!parsed) {
+              classifierFailed = true;
+              failReason = "CLASSIFIER_INVALID_JSON";
+            } else {
+              scoreMap = parsed;
+            }
           }
         }
       }
+    } catch {
+      classifierFailed = true;
+      failReason = "CLASSIFIER_EXCEPTION";
     }
-  } catch {
-    classifierFailed = true;
-    failReason = "CLASSIFIER_EXCEPTION";
   }
 
-  const latencyMs = Math.max(0, Date.now() - startedAt);
+  const latencyMs = claim ? claim.latency_ms : Math.max(0, Date.now() - startedAt);
   const nowIso = new Date().toISOString();
-  const decisions: AmbientDecisionItem[] = [];
-  const candidateWakeFlags: Array<{ employeeId: string; shouldWake: boolean }> = [];
-
-  const inserts: D1PreparedStatement[] = [];
-  for (const cand of candidates) {
-    if (classifierFailed || !scoreMap) {
+  if (classifierFailed || !scoreMap) {
+    const decisions: AmbientDecisionItem[] = [];
+    const inserts: D1PreparedStatement[] = [];
+    for (const cand of candidates) {
       decisions.push({
         employee_id: cand.employee_id,
         score: 0,
@@ -454,13 +538,13 @@ export async function evaluateProactiveAmbientWakes(
         decision: "error_silent",
         reason: failReason,
       });
-      candidateWakeFlags.push({ employeeId: cand.employee_id, shouldWake: false });
       inserts.push(
         env.DB.prepare(
           `INSERT OR IGNORE INTO v14_ambient_eval_log (
              org_id, room_id, employee_id, message_seq, score, threshold,
-             decision, reason, model, latency_ms, created_at
-           ) VALUES (?, ?, ?, ?, 0, ?, 'error_silent', ?, ?, ?, ?)`,
+             decision, reason, model, latency_ms, created_at,
+             delivery_status, delivery_attempts, delivery_lease_until_ms, delivery_next_attempt_at_ms
+           ) VALUES (?, ?, ?, ?, 0, ?, 'error_silent', ?, ?, ?, ?, 'pending', 0, 0, 0)`,
         ).bind(
           job.org_id,
           job.room_id,
@@ -473,69 +557,220 @@ export async function evaluateProactiveAmbientWakes(
           nowIso,
         ),
       );
-      continue;
     }
+    if (inserts.length > 0) await env.DB.batch(inserts);
+    return {
+      evaluated: candidates.length,
+      woken: [],
+      decisions,
+      model: usedModel,
+      latencyMs,
+    };
+  }
 
+  if (!claim) {
+    const scoredCandidates = candidates.map((candidate) => ({
+      employee_id: candidate.employee_id,
+      score: scoreMap?.get(candidate.employee_id)?.score ?? 0,
+      threshold: candidate.ambient_threshold,
+      priority: candidatePriorities.get(candidate.employee_id) ?? 50,
+    }));
+    const lead = selectAmbientLead(scoredCandidates);
+    const strongest = scoredCandidates
+      .slice()
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.priority - a.priority ||
+          a.employee_id.localeCompare(b.employee_id),
+      )[0];
+    const selectedEvidence = lead ?? strongest;
+    const leadReason = lead
+      ? scoreMap.get(lead.employee_id)?.reason || "relevant"
+      : "below_threshold";
+    const legacyWake = await env.DB.prepare(
+      `SELECT employee_id, score, threshold, reason, model, latency_ms, delivery_status
+       FROM v14_ambient_eval_log
+       WHERE org_id = ? AND room_id = ? AND message_seq = ?
+         AND decision = 'wake' AND delivery_status IN ('sent', 'processing', 'pending')
+       ORDER BY CASE delivery_status
+         WHEN 'sent' THEN 0
+         WHEN 'processing' THEN 1
+         ELSE 2
+       END ASC, delivery_attempts DESC, employee_id ASC
+       LIMIT 1`,
+    )
+      .bind(job.org_id, job.room_id, job.message_seq)
+      .first<{
+        employee_id: string;
+        score: number;
+        threshold: number;
+        reason: string | null;
+        model: string | null;
+        latency_ms: number;
+        delivery_status: "sent" | "processing" | "pending";
+      }>();
+    const legacyAlreadySent = legacyWake?.delivery_status === "sent";
+    const legacyInFlight = legacyWake !== null && !legacyAlreadySent;
+    const decision = legacyAlreadySent ? "silent" : legacyInFlight || lead ? "wake" : "silent";
+    const leadEmployeeId =
+      decision === "wake" ? (legacyWake?.employee_id ?? lead?.employee_id ?? null) : null;
+    const claimEvidence = legacyInFlight ? legacyWake : selectedEvidence;
+    const reason = legacyAlreadySent
+      ? "legacy_wake_already_sent"
+      : legacyInFlight
+        ? "legacy_wake_in_flight"
+        : leadReason;
+    const claimModel = legacyInFlight ? legacyWake.model : usedModel;
+    const claimLatencyMs = legacyInFlight ? legacyWake.latency_ms : latencyMs;
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO v14_ambient_lead_claims (
+         org_id, room_id, message_seq, event_id, decision, lead_employee_id,
+         score, threshold, reason, model, latency_ms, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        job.org_id,
+        job.room_id,
+        job.message_seq,
+        job.event_id,
+        decision,
+        leadEmployeeId,
+        claimEvidence?.score ?? 0,
+        claimEvidence?.threshold ?? 75,
+        reason,
+        claimModel,
+        claimLatencyMs,
+        nowIso,
+      )
+      .run();
+    claim = await env.DB.prepare(
+      `SELECT decision, lead_employee_id, score, threshold, reason, model, latency_ms
+       FROM v14_ambient_lead_claims
+       WHERE org_id = ? AND room_id = ? AND message_seq = ?
+       LIMIT 1`,
+    )
+      .bind(job.org_id, job.room_id, job.message_seq)
+      .first<AmbientLeadClaim>();
+    if (!claim) throw new Error("AMBIENT_LEAD_CLAIM_MISSING");
+  }
+
+  const decisions: AmbientDecisionItem[] = [];
+  const inserts: D1PreparedStatement[] = [];
+  for (const cand of candidates) {
+    const isLead = claim.decision === "wake" && claim.lead_employee_id === cand.employee_id;
     const scored = scoreMap.get(cand.employee_id) ?? { score: 0, reason: "silent" };
-    const shouldWake = scored.score >= cand.ambient_threshold;
-    const decision = shouldWake ? "wake" : "silent";
-    decisions.push({
-      employee_id: cand.employee_id,
-      score: scored.score,
-      threshold: cand.ambient_threshold,
-      decision,
-      reason: scored.reason || (shouldWake ? "relevant" : "below_threshold"),
-    });
-    candidateWakeFlags.push({ employeeId: cand.employee_id, shouldWake });
+    const score = isLead ? claim.score : scored.score;
+    const threshold = isLead ? claim.threshold : cand.ambient_threshold;
+    const reason = isLead
+      ? claim.reason || scored.reason || "relevant"
+      : claim.decision === "wake" && scored.score >= cand.ambient_threshold
+        ? "routed_to_single_lead"
+        : scored.reason ||
+          (claim.reason === "legacy_wake_already_sent" ? claim.reason : "below_threshold");
+    const decision = isLead ? "wake" : "silent";
+    decisions.push({ employee_id: cand.employee_id, score, threshold, decision, reason });
     inserts.push(
       env.DB.prepare(
         `INSERT OR IGNORE INTO v14_ambient_eval_log (
            org_id, room_id, employee_id, message_seq, score, threshold,
-           decision, reason, model, latency_ms, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           decision, reason, model, latency_ms, created_at,
+           delivery_status, delivery_attempts, delivery_lease_until_ms, delivery_next_attempt_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, 0)`,
       ).bind(
         job.org_id,
         job.room_id,
         cand.employee_id,
         job.message_seq,
-        scored.score,
-        cand.ambient_threshold,
+        score,
+        threshold,
         decision,
-        scored.reason || (shouldWake ? "relevant" : "below_threshold"),
-        usedModel,
+        reason,
+        claim.model ?? usedModel,
         latencyMs,
         nowIso,
       ),
     );
   }
+  if (inserts.length > 0) await env.DB.batch(inserts);
 
-  const batchResults = inserts.length > 0 ? await env.DB.batch(inserts) : [];
-  // Only wake agents whose INSERT OR IGNORE actually claimed the unique (org, room, employee, seq) row,
-  // preventing double wakes under concurrent queue redelivery.
+  // The message-level primary key fixes the winner across classifiers that race or disagree.
+  // The per-recipient lease remains the second idempotency layer for delivery retries.
   const woken: string[] = [];
-  for (let i = 0; i < candidateWakeFlags.length; i += 1) {
-    const entry = candidateWakeFlags[i]!;
-    if (entry.shouldWake && (batchResults[i]?.meta?.changes ?? 0) > 0) {
-      woken.push(entry.employeeId);
-    }
+  const leadEmployeeId = claim.decision === "wake" ? claim.lead_employee_id : null;
+  if (leadEmployeeId && candidateIds.has(leadEmployeeId)) {
+    const claimed = await env.DB.prepare(
+      `UPDATE v14_ambient_eval_log
+       SET delivery_status = 'processing', delivery_attempts = delivery_attempts + 1,
+           delivery_lease_until_ms = ?, delivery_next_attempt_at_ms = ?
+       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND message_seq = ?
+         AND decision = 'wake'
+         AND (
+           (delivery_status = 'pending' AND delivery_next_attempt_at_ms <= ?)
+           OR (delivery_status = 'processing' AND delivery_lease_until_ms <= ?)
+         )`,
+    )
+      .bind(
+        Date.now() + 30_000,
+        Date.now(),
+        job.org_id,
+        job.room_id,
+        leadEmployeeId,
+        job.message_seq,
+        Date.now(),
+        Date.now(),
+      )
+      .run();
+    if ((claimed.meta?.changes ?? 0) > 0) woken.push(leadEmployeeId);
   }
 
   if (woken.length > 0) {
-    await roomStub.emitSystemEvent({
-      orgId: job.org_id,
-      roomId: job.room_id,
-      type: "ambient.wake",
-      idempotencyKey: `ambient_${job.room_id}_${job.message_seq}`,
-      data: {
-        source_seq: job.message_seq,
-        source_event_id: job.event_id,
-        actor_type: job.actor_type,
-        actor_id: job.actor_id,
-        woken_count: woken.length,
-      },
-      wakeEmployeeIds: woken,
-      wakeBody: redactSecrets(cleanBody).slice(0, 1200),
-    });
+    const accepted: string[] = [];
+    const retryAt = Date.now() + 2_000;
+    for (const employeeId of woken) {
+      try {
+        const result = await roomStub.emitSystemEvent({
+          orgId: job.org_id,
+          roomId: job.room_id,
+          type: "ambient.wake",
+          // Recipient-scoped identity lets disjoint concurrent claims each be accepted.
+          idempotencyKey: `ambient_${job.room_id}_${job.message_seq}_${employeeId}`,
+          data: {
+            source_seq: job.message_seq,
+            source_event_id: job.event_id,
+            actor_type: job.actor_type,
+            actor_id: job.actor_id,
+            woken_count: 1,
+            employee_id: employeeId,
+          },
+          wakeEmployeeIds: [employeeId],
+          wakeBody: redactSecrets(cleanBody).slice(0, 1200),
+        });
+        if (result.decision !== "ALLOW") {
+          throw new Error(`AMBIENT_WAKE_REJECTED:${result.reason}`);
+        }
+        await env.DB.prepare(
+          `UPDATE v14_ambient_eval_log
+           SET delivery_status = 'sent', delivery_lease_until_ms = 0
+           WHERE org_id = ? AND room_id = ? AND employee_id = ? AND message_seq = ?
+             AND delivery_status = 'processing'`,
+        )
+          .bind(job.org_id, job.room_id, employeeId, job.message_seq)
+          .run();
+        accepted.push(employeeId);
+      } catch (error) {
+        await env.DB.prepare(
+          `UPDATE v14_ambient_eval_log
+           SET delivery_status = 'pending', delivery_lease_until_ms = 0, delivery_next_attempt_at_ms = ?
+           WHERE org_id = ? AND room_id = ? AND employee_id = ? AND message_seq = ?
+             AND delivery_status = 'processing'`,
+        )
+          .bind(retryAt, job.org_id, job.room_id, employeeId, job.message_seq)
+          .run();
+        if (accepted.length === 0) throw error;
+      }
+    }
+    woken.splice(0, woken.length, ...accepted);
   }
 
   return {
@@ -553,15 +788,27 @@ export function registerV14AmbientRoutes(app: ApiApp): void {
     if (actor instanceof Response) return actor;
     const limit = Math.max(1, Math.min(100, Number(c.req.query("limit") ?? 30) || 30));
     const rows = await c.env.DB.prepare(
-      `SELECT employee_id, message_seq, score, threshold, decision, reason, model, latency_ms, created_at
-       FROM v14_ambient_eval_log
-       WHERE org_id = ? AND room_id = ?
-       ORDER BY created_at DESC, message_seq DESC
+      `SELECT l.employee_id, e.display_name, l.message_seq, l.score, l.threshold,
+              l.decision, l.reason, l.model, l.latency_ms, l.created_at, l.delivery_status,
+              c.lead_employee_id,
+              CASE
+                WHEN c.message_seq IS NULL THEN 'legacy'
+                WHEN c.decision = 'silent' THEN 'no_lead'
+                WHEN c.lead_employee_id = l.employee_id THEN 'lead'
+                ELSE 'non_lead'
+              END AS routing_status
+       FROM v14_ambient_eval_log l
+       LEFT JOIN employees e ON e.org_id = l.org_id AND e.id = l.employee_id
+       LEFT JOIN v14_ambient_lead_claims c
+         ON c.org_id = l.org_id AND c.room_id = l.room_id AND c.message_seq = l.message_seq
+       WHERE l.org_id = ? AND l.room_id = ?
+       ORDER BY l.created_at DESC, l.message_seq DESC
        LIMIT ?`,
     )
       .bind(actor.orgId, actor.roomId, limit)
       .all<{
         employee_id: string;
+        display_name: string | null;
         message_seq: number;
         score: number;
         threshold: number;
@@ -570,6 +817,9 @@ export function registerV14AmbientRoutes(app: ApiApp): void {
         model: string | null;
         latency_ms: number;
         created_at: string;
+        delivery_status: string;
+        lead_employee_id: string | null;
+        routing_status: "lead" | "non_lead" | "no_lead" | "legacy";
       }>();
     return c.json({ evaluations: rows.results ?? [] });
   });

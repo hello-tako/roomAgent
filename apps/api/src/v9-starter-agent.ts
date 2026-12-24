@@ -751,7 +751,10 @@ export async function provisionStarterAgentBinding(
     .run();
 
   if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED") && !posted.duplicate) {
-    await recordServerUsageMeters(env, input.orgId, { agent_messages: 1 }).catch(() => {});
+    await recordServerUsageMeters(env, input.orgId, {
+      agent_messages: 1,
+      event_id: `starter:${runId}`,
+    }).catch(() => {});
   }
 
   const usedAfter = await countStarterMonthlyRuns(env.DB, input.orgId, employeeId, periodKey);
@@ -1099,7 +1102,10 @@ export async function executeStarterRoomWakeJob(
     await stub.ackDelivery({ ...actor, seq: job.trigger_seq, status: "done" }).catch(() => {});
   }
   if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED") && !posted.duplicate) {
-    await recordServerUsageMeters(env, job.org_id, { agent_messages: 1 }).catch(() => {});
+    await recordServerUsageMeters(env, job.org_id, {
+      agent_messages: 1,
+      event_id: `starter-wake:${job.employee_id}:${job.trigger_seq}`,
+    }).catch(() => {});
   }
   return { outcome: "completed" as const, cost_cents: 0 };
 }

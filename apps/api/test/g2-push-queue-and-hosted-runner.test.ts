@@ -2,6 +2,7 @@ import { createId, type DomainEvent } from "@ai-company/domain";
 import { env } from "cloudflare:workers";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { handleQueue } from "../src/events/consumer";
+import { dispatchA2APushNotifications } from "../src/a2a-route";
 import {
   estimateRunnerCostCents,
   executeHostedRunnerJob,
@@ -19,7 +20,7 @@ import {
   type PushDeliveryQueueJob,
 } from "../src/push-queue";
 import { sweepRecovery } from "../src/recovery";
-import { verifyWebhookSignature } from "../src/webhooks-route";
+import { verifyWebhookSignature, WORKERS_SOCKET_PINNING_UNAVAILABLE } from "../src/webhooks-route";
 import { createStudio, hire, organizationStub, roomStub } from "./helpers";
 
 const ctx = {
@@ -69,6 +70,8 @@ const mkPush = (
   attempt: 1,
   ...p,
 });
+
+const testEgress = (fetcher: typeof fetch) => ({ kind: "test" as const, fetcher });
 
 async function seed(title: string) {
   const { store, org } = await createStudio(title);
@@ -256,23 +259,102 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       new Response(JSON.stringify({ Answer: [{ type: 1, data: "93.184.216.34" }] }), {
         status: 200,
       })) as typeof fetch;
-    expect(await executePushDeliveryJob(qEnv, job, fail503, 1000, noDns)).toEqual({
+    let defaultPathHit = false;
+    const defaultBlocked = await executePushDeliveryJob(
+      qEnv,
+      job,
+      (async () => {
+        defaultPathHit = true;
+        return new Response("must not send", { status: 200 });
+      }) as typeof fetch,
+      1000,
+      noDns,
+    );
+    expect(defaultBlocked).toEqual({
+      outcome: "dead_letter",
+      httpStatus: null,
+      reason: WORKERS_SOCKET_PINNING_UNAVAILABLE,
+    });
+    expect(defaultPathHit).toBe(false);
+    const blockedDelivery = await env.DB.prepare(
+      `SELECT status, last_error FROM webhook_deliveries WHERE org_id = ? AND id = ?`,
+    )
+      .bind(org.id, job.delivery_id)
+      .first<{ status: string; last_error: string }>();
+    expect(blockedDelivery).toEqual({
+      status: "blocked_ssrf",
+      last_error: WORKERS_SOCKET_PINNING_UNAVAILABLE,
+    });
+    const blockedDl = await env.DB.prepare(
+      `SELECT id FROM push_delivery_dead_letters WHERE org_id = ? AND job_kind = 'org_webhook' AND target_id = ? AND event_id = ? AND last_error = ?`,
+    )
+      .bind(org.id, whId, evtId, WORKERS_SOCKET_PINNING_UNAVAILABLE)
+      .first<{ id: string }>();
+    expect(blockedDl?.id).toBeTruthy();
+    const ack = vi.fn();
+    const retry = vi.fn();
+    await handleQueue(
+      {
+        queue: "placeholder-agent-delivery",
+        messages: [{ body: job, ack, retry }],
+      } as unknown as MessageBatch<unknown>,
+      qEnv,
+    );
+    expect(ack).toHaveBeenCalledOnce();
+    expect(retry).not.toHaveBeenCalled();
+    const blockedDls = await env.DB.prepare(
+      `SELECT id FROM push_delivery_dead_letters WHERE org_id = ? AND job_kind = 'org_webhook' AND target_id = ? AND event_id = ? AND last_error = ?`,
+    )
+      .bind(org.id, whId, evtId, WORKERS_SOCKET_PINNING_UNAVAILABLE)
+      .all<{ id: string }>();
+    expect(blockedDls.results).toHaveLength(1);
+    expect(blockedDls.results?.[0]?.id).toBe(blockedDl!.id);
+    expect(dlq).toHaveLength(1);
+    let a2aDefaultPathHit = false;
+    const a2aDefaultBlocked = await dispatchA2APushNotifications(
+      qEnv,
+      org.id,
+      "tsk_socket_pin_guard",
+      "task.updated",
+      { ok: true },
+      (async () => {
+        a2aDefaultPathHit = true;
+        return new Response("must not send", { status: 200 });
+      }) as typeof fetch,
+    );
+    expect(a2aDefaultBlocked).toEqual({
+      attempted: 0,
+      delivered: 0,
+      blockedReason: WORKERS_SOCKET_PINNING_UNAVAILABLE,
+    });
+    expect(a2aDefaultPathHit).toBe(false);
+    expect(
+      await executePushDeliveryJob(qEnv, job, fail503, 1000, noDns, testEgress(fail503)),
+    ).toEqual({
       outcome: "retried",
       httpStatus: 503,
       delaySeconds: backoffDelaySeconds(1),
     });
     expect(q[2]?.delaySeconds).toBe(5);
     expect(
-      await executePushDeliveryJob(qEnv, q[2]!.body as PushDeliveryQueueJob, ok200, 1000, noDns),
+      await executePushDeliveryJob(
+        qEnv,
+        q[2]!.body as PushDeliveryQueueJob,
+        ok200,
+        1000,
+        noDns,
+        testEgress(ok200),
+      ),
     ).toEqual({ outcome: "delivered", httpStatus: 200 });
 
     await env.DB.prepare(`UPDATE webhook_endpoints SET consecutive_failures = 4 WHERE id = ?`)
       .bind(whId)
       .run();
     const maxJob = { ...job, delivery_id: createId("whd"), attempt: MAX_PUSH_ATTEMPTS };
-    expect((await executePushDeliveryJob(qEnv, maxJob, fail503, 1000, noDns)).outcome).toBe(
-      "dead_letter",
-    );
+    expect(
+      (await executePushDeliveryJob(qEnv, maxJob, fail503, 1000, noDns, testEgress(fail503)))
+        .outcome,
+    ).toBe("dead_letter");
     expect(
       (
         await env.DB.prepare(`SELECT status FROM webhook_endpoints WHERE id = ?`)
@@ -293,7 +375,9 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     const repJob = q[q.length - 1]!.body as PushDeliveryQueueJob;
     expect(repJob.attempt).toBe(1);
     expect(repJob.replay).toBe(true);
-    expect(await executePushDeliveryJob(qEnv, repJob, ok200, 1000, noDns)).toEqual({
+    expect(
+      await executePushDeliveryJob(qEnv, repJob, ok200, 1000, noDns, testEgress(ok200)),
+    ).toEqual({
       outcome: "delivered",
       httpStatus: 200,
     });
@@ -356,7 +440,11 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
 
   it("delivers Mode 1 signed agent_push wake jobs and blocks DNS rebinding SSRF without mocking fetcher", async () => {
     const { org, emp, tok, room } = await seed("G2 AgentPush");
-    const eKey = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: ENC });
+    const eKey = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      WEBHOOK_ENCRYPTION_KEY: ENC,
+      DEAD_LETTER: { send: async () => {} },
+    });
     const cr = await api(eKey, `/orgs/${org.id}/agents/${emp.id}/push-targets`, tok, "POST", {
       kind: "webhook",
       url: "https://agent.kumiro.test/wake",
@@ -386,7 +474,9 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       employee_id: emp.id,
       payload: { room_id: room.id, body: "Wake up" },
     });
-    expect((await executePushDeliveryJob(eKey, job, cap, 1000, noDns)).outcome).toBe("delivered");
+    expect(
+      (await executePushDeliveryJob(eKey, job, cap, 1000, noDns, testEgress(cap))).outcome,
+    ).toBe("delivered");
     expect(await verifyWebhookSignature(created.signing_secret, sig, body)).toBe(true);
 
     const rebind = await api(eKey, `/orgs/${org.id}/agents/${emp.id}/push-targets`, tok, "POST", {
@@ -416,10 +506,18 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
           event_type: "room.message.created",
         }),
       );
-      expect(res.outcome).toBe("dead_letter");
+      expect(res).toEqual({
+        outcome: "dead_letter",
+        httpStatus: null,
+        reason: WORKERS_SOCKET_PINNING_UNAVAILABLE,
+      });
       expect(hookHit).toBe(false);
       // Even when a custom fetcher is supplied, DNS SSRF check still runs (no fetcher===fetch bypass).
       let customHit = false;
+      const customFetcher = (async () => {
+        customHit = true;
+        return new Response("ok", { status: 200 });
+      }) as typeof fetch;
       const resCustom = await executePushDeliveryJob(
         eKey,
         mkPush({
@@ -428,18 +526,18 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
           job_kind: "agent_push",
           event_type: "room.message.created",
         }),
-        (async () => {
-          customHit = true;
-          return new Response("ok", { status: 200 });
-        }) as typeof fetch,
+        customFetcher,
+        5000,
+        (async () => new Response("dns unavailable", { status: 200 })) as typeof fetch,
+        testEgress(customFetcher),
       );
       expect(resCustom.outcome).toBe("dead_letter");
       expect(customHit).toBe(false);
-      // Also verify Hosted Runner openai_compatible blocks resolved private IP without mock fetcher.
+      // Keep SSRF coverage independent of the unknown-pricing fail-closed gate.
       const ssrfEnv = rEnvForSsrf();
       await api(ssrfEnv, `/orgs/${org.id}/agents/${emp.id}/runner`, tok, "PUT", {
         provider: "openai_compatible",
-        model: "local-llm",
+        model: "llama-3.3-70b-versatile",
         base_url: "https://rebind.example.com/v1",
         api_key: "sk-compat-1234",
       });
@@ -455,11 +553,92 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
         body: "Test SSRF",
         attempt: 1,
       });
-      expect(ssrfRunner.outcome).toBe("failed");
+      expect(ssrfRunner).toMatchObject({ outcome: "failed" });
       expect(hookHit).toBe(false);
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("holds unknown-priced hosted models for review before any network call", async () => {
+    const { org, owner, emp, tok, room, stub } = await seed("G2 Unknown Price");
+    const rEnv = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      CLOUD_AUTOPILOT_RUNNER_ENABLED: "0",
+      ENV: "staging-kumiro",
+      WEBHOOK_ENCRYPTION_KEY: ENC,
+      BILLING_ENABLED: "0",
+      AGENT_DELIVERY: { send: async () => {} },
+      DEAD_LETTER: { send: async () => {} },
+    });
+    const configuredRunner = await api(
+      rEnv,
+      `/orgs/${org.id}/agents/${emp.id}/runner`,
+      tok,
+      "PUT",
+      {
+        provider: "openai_compatible",
+        model: "custom-unknown-v9",
+        base_url: "https://rebind.example.com/v1",
+        api_key: "sk-unknown-price-test",
+        monthly_budget_cents: 500,
+      },
+    );
+    expect(configuredRunner.status).toBe(200);
+    expect(await configuredRunner.json()).toMatchObject({
+      model: "custom-unknown-v9",
+      pricing_unknown: true,
+    });
+    const message = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "Unknown price should pause before execution.",
+      idempotencyKey: "g2_unknown_price_message",
+      mentionsJson: JSON.stringify([emp.id]),
+    });
+    expect(message.decision).toBe("ALLOW");
+    if (message.decision !== "ALLOW" || !message.event) return;
+    const job: HostedRunnerQueueJob = {
+      kind: "v7_hosted_runner",
+      org_id: org.id,
+      room_id: room.id,
+      employee_id: emp.id,
+      trigger_seq: message.event.seq,
+      trigger_event_id: message.event.event_id,
+      actor_type: "human",
+      actor_id: org.createdByUserId,
+      body: "Unknown price should pause before execution.",
+      attempt: 1,
+    };
+    let networkCalls = 0;
+    const unexpectedFetcher = (async () => {
+      networkCalls += 1;
+      return new Response("unexpected provider call", { status: 200 });
+    }) as typeof fetch;
+    const result = await executeHostedRunnerJob(
+      rEnv,
+      job,
+      unexpectedFetcher,
+      2000,
+      unexpectedFetcher,
+    );
+
+    expect(result).toMatchObject({
+      outcome: "budget_exceeded",
+      reason: "BUDGET_PRICING_REVIEW_REQUIRED",
+    });
+    expect(networkCalls).toBe(0);
+    const run = await env.DB.prepare(
+      `SELECT status, error_code, estimated_cost_cents FROM hosted_runner_runs
+       WHERE org_id = ? AND trigger_seq = ?`,
+    )
+      .bind(org.id, message.event.seq)
+      .first<{ status: string; error_code: string; estimated_cost_cents: number }>();
+    expect(run).toEqual({
+      status: "budget_exceeded",
+      error_code: "BUDGET_PRICING_REVIEW_REQUIRED",
+      estimated_cost_cents: 0,
+    });
   });
 
   it("bills multi-provider pricing, enforces atomic org+agent caps, bills failures, rate-limits, replays & recovers stale runs", async () => {

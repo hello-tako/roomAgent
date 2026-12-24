@@ -32,6 +32,7 @@ import {
   createTask,
   errorText,
   getTask,
+  markTaskCompensationPending,
   issueAgentJoinCode,
   listAgentSessions,
   listEmployees,
@@ -156,6 +157,8 @@ export function TasksPage() {
   const [newAssigneeId, setNewAssigneeId] = useState("");
 
   const [selectedTask, setSelectedTask] = useState<TaskDetailResponse | null>(null);
+  const [compReviewTarget, setCompReviewTarget] = useState<string | null>(null);
+  const [compReviewBusy, setCompReviewBusy] = useState(false);
 
   useEffect(() => {
     document.title = c.tasksDocTitle;
@@ -307,6 +310,25 @@ export function TasksPage() {
     }
     return counts;
   }, [tasks]);
+
+  const handleCompensationReview = async (taskId: string) => {
+    setCompReviewBusy(true);
+    try {
+      await markTaskCompensationPending(orgId, taskId);
+      pushToast({ tone: "success", title: c.compReviewSuccess });
+      await load();
+      try {
+        setSelectedTask(await getTask(orgId, taskId));
+      } catch (err) {
+        pushToast({ tone: "error", title: errorText(err, c.loadTaskErr) });
+      }
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, c.compReviewError) });
+    } finally {
+      setCompReviewBusy(false);
+      setCompReviewTarget(null);
+    }
+  };
 
   return (
     <div className="space-y-5 p-4 sm:p-6">
@@ -471,6 +493,15 @@ export function TasksPage() {
                               <Badge tone={taskTone(item.state)}>
                                 {taskStateLabel(locale, item.state)}
                               </Badge>
+                              {item.human_review_required === 1 &&
+                                item.pause_reason === "COMPENSATION_PENDING" && (
+                                  <div
+                                    data-testid={`comp-review-pending-${item.id}`}
+                                    className="mt-1 text-[11px] text-[var(--k-warning)]"
+                                  >
+                                    {c.compReviewPending}
+                                  </div>
+                                )}
                             </td>
                             <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-text-muted)]">
                               {room ? `#${room.name}` : "—"}
@@ -636,6 +667,22 @@ export function TasksPage() {
               {selectedTask.task.objective}
             </p>
 
+            {selectedTask.task.human_review_required === 1 &&
+              selectedTask.task.pause_reason === "COMPENSATION_PENDING" && (
+                <div
+                  role="status"
+                  data-testid="compensation-review-pending"
+                  className="mt-4 rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] p-3.5"
+                >
+                  <div className="text-[13px] font-semibold text-[var(--k-warning)]">
+                    {c.compReviewPending}
+                  </div>
+                  <p className="mt-1 text-[12px] leading-relaxed text-[var(--k-text-secondary)]">
+                    {c.compReviewDetails}
+                  </p>
+                </div>
+              )}
+
             <div className="mt-5 grid grid-cols-2 gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5 font-mono text-[11.5px]">
               <div>
                 <span className="text-[var(--k-text-muted)]">{c.policyLabel}</span>{" "}
@@ -673,22 +720,38 @@ export function TasksPage() {
 
             {/* Quick Commands */}
             <div className="mt-5 flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => void handleTaskCommand(selectedTask.task.id, "start")}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
-              >
-                <PlayCircle className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-                {c.startResume}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleTaskCommand(selectedTask.task.id, "pause")}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-warning)]"
-              >
-                <PauseCircle className="h-3.5 w-3.5" />
-                {c.pause}
-              </button>
+              {selectedTask.task.pause_reason !== "COMPENSATION_PENDING" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleTaskCommand(selectedTask.task.id, "start")}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                  >
+                    <PlayCircle className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+                    {c.startResume}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleTaskCommand(selectedTask.task.id, "pause")}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-warning)]"
+                  >
+                    <PauseCircle className="h-3.5 w-3.5" />
+                    {c.pause}
+                  </button>
+                </>
+              )}
+              {selectedTask.task.state === "CREATED" &&
+                selectedTask.task.pause_reason !== "COMPENSATION_PENDING" && (
+                  <button
+                    type="button"
+                    data-testid="compensation-review-start"
+                    onClick={() => setCompReviewTarget(selectedTask.task.id)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-warning)]"
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    {c.compReviewAction}
+                  </button>
+                )}
             </div>
 
             {/* Artifacts */}
@@ -728,6 +791,22 @@ export function TasksPage() {
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={compReviewTarget !== null}
+        tone="danger"
+        title={c.compReviewConfirmTitle}
+        description={c.compReviewConfirmDescription}
+        confirmLabel={c.compReviewConfirmLabel}
+        cancelLabel={c.cancel}
+        busy={compReviewBusy}
+        onCancel={() => {
+          if (!compReviewBusy) setCompReviewTarget(null);
+        }}
+        onConfirm={async () => {
+          const target = compReviewTarget;
+          if (target) await handleCompensationReview(target);
+        }}
+      />
     </div>
   );
 }

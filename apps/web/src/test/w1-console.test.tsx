@@ -911,6 +911,7 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
 
   it("executes permanent deletion after grace period, distinguishes manifest/expired exports, clears recovery codes on cancel, and guards clipboard failures", async () => {
     let failExecute = true;
+    let retentionStatus = "pending_deletion";
     const failVerify = true;
     let rejectClipboard = true;
     const blobs: Blob[] = [];
@@ -962,7 +963,7 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
             org_id: ORG_ID,
             message_retention_days: 120,
             audit_retention_days: 365,
-            deletion_status: "pending_deletion",
+            deletion_status: retentionStatus,
             deletion_requested_at: "2020-01-01T00:00:00Z",
             deletion_scheduled_for: "2020-01-08T00:00:00Z",
             deletion_cancelled_at: null,
@@ -1063,6 +1064,23 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
     await view.click("Execute permanent deletion");
     await confirmDialog(view, "DELETE");
     expect(view.text()).toContain("Workspace permanently deleted");
+
+    retentionStatus = "deletion_cleanup_pending";
+    await act(async () => {
+      host.root.render(
+        <MemoryRouter>
+          <I18nProvider>
+            <ToastProvider>
+              <SettingsPage key="cleanup-pending" />
+            </ToastProvider>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+    });
+    expect(view.text()).toContain("Cleanup in progress");
+    expect(view.text()).toContain("Cancellation is no longer available.");
+    expect(view.text()).not.toContain("Cancel deletion request");
+    expect(view.text()).not.toContain("Execute permanent deletion");
 
     // TOTP clipboard rejection does not falsely report "Copied", and "Cancel setup" clears recoveryCodes + error
     await view.click("Set up 2FA (TOTP)");

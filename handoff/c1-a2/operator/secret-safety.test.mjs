@@ -302,12 +302,14 @@ test("the runner's exact API token and example.test email mocks stay allowed wit
   ]);
 });
 
-test("dynamic credential references and the known generated test filler are not literal secrets", () => {
+test("dynamic credential references, SQL bind markers, and generated test filler are not literal secrets", () => {
   const source = [
     "const token = process.env.CLOUDFLARE_API_TOKEN;",
     "const reservationToken = reservation.uploadToken;",
     "const suppliedToken = request.header('x-bootstrap-approval-token');",
     "if (input.tokenSecret === input.planDigest) { return false; }",
+    "const sql = 'SELECT owner_token = ? AND claim_token = $1';",
+    "const sqlTail = 'SELECT claim_token = ?';",
   ].join("\n");
   assert.deepEqual(
     findingsFor([
@@ -333,6 +335,25 @@ test("dynamic credential references and the known generated test filler are not 
       path: fixturePath,
     },
   ]);
+});
+
+test("TypeScript credential annotations are not assignments, while typed literals are detected", () => {
+  const source = [
+    "function read(rawToken: string, apiSecret?: string): string { return rawToken; }",
+    ["const rawToken", ": string = ", JSON.stringify("literal-token-fixture"), ";"].join(""),
+    ["const apiSecret", ": string = process.env.API_SECRET;"].join(""),
+  ].join("\n");
+  assert.deepEqual(findingsFor([{ path: "apps/api/src/typed-fixture.ts", content: source }]), [
+    { code: "SENSITIVE_CREDENTIAL_ASSIGNMENT", path: "apps/api/src/typed-fixture.ts" },
+  ]);
+});
+
+test("large TypeScript modules are scanned without catastrophic credential-regex backtracking", () => {
+  const path = "apps/api/src/v10-protocol-mesh.ts";
+  const source = readFileSync(join(REPO_ROOT, path), "utf8");
+  const startedAt = Date.now();
+  assert.deepEqual(findingsFor([{ path, content: source }]), []);
+  assert.ok(Date.now() - startedAt < 10_000, "large source scan exceeded the 10-second bound");
 });
 
 test("current public operator files, placeholders, and owner template stay clean", () => {

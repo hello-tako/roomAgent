@@ -32,12 +32,7 @@ PINNED_PUBLIC_D1 = "a4b622e6-978b-4ce2-ad82-cd0eb1cc4387"
 PINNED_PUBLIC_D1_NAME = "ai-company-os"
 INTERNAL_PREFIXES = ("sqlite_", "_cf_")
 LEDGER_TABLE = "d1_migrations"
-D1_GATES = (
-    "STAGING_DB_IDENTITY_VERIFIED",
-    "STAGING_MIGRATION_PLAN_VERIFIED",
-    "STAGING_MIGRATION_LEDGER_VERIFIED",
-    "STAGING_MIGRATION_SCHEMA_VERIFIED",
-)
+D1_GATES = ("DB_IDENTITY_VERIFIED", "MIGRATION_PLAN_VERIFIED", "MIGRATION_LEDGER_VERIFIED", "MIGRATION_SCHEMA_VERIFIED")
 
 
 # ---------------------------------------------------------------- helpers
@@ -192,8 +187,9 @@ def check_plan(directory, manifest):
 def check_identity(target, config, evidence):
     reasons = []
     mismatch = False
-    if target.get("environment") != "staging":
-        reasons.append("TARGET_ENVIRONMENT_NOT_STAGING")
+    environment = target.get("environment")
+    if environment not in {"staging", "production"}:
+        reasons.append("TARGET_ENVIRONMENT_INVALID")
     account = target.get("account_id")
     database_id = target.get("database_id")
     database_name = target.get("database_name")
@@ -204,8 +200,10 @@ def check_identity(target, config, evidence):
     if is_placeholder(database_name):
         reasons.append("TARGET_DATABASE_NAME_UNSET")
 
-    if not str(config.get("name", "")).endswith("-staging"):
+    if environment == "staging" and not str(config.get("name", "")).endswith("-staging"):
         reasons.append("CONFIG_NOT_STAGING_WORKER")
+    if environment == "production" and str(config.get("name", "")) != target.get("worker_name", "kumiro-api"):
+        reasons.append("CONFIG_NOT_PRODUCTION_WORKER")
     if config.get("account_id") != account:
         reasons.append("CONFIG_ACCOUNT_MISMATCH")
     bindings = [d for d in config.get("d1_databases", []) if d.get("binding") == target.get("binding")]
@@ -218,7 +216,7 @@ def check_identity(target, config, evidence):
             mismatch = True
         if binding.get("database_name") != database_name:
             reasons.append("CONFIG_DATABASE_NAME_MISMATCH")
-        migrations_dir = (STAGING_CONFIG.parent / binding.get("migrations_dir", "")).resolve()
+        migrations_dir = (Path(config.get("__config_path", STAGING_CONFIG)).parent / binding.get("migrations_dir", "")).resolve()
         if migrations_dir != MIGRATIONS_DIR.resolve():
             reasons.append("CONFIG_MIGRATIONS_DIR_MISMATCH")
 
@@ -264,21 +262,24 @@ def check_ledger(listed_names, evidence, schema_rows):
     return gate(reasons), applied
 
 
-def classify(identity_mismatch, applied, total, gates):
+def classify(identity_mismatch, applied, total, gates, prefix):
     if identity_mismatch:
         return "DATABASE_ID_MISMATCH"
-    if gates["STAGING_MIGRATION_LEDGER_VERIFIED"]["status"] == "FAIL" or applied is None:
+    if gates[f"{prefix}_MIGRATION_LEDGER_VERIFIED"]["status"] == "FAIL" or applied is None:
         return "LEDGER_INCONSISTENT"
-    if gates["STAGING_MIGRATION_SCHEMA_VERIFIED"]["status"] == "FAIL":
+    if gates[f"{prefix}_MIGRATION_SCHEMA_VERIFIED"]["status"] == "FAIL":
         return "UNEXPECTED_SCHEMA"
     if not applied:
-        return "EMPTY_STAGING_DATABASE"
+        return "EMPTY_STAGING_DATABASE" if prefix == "STAGING" else "EMPTY_PRODUCTION_DATABASE"
     if len(applied) < total:
         return "PARTIALLY_MIGRATED_DATABASE"
     return "FULLY_MIGRATED_DATABASE"
 
 
 def verify_d1(target, config, manifest, evidence, directory=MIGRATIONS_DIR):
+    prefix = "STAGING" if target.get("environment") == "staging" else "PRODUCTION"
+    config = dict(config)
+    config["__config_path"] = config.get("__config_path", STAGING_CONFIG)
     plan_gate, files = check_plan(directory, manifest)
     names = [path.name for path in files]
     identity_gate, mismatch = check_identity(target, config, evidence)
@@ -303,17 +304,17 @@ def verify_d1(target, config, manifest, evidence, directory=MIGRATIONS_DIR):
         schema_reasons.append("FOREIGN_KEY_VIOLATION")
 
     gates = {
-        "STAGING_DB_IDENTITY_VERIFIED": identity_gate,
-        "STAGING_MIGRATION_PLAN_VERIFIED": plan_gate,
-        "STAGING_MIGRATION_LEDGER_VERIFIED": ledger_gate,
-        "STAGING_MIGRATION_SCHEMA_VERIFIED": gate(schema_reasons),
+        f"{prefix}_DB_IDENTITY_VERIFIED": identity_gate,
+        f"{prefix}_MIGRATION_PLAN_VERIFIED": plan_gate,
+        f"{prefix}_MIGRATION_LEDGER_VERIFIED": ledger_gate,
+        f"{prefix}_MIGRATION_SCHEMA_VERIFIED": gate(schema_reasons),
     }
     passed = all(g["status"] == "PASS" for g in gates.values())
     return {
         "tool": "roomagent-d1-preflight",
         "format": 1,
         "environment": target.get("environment"),
-        "classification": classify(mismatch, applied, len(names), gates),
+        "classification": classify(mismatch, applied, len(names), gates, prefix),
         "applied": applied,
         "pending": [n for n in names if applied is not None and n not in applied],
         "expected_schema_fingerprint": expected,
@@ -322,7 +323,36 @@ def verify_d1(target, config, manifest, evidence, directory=MIGRATIONS_DIR):
         "result": "PASS" if passed else "FAIL",
         "apply_allowed": passed,
         "remote_commands_executed": False,
+        "report_contract": {
+            "version": 1,
+            "environment": target.get("environment"),
+            "gate_prefix": prefix,
+            "evidence_files": ["account.json", "info.json", "ledger.json", "schema.json", "foreign_keys.json"],
+            "target_identity": {k: target.get(k) for k in ("account_id", "database_id", "database_name")},
+        },
     }
+
+
+def prepare_target(environment, config_path, out):
+    """Produce a deterministic target from config; never contacts Cloudflare."""
+    config = load_jsonc(config_path)
+    databases = config.get("d1_databases") or []
+    if len(databases) != 1:
+        raise ValueError("TARGET_REQUIRES_EXACTLY_ONE_D1_BINDING")
+    database = databases[0]
+    target = {
+        "environment": environment,
+        "account_id": config.get("account_id"),
+        "worker_name": config.get("name"),
+        "binding": database.get("binding"),
+        "database_name": database.get("database_name"),
+        "database_id": database.get("database_id"),
+        "wrangler_config": str(Path(config_path).resolve().relative_to(ROOT)),
+        "migrations": str(MANIFEST.relative_to(ROOT)),
+    }
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    Path(out).write_text(json.dumps(target, indent=2, sort_keys=True) + "\n")
+    return target
 
 
 # ---------------------------------------------------------------- Wrangler config gates
@@ -496,7 +526,12 @@ def main(argv=None):
     verify.add_argument("--evidence-dir", required=True)
     verify.add_argument("--target", default=str(TARGET))
     verify.add_argument("--config", default=str(STAGING_CONFIG))
+    verify.add_argument("--environment", choices=("staging", "production"), default=None)
     verify.add_argument("--out")
+    target = sub.add_parser("prepare-target", help="offline target producer from Wrangler config")
+    target.add_argument("--environment", choices=("staging", "production"), required=True)
+    target.add_argument("--config", required=True)
+    target.add_argument("--out", required=True)
     config = sub.add_parser("config", help="static staging Wrangler configuration gates")
     config.add_argument("--out")
     args = parser.parse_args(argv)
@@ -522,13 +557,22 @@ def main(argv=None):
             None,
         )
     if args.command == "verify":
+        target = json.loads(Path(args.target).read_text())
+        if args.environment:
+            target["environment"] = args.environment
+        config = load_jsonc(args.config)
+        config["__config_path"] = str(Path(args.config).resolve())
         report = verify_d1(
-            json.loads(Path(args.target).read_text()),
-            load_jsonc(args.config),
+            target,
+            config,
             json.loads(MANIFEST.read_text()),
             load_evidence(args.evidence_dir),
         )
         return emit(report, args.out)
+    if args.command == "prepare-target":
+        target = prepare_target(args.environment, args.config, args.out)
+        print(json.dumps({"tool": "roomagent-d1-target-producer", "format": 1, "target": target, "result": "PASS", "remote_commands_executed": False}, sort_keys=True))
+        return 0
     report = check_staging_config(
         load_jsonc(BASE_CONFIG),
         load_jsonc(STAGING_CONFIG),

@@ -78,7 +78,7 @@ export interface AgentTurnParams {
 
 export interface AgentTurnStepTrace {
   step: number;
-  kind: "llm" | "tool" | "decision_gate" | "final";
+  kind: "llm" | "tool" | "decision_gate" | "final" | "budget";
   tool?: string;
   summary: string;
   ok: boolean;
@@ -747,7 +747,7 @@ interface ToolExecutionResult {
   };
 }
 
-async function executeAgentTool(
+export async function executeAgentTool(
   ctx: ToolExecutionContext,
   call: LlmToolCall,
 ): Promise<ToolExecutionResult> {
@@ -927,6 +927,27 @@ async function executeAgentTool(
       typeof args.assignee_id === "string" && isId(args.assignee_id, "emp")
         ? args.assignee_id
         : null;
+    if (assigneeId) {
+      // TaskDO authorization is not enough here: an employee must be active in this
+      // organization and room before a task is created for them. Treat lookup failure as
+      // denial rather than creating an orphaned task and claiming success.
+      const assignee = await env.DB.prepare(
+        `SELECT e.id
+         FROM employees e
+         JOIN room_memberships m
+           ON m.org_id = e.org_id AND m.employee_id = e.id AND m.room_id = ?
+         WHERE e.org_id = ? AND e.id = ? AND e.status = 'active' AND m.status = 'active'
+         LIMIT 1`,
+      )
+        .bind(params.roomId, params.orgId, assigneeId)
+        .first<{ id: string }>();
+      if (!assignee) {
+        return {
+          ok: false,
+          output: "Error: assignee must be an active employee member of this room.",
+        };
+      }
+    }
     const idempotencyKey = `atsk_${runId.slice(-14)}_s${stepNum}_${call.id.slice(-8)}`.replace(
       /[^A-Za-z0-9_-]/g,
       "_",
@@ -965,6 +986,11 @@ async function executeAgentTool(
       });
       if (assigned.decision === "ALLOW" && assigned.state) {
         finalState = assigned.state;
+      } else {
+        return {
+          ok: false,
+          output: `Failed to assign task: ${assigned.reason ?? "ASSIGNMENT_FAILED"}; compensation=COMPENSATION_OPERATOR_REVIEW_REQUIRED`,
+        };
       }
     }
     await stub
@@ -1417,7 +1443,8 @@ async function executeAgentTurnEngine(
       type ReserveStepResult =
         | { kind: "ok"; reservationId: string }
         | { kind: "duplicate" }
-        | { kind: "budget_exceeded"; message: string };
+        | { kind: "budget_exceeded"; message: string }
+        | { kind: "manual_review_required"; message: string };
 
       // Reserve per-step budget in its own durable step BEFORE calling the LLM so retries of
       // step-N-llm reuse the memoized reservationId instead of hitting DUPLICATE_RESERVATION (M2-R2).
@@ -1441,6 +1468,9 @@ async function executeAgentTurnEngine(
           if (!stepReservation.ok) {
             if (stepReservation.code === "DUPLICATE_RESERVATION") {
               return { kind: "duplicate" };
+            }
+            if (stepReservation.code === "PRICING_REVIEW_REQUIRED") {
+              return { kind: "manual_review_required", message: stepReservation.message };
             }
             return { kind: "budget_exceeded", message: stepReservation.message };
           }
@@ -1478,8 +1508,12 @@ async function executeAgentTurnEngine(
         };
       }
 
-      if (reserveStep.kind === "budget_exceeded") {
-        await opts.runStep(`step-${stepIdx}-budget-exceeded`, async () => {
+      if (reserveStep.kind === "budget_exceeded" || reserveStep.kind === "manual_review_required") {
+        const reasonCode =
+          reserveStep.kind === "manual_review_required"
+            ? "BUDGET_PRICING_REVIEW_REQUIRED"
+            : "BUDGET_EXCEEDED";
+        await opts.runStep(`step-${stepIdx}-${reasonCode.toLowerCase()}`, async () => {
           await stub
             .emitSystemEvent({
               orgId: params.orgId,
@@ -1488,7 +1522,7 @@ async function executeAgentTurnEngine(
               data: {
                 employee_id: params.employeeId,
                 trigger_seq: params.triggerSeq,
-                reason: "BUDGET_EXCEEDED",
+                reason: reasonCode,
                 detail: reserveStep.message,
                 at: new Date().toISOString(),
               },
@@ -1502,7 +1536,7 @@ async function executeAgentTurnEngine(
             estimatedCostCents: totalCostCents,
             steps,
             finalReplySeq: lastReplySeq,
-            errorCode: "BUDGET_EXCEEDED",
+            errorCode: reasonCode,
             completedAt: new Date().toISOString(),
           });
           await stub
@@ -1515,12 +1549,12 @@ async function executeAgentTurnEngine(
             .catch(() => {});
         });
         return {
-          outcome: "budget_exceeded",
+          outcome: reasonCode === "BUDGET_EXCEEDED" ? "budget_exceeded" : "failed",
           runId,
           steps: stepIdx - 1,
           replySeq: lastReplySeq,
           costCents: totalCostCents,
-          reason: "BUDGET_EXCEEDED",
+          reason: reasonCode,
         };
       }
 
@@ -1544,6 +1578,7 @@ async function executeAgentTurnEngine(
           };
 
       let llmStep: LlmStepResult;
+      let llmCallStarted = false;
       try {
         llmStep = await opts.runStep<LlmStepResult>(`step-${stepIdx}-llm`, async () => {
           const thoughtId = makeG2Id("act");
@@ -1555,10 +1590,30 @@ async function executeAgentTurnEngine(
             params.employeeId,
           );
           if (!freshTarget.ok) {
-            await refundUnifiedBudget(env, params.orgId, reserveStep.reservationId);
             return {
               kind: "error",
               error: freshTarget.reason,
+              pt: 0,
+              ct: 0,
+              stepCost: 0,
+              durationMs: Date.now() - llmStartedAt,
+            };
+          }
+          const freshPricing = estimateModelCostCents(
+            freshTarget.target.provider,
+            freshTarget.target.model,
+            estimateMultilingualTokens(messages.map((m) => m.content ?? "").join("\n")) + 192,
+            freshTarget.target.maxTokens,
+          );
+          if (
+            freshPricing.pricingUnknown ||
+            freshTarget.target.provider !== targetMeta.provider ||
+            freshTarget.target.model !== targetMeta.model ||
+            freshTarget.target.maxTokens !== targetMeta.maxTokens
+          ) {
+            return {
+              kind: "error",
+              error: "BUDGET_PRICING_REVIEW_REQUIRED",
               pt: 0,
               ct: 0,
               stepCost: 0,
@@ -1578,6 +1633,7 @@ async function executeAgentTurnEngine(
 
           const allowedToolSet = new Set(context.allowedToolNames);
           const permittedTools = AGENT_TURN_TOOLS.filter((t) => allowedToolSet.has(t.name));
+          llmCallStarted = true;
           const llmRes = await callLlmWithTools({
             provider: freshTarget.target.provider,
             model: freshTarget.target.model,
@@ -1602,17 +1658,6 @@ async function executeAgentTurnEngine(
                 ).costCents;
 
           if (!llmRes.ok) {
-            if (llmRes.pt === 0 && llmRes.ct === 0) {
-              await refundUnifiedBudget(env, params.orgId, reserveStep.reservationId);
-            } else {
-              await settleUnifiedBudget(env, {
-                orgId: params.orgId,
-                reservationId: reserveStep.reservationId,
-                promptTokens: llmRes.pt,
-                completionTokens: llmRes.ct,
-                actualCents: stepCost,
-              });
-            }
             await emitGlassBoxActivity(env, {
               orgId: params.orgId,
               roomId: params.roomId,
@@ -1632,14 +1677,6 @@ async function executeAgentTurnEngine(
               durationMs: llmDuration,
             };
           }
-
-          await settleUnifiedBudget(env, {
-            orgId: params.orgId,
-            reservationId: reserveStep.reservationId,
-            promptTokens: llmRes.pt,
-            completionTokens: llmRes.ct,
-            actualCents: stepCost,
-          });
 
           await emitGlassBoxActivity(env, {
             orgId: params.orgId,
@@ -1666,11 +1703,25 @@ async function executeAgentTurnEngine(
           };
         });
       } catch (err) {
-        const errCode =
+        const rawErrCode =
           err instanceof Error
             ? redactSecrets(err.message).slice(0, 120) || "LLM_STEP_FAILED"
             : "LLM_STEP_FAILED";
-        await refundUnifiedBudget(env, params.orgId, reserveStep.reservationId).catch(() => {});
+        let errCode = llmCallStarted
+          ? "LLM_STEP_FAILED_BUDGET_RECONCILIATION_REQUIRED"
+          : rawErrCode;
+        if (!llmCallStarted) {
+          try {
+            const refunded = await opts.runStep(`step-${stepIdx}-budget-refund`, async () => {
+              const ok = await refundUnifiedBudget(env, params.orgId, reserveStep.reservationId);
+              if (!ok) throw new Error("BUDGET_REFUND_UNCONFIRMED");
+              return true;
+            });
+            if (!refunded) errCode = "BUDGET_REFUND_UNCONFIRMED";
+          } catch {
+            errCode = "BUDGET_REFUND_UNCONFIRMED";
+          }
+        }
         await persistRunStepUpdate(env, params.orgId, runId, {
           status: "failed",
           stepCount,
@@ -1711,6 +1762,93 @@ async function executeAgentTurnEngine(
       totalPt += llmStep.pt;
       totalCt += llmStep.ct;
       totalCostCents = Number((totalCostCents + llmStep.stepCost).toFixed(4));
+
+      const failBudgetStep = async (errorCode: string) => {
+        steps.push({
+          step: stepIdx,
+          kind: "budget",
+          summary: "Budget settlement requires reconciliation.",
+          ok: false,
+          at: new Date().toISOString(),
+          duration_ms: 0,
+        });
+        await opts.runStep(`step-${stepIdx}-budget-failed`, async () => {
+          await persistRunStepUpdate(env, params.orgId, runId, {
+            status: "failed",
+            stepCount,
+            promptTokens: totalPt,
+            completionTokens: totalCt,
+            estimatedCostCents: totalCostCents,
+            steps,
+            errorCode,
+            completedAt: new Date().toISOString(),
+          });
+          if (params.triggerSeq > 0) {
+            await stub
+              .ackDelivery({
+                ...actor,
+                seq: params.triggerSeq,
+                status: "failed",
+                detail: errorCode,
+              })
+              .catch(() => {});
+          }
+          await stub
+            .heartbeat({
+              ...actor,
+              state: "online",
+              activeWorkCount: 0,
+              deliveryMode: "hosted_runner",
+            })
+            .catch(() => {});
+        });
+        return {
+          outcome: "failed" as const,
+          runId,
+          steps: stepCount,
+          costCents: totalCostCents,
+          error: errorCode,
+        };
+      };
+
+      let budgetSettlement: Awaited<ReturnType<typeof settleUnifiedBudget>> | null = null;
+      try {
+        if (llmStep.kind === "ok" || llmStep.pt > 0 || llmStep.ct > 0) {
+          budgetSettlement = await opts.runStep(`step-${stepIdx}-budget-settle`, async () => {
+            const settlement = await settleUnifiedBudget(env, {
+              orgId: params.orgId,
+              reservationId: reserveStep.reservationId,
+              promptTokens: llmStep.pt,
+              completionTokens: llmStep.ct,
+              actualCents: llmStep.stepCost,
+            });
+            if (!settlement.ok) throw new Error("BUDGET_SETTLEMENT_UNCONFIRMED");
+            return settlement;
+          });
+        } else {
+          await opts.runStep(`step-${stepIdx}-budget-refund`, async () => {
+            const refunded = await refundUnifiedBudget(
+              env,
+              params.orgId,
+              reserveStep.reservationId,
+            );
+            if (!refunded) throw new Error("BUDGET_REFUND_UNCONFIRMED");
+            return true;
+          });
+        }
+      } catch {
+        return failBudgetStep(
+          llmStep.kind === "error" && llmCallStarted
+            ? "BUDGET_SETTLEMENT_UNCONFIRMED"
+            : "BUDGET_RECONCILIATION_REQUIRED",
+        );
+      }
+      if (budgetSettlement?.overage) {
+        return failBudgetStep("BUDGET_OVERAGE_REQUIRES_REVIEW");
+      }
+      if (budgetSettlement?.pricingUnknown) {
+        return failBudgetStep("BUDGET_PRICING_UNKNOWN_REQUIRES_REVIEW");
+      }
 
       if (llmStep.kind === "error") {
         steps.push({
@@ -1783,6 +1921,54 @@ async function executeAgentTurnEngine(
           }
           return null;
         });
+        if (finalSay && !finalSay.ok) {
+          const errorCode = finalSay.output.slice(0, 120) || "FINAL_ROOM_SAY_FAILED";
+          steps.push({
+            step: stepIdx,
+            kind: "final",
+            summary: redactSecrets(errorCode).slice(0, 200),
+            ok: false,
+            at: new Date().toISOString(),
+            duration_ms: llmStep.durationMs,
+          });
+          await opts.runStep(`step-${stepIdx}-final-say-failed`, async () => {
+            await persistRunStepUpdate(env, params.orgId, runId, {
+              status: "failed",
+              stepCount,
+              promptTokens: totalPt,
+              completionTokens: totalCt,
+              estimatedCostCents: totalCostCents,
+              steps,
+              errorCode,
+              completedAt: new Date().toISOString(),
+            });
+            if (params.triggerSeq > 0) {
+              await stub
+                .ackDelivery({
+                  ...actor,
+                  seq: params.triggerSeq,
+                  status: "failed",
+                  detail: errorCode,
+                })
+                .catch(() => {});
+            }
+            await stub
+              .heartbeat({
+                ...actor,
+                state: "online",
+                activeWorkCount: 0,
+                deliveryMode: "hosted_runner",
+              })
+              .catch(() => {});
+          });
+          return {
+            outcome: "failed",
+            runId,
+            steps: stepCount,
+            costCents: totalCostCents,
+            error: errorCode,
+          };
+        }
         if (finalSay?.ok && finalSay.replySeq) {
           lastReplySeq = finalSay.replySeq;
           postedInTurn = true;
@@ -2033,9 +2219,16 @@ async function executeAgentTurnEngine(
         completedAt: new Date().toISOString(),
       });
       if (params.triggerSeq > 0) {
-        await stub
-          .ackDelivery({ ...actor, seq: params.triggerSeq, status: "done" })
-          .catch(() => {});
+        const acknowledgement = await stub.ackDelivery({
+          ...actor,
+          seq: params.triggerSeq,
+          status: "done",
+        });
+        if (acknowledgement.decision !== "ALLOW" || acknowledgement.status !== "done") {
+          throw new Error(
+            `TRIGGER_DONE_ACK_FAILED:${acknowledgement.reason ?? acknowledgement.status}`,
+          );
+        }
       }
       await stub
         .heartbeat({ ...actor, state: "online", activeWorkCount: 0, deliveryMode: "hosted_runner" })
@@ -2254,8 +2447,21 @@ export function registerAgentTurnRoutes(app: ApiApp): void {
         ): Promise<{ sendEvent(opts: { type: string; payload: unknown }): Promise<void> }>;
       };
     };
-    const hasWorkflowResume = Boolean(existing.workflow_instance_id && workflowEnv.AGENT_TURN);
-    const nextStatus = hasWorkflowResume ? "running" : "completed";
+    // A waiting decision is unfinished work. Never mark it completed merely because the
+    // workflow binding or instance is missing: doing so loses the continuation permanently.
+    // Fail closed so an operator can restore the binding and retry the same decision.
+    if (!existing.workflow_instance_id || !workflowEnv.AGENT_TURN) {
+      return c.json(
+        {
+          error: {
+            code: "WORKFLOW_UNAVAILABLE",
+            message: "Decision continuation is unavailable; the turn remains waiting for retry.",
+          },
+        },
+        503,
+      );
+    }
+    const nextStatus = "running" as const;
     const nowIso = new Date().toISOString();
     const updated = await c.env.DB.prepare(
       `UPDATE v14_agent_turn_runs

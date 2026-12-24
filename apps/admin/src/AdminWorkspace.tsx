@@ -12,7 +12,7 @@ import {
 import type { ThemeMode } from "@ai-company/ui/theme";
 import { api, ApiError, isRow, overviewData, rowList, type Row } from "./api";
 import { AdminThemeToggle, Identity } from "./chrome";
-import { parseRoute, sections, type Route } from "./model";
+import { isW7AdminOpsEnabled, parseRoute, sections, type Route } from "./model";
 import {
   InternalLink,
   Organization,
@@ -61,7 +61,7 @@ const workspaceSections = buildWorkspaceSections();
 function resolveWorkspaceRoute(path: string): Route {
   const parsed = parseRoute(path);
   if (parsed) return parsed;
-  if (path.replace(/^\/+|\/+$/g, "") === "commercial") {
+  if (path.replace(/^\/+|\/+$/g, "") === "commercial" && isW7AdminOpsEnabled()) {
     return { section: "commercial" };
   }
   return null;
@@ -361,6 +361,10 @@ function DataView({
   const { section, org } = route;
   useEffect(() => {
     if (section === "commercial") {
+      if (!isW7AdminOpsEnabled()) {
+        setRes({ kind: "failed" });
+        return;
+      }
       setRes({ kind: "commercial" });
       return;
     }

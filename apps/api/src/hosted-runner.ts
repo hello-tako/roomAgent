@@ -94,7 +94,7 @@ export function estimateRunnerCostCents(
   return estimateModelCostCents(provider, model, promptTokens, completionTokens).costCents;
 }
 
-// Compare the policy revision and reserve against unified spend (hosted_runner_runs + v14_budget_reservations)
+// Compare the policy revision and reserve against unified spend (hosted_runner_runs + W7-first reservations)
 // across both room_budgets and room_cost_budgets in the same atomic write.
 const roomCap = ` AND EXISTS (SELECT 1 FROM rooms r JOIN organizations o ON o.id=r.org_id
     WHERE r.org_id=? AND r.id=? AND r.status='active' AND o.status='active')
@@ -105,7 +105,7 @@ const roomCap = ` AND EXISTS (SELECT 1 FROM rooms r JOIN organizations o ON o.id
        FROM hosted_runner_runs u WHERE u.org_id=b.org_id AND u.room_id=b.room_id
        AND u.period_key=? AND u.status!='budget_exceeded' AND u.provider!='kumiro_starter') +
       (SELECT COALESCE(SUM(CASE WHEN r2.status='settled' THEN r2.settled_cents ELSE r2.reserved_cents END),0)
-       FROM v14_budget_reservations r2 WHERE r2.org_id=b.org_id AND r2.room_id=b.room_id
+       FROM w7_budget_reservations_compat r2 WHERE r2.org_id=b.org_id AND r2.room_id=b.room_id
        AND r2.period_key=? AND r2.status IN ('reserved','settled')),4))
   AND NOT EXISTS (SELECT 1 FROM room_cost_budgets cb WHERE cb.org_id=? AND cb.room_id=? AND cb.employee_id IN ('*', ?)
     AND (
@@ -117,7 +117,7 @@ const roomCap = ` AND EXISTS (SELECT 1 FROM rooms r JOIN organizations o ON o.id
          AND (cb.employee_id='*' OR u.employee_id=cb.employee_id)
          AND substr(u.created_at,1,10)=? AND u.status!='budget_exceeded' AND u.provider!='kumiro_starter') +
         (SELECT COALESCE(SUM(CASE WHEN r2.status='settled' THEN r2.settled_cents ELSE r2.reserved_cents END),0)
-         FROM v14_budget_reservations r2 WHERE r2.org_id=cb.org_id AND r2.room_id=cb.room_id
+         FROM w7_budget_reservations_compat r2 WHERE r2.org_id=cb.org_id AND r2.room_id=cb.room_id
          AND (cb.employee_id='*' OR r2.employee_id=cb.employee_id)
          AND substr(r2.created_at,1,10)=? AND r2.status IN ('reserved','settled')),4))
       OR (cb.monthly_limit_cents > 0 AND cb.monthly_limit_cents < ROUND(? +
@@ -127,7 +127,7 @@ const roomCap = ` AND EXISTS (SELECT 1 FROM rooms r JOIN organizations o ON o.id
          AND (cb.employee_id='*' OR u.employee_id=cb.employee_id)
          AND u.period_key=? AND u.status!='budget_exceeded' AND u.provider!='kumiro_starter') +
         (SELECT COALESCE(SUM(CASE WHEN r2.status='settled' THEN r2.settled_cents ELSE r2.reserved_cents END),0)
-         FROM v14_budget_reservations r2 WHERE r2.org_id=cb.org_id AND r2.room_id=cb.room_id
+         FROM w7_budget_reservations_compat r2 WHERE r2.org_id=cb.org_id AND r2.room_id=cb.room_id
          AND (cb.employee_id='*' OR r2.employee_id=cb.employee_id)
          AND r2.period_key=? AND r2.status IN ('reserved','settled')),4))
     ))`;
@@ -604,13 +604,36 @@ export async function executeHostedRunnerJob(
     : isThreadReply
       ? `Recent room and thread messages:\n${isolatedRoomContent}\n\nRespond to the latest message in thread ${threadId}.`
       : `Recent room messages:\n${isolatedRoomContent}\n\nRespond to seq #${job.trigger_seq}.`;
-  const reservedCents = estimateRunnerCostCents(
+  const estimatedPromptTokens =
+    estimateMultilingualTokens(`${runner.system_prompt}\n${policy ? prompt : (job.body ?? "")}`) +
+    128;
+  const reservationEstimate = estimateRunnerCostDetails(
     runner.provider,
     runner.model,
-    estimateMultilingualTokens(`${runner.system_prompt}\n${policy ? prompt : (job.body ?? "")}`) +
-      128,
+    estimatedPromptTokens,
     runner.max_tokens,
   );
+  const reservedCents = reservationEstimate.costCents;
+  if (reservationEstimate.pricingUnknown) {
+    const existing = await env.DB.prepare(SQL.getRun)
+      .bind(...runKey)
+      .first<{ id: string }>();
+    if (!existing) {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO hosted_runner_runs (
+           id, org_id, room_id, employee_id, trigger_seq, provider, model,
+           status, estimated_cost_cents, period_key, error_code, created_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'budget_exceeded', 0, ?, 'BUDGET_PRICING_REVIEW_REQUIRED', ?, ?)`,
+      )
+        .bind(makeG2Id("hrun"), ...runKey, runner.provider, runner.model, periodKey, nowIso, nowIso)
+        .run();
+    }
+    await emitSkip(
+      "BUDGET_PRICING_REVIEW_REQUIRED",
+      "A verified model price is required before hosted-runner execution.",
+    );
+    return { outcome: "budget_exceeded" as const, reason: "BUDGET_PRICING_REVIEW_REQUIRED" };
+  }
   const threshold = policy?.approval_threshold_cents;
   if (
     policy &&

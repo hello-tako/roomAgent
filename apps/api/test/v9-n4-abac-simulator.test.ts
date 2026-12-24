@@ -9,13 +9,18 @@ import {
   matchesActionOrToolPattern,
   matchesSafeRepoPathGlob,
 } from "../src/v9-abac-simulator";
-import { appendImmutableAuditEvent } from "../src/w1-audit-log";
+import { appendImmutableAuditEvent as appendImmutableAuditEventImpl } from "../src/w1-audit-log";
 import { agentStub, createStudio, hire, organizationStub, roomStub } from "./helpers";
 
 const ctx = {
   waitUntil: () => {},
   passThroughOnException: () => {},
 } as unknown as ExecutionContext;
+const TEST_AUDIT_CHAIN_KEY = "placeholder-v9-n4-abac-audit-hmac-key";
+const appendImmutableAuditEvent = (
+  db: D1Database,
+  input: Parameters<typeof appendImmutableAuditEventImpl>[1],
+) => appendImmutableAuditEventImpl(db, input, { auditChainKey: TEST_AUDIT_CHAIN_KEY });
 
 function abacEnv(overrides: Record<string, string | undefined> = {}): Env {
   const base: Record<string, unknown> = {
@@ -25,7 +30,7 @@ function abacEnv(overrides: Record<string, string | undefined> = {}): Env {
     W1_IMMUTABLE_AUDIT_ENABLED: "1",
     W2_RISKY_APPROVALS_ENABLED: "1",
     V9_ABAC_SIMULATOR_ENABLED: "1",
-    AUDIT_CHAIN_KEY: "placeholder-v9-n4-abac-audit-hmac-key",
+    AUDIT_CHAIN_KEY: TEST_AUDIT_CHAIN_KEY,
   };
   for (const [k, v] of Object.entries(overrides)) {
     if (v === undefined) {

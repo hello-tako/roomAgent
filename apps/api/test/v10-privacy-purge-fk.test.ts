@@ -1042,10 +1042,18 @@ describe("v10 privacy org deletion & room purge FK integrity", () => {
 
     // Break-glass session revoked; WORM compliance/merkle/immutable audit preserved.
     expect(
-      await env.DB.prepare(`SELECT status FROM v9_admin_break_glass_sessions WHERE org_id = ?`)
+      await env.DB.prepare(
+        `SELECT status, reason, requested_by_admin, countersigned_by_admin
+         FROM v9_admin_break_glass_sessions WHERE org_id = ?`,
+      )
         .bind(orgId)
         .first(),
-    ).toEqual({ status: "revoked" });
+    ).toEqual({
+      status: "revoked",
+      reason: "[org deleted]",
+      requested_by_admin: "[org deleted]",
+      countersigned_by_admin: null,
+    });
     expect(await countRows("org_immutable_audit_logs", orgId)).toBe(1);
     expect(await countRows("v9_audit_merkle_checkpoints", orgId)).toBe(1);
     expect(await countRows("v10_compliance_evidence_bundles", orgId)).toBe(1);
@@ -1058,6 +1066,66 @@ describe("v10 privacy org deletion & room purge FK integrity", () => {
 
     // Unrelated tenant unaffected.
     expect(await countRows("v10_siem_stream_sinks", otherOrg.id)).toBe(1);
+  });
+
+  it("keeps deletion cleanup-pending after R2 failure and finalizes only after a successful retry", async () => {
+    const { org } = await createStudio("v10-r2-retry");
+    const scheduledMs = Date.now() - 1_000;
+    const objectKey = `org/${org.id}/retry/evidence.json`;
+    await env.ARTIFACTS.put(objectKey, "retry-me");
+    await scheduleOrgDeletion(org.id, org.createdByUserId, new Date(scheduledMs).toISOString());
+
+    let failList = true;
+    const faultyArtifacts = new Proxy(env.ARTIFACTS, {
+      get(target, prop) {
+        if (prop === "list" && failList) {
+          return async () => {
+            throw new Error("simulated R2 list failure");
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const failed = await executeOrgDeletion(env.DB, org.id, scheduledMs, {
+      ...env,
+      ARTIFACTS: faultyArtifacts,
+    } as Env);
+
+    expect(failed).toMatchObject({
+      ok: false,
+      status: 503,
+      code: "CLEANUP_FAILED",
+      deletion_status: "deletion_cleanup_pending",
+    });
+    expect(
+      await env.DB.prepare(`SELECT deletion_status FROM organizations WHERE id = ?`)
+        .bind(org.id)
+        .first(),
+    ).toEqual({ deletion_status: "deletion_cleanup_pending" });
+    expect(
+      await env.DB.prepare(
+        `SELECT deletion_scheduled_for FROM org_privacy_policies WHERE org_id = ?`,
+      )
+        .bind(org.id)
+        .first(),
+    ).toEqual({ deletion_scheduled_for: new Date(scheduledMs).toISOString() });
+    expect(await env.ARTIFACTS.head(objectKey)).toBeTruthy();
+
+    failList = false;
+    const retrySweep = await runW1PrivacyLifecycleSweep(
+      { ...env, W1_PRIVACY_LIFECYCLE_ENABLED: "1" } as Env,
+      scheduledMs + 1,
+    );
+    expect(retrySweep.deleted_orgs).toBe(1);
+    expect(await env.ARTIFACTS.head(objectKey)).toBeNull();
+    expect(
+      await env.DB.prepare(
+        `SELECT deletion_scheduled_for FROM org_privacy_policies WHERE org_id = ?`,
+      )
+        .bind(org.id)
+        .first(),
+    ).toEqual({ deletion_scheduled_for: null });
   });
 
   it("continues processing remaining orgs, export expiration, and retention pruning when one org throws", async () => {

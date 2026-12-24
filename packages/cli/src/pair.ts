@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync } from "node:fs";
-import { chmod, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, unlink, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, parse } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 export const DEFAULT_API_BASE_URL = "https://api.kumiro.dev";
@@ -117,6 +117,95 @@ async function writeSecureJson(filePath: string, data: unknown): Promise<void> {
   } catch (err) {
     await unlink(tmpPath).catch(() => {});
     throw err;
+  }
+}
+
+interface PairJournal {
+  version: 1;
+  employee_id: string;
+  credentials_path: string;
+  config_path: string;
+  had_previous_credential: boolean;
+  phase: "prepared" | "credentials_written" | "config_written";
+}
+
+async function recoverPairJournal(journalPath: string): Promise<void> {
+  let journal: PairJournal;
+  try {
+    journal = JSON.parse(await readFile(journalPath, "utf8")) as PairJournal;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new Error("PAIR_JOURNAL_CORRUPTED");
+  }
+  if (journal.version !== 1 || !journal.employee_id || !journal.credentials_path) {
+    throw new Error("PAIR_JOURNAL_CORRUPTED");
+  }
+  let configCommitted = false;
+  try {
+    const config = JSON.parse(await readFile(journal.config_path, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    configCommitted =
+      Array.isArray(config.agents) &&
+      config.agents.some(
+        (agent) =>
+          agent &&
+          typeof agent === "object" &&
+          (agent as Record<string, unknown>).employee_id === journal.employee_id,
+      );
+  } catch {
+    configCommitted = false;
+  }
+  if (!configCommitted && !journal.had_previous_credential) {
+    await unlink(journal.credentials_path).catch((err) => {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    });
+  }
+  await unlink(journalPath).catch((err) => {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  });
+}
+
+async function updatePairJournal(journalPath: string, journal: PairJournal): Promise<void> {
+  await writeSecureJson(journalPath, journal);
+}
+
+export function assertSafeConfigPath(filePath: string): string {
+  if (/[\r\n\0]/.test(filePath)) throw new Error("UNSAFE_CONFIG_PATH");
+  const absolute = resolve(filePath);
+  const root = parse(absolute).root;
+  let current = root;
+  const parts = absolute.slice(root.length).split(/[\\/]/).filter(Boolean);
+  for (const part of parts.slice(0, -1)) {
+    current = join(current, part);
+    try {
+      const stat = lstatSync(current);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("UNSAFE_CONFIG_PATH");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") break;
+      throw err;
+    }
+  }
+  return absolute;
+}
+
+async function withPairLock<T>(configPath: string, fn: () => Promise<T>): Promise<T> {
+  const lockPath = `${configPath}.lock`;
+  await mkdir(dirname(configPath), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + 30_000;
+  while (true) {
+    try {
+      await mkdir(lockPath, { recursive: false, mode: 0o700 });
+      try {
+        return await fn();
+      } finally {
+        await rm(lockPath, { recursive: true, force: true });
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || Date.now() >= deadline) throw err;
+      await sleep(25);
+    }
   }
 }
 
@@ -282,112 +371,145 @@ export async function pairAgentWithRoom(opts: PairAgentOptions): Promise<PairAge
 
   const homeDir = opts.homeDir ?? homedir();
   const kumiroDir = defaultKumiroDir(homeDir);
-  const credentialsPath = join(kumiroDir, `${employeeId}.json`);
-  const configPath = opts.configPath ?? defaultDaemonConfigPath(homeDir);
+  const credentialsPath = assertSafeConfigPath(join(kumiroDir, `${employeeId}.json`));
+  const configPath = assertSafeConfigPath(opts.configPath ?? defaultDaemonConfigPath(homeDir));
   const bearerEnv = `KUMIRO_BEARER_${employeeId.replace(/[^a-zA-Z0-9]/g, "_").toUpperCase()}`;
 
-  await writeSecureJson(credentialsPath, {
-    employee_id: employeeId,
-    bearer: token,
-    ...(orgId ? { org_id: orgId } : {}),
-    room_id: roomId,
-    mcp_url: mcpUrl,
-    rest_base_url: restBaseUrl,
-    paired_at: new Date().toISOString(),
-  });
-
-  // Upsert daemon config
-  let existing: Record<string, unknown> = {};
-  if (existsSync(configPath)) {
+  await withPairLock(configPath, async () => {
+    const journalPath = `${configPath}.pair-pending.json`;
+    await recoverPairJournal(journalPath);
+    let previousCredential: string | undefined;
+    try {
+      previousCredential = await readFile(credentialsPath, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    let existing: Record<string, unknown> = {};
     try {
       existing = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
-    } catch {
-      existing = {};
+      if (!existing || Array.isArray(existing) || typeof existing !== "object")
+        throw new Error("PAIR_CONFIG_MALFORMED");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") existing = {};
+      else if (err instanceof SyntaxError) throw new Error("PAIR_CONFIG_MALFORMED");
+      else throw err;
     }
-  }
+    const journal: PairJournal = {
+      version: 1,
+      employee_id: employeeId,
+      credentials_path: credentialsPath,
+      config_path: configPath,
+      had_previous_credential: previousCredential !== undefined,
+      phase: "prepared",
+    };
+    await updatePairJournal(journalPath, journal);
+    await writeSecureJson(credentialsPath, {
+      employee_id: employeeId,
+      bearer: token,
+      ...(orgId ? { org_id: orgId } : {}),
+      room_id: roomId,
+      mcp_url: mcpUrl,
+      rest_base_url: restBaseUrl,
+      paired_at: new Date().toISOString(),
+    });
+    await updatePairJournal(journalPath, { ...journal, phase: "credentials_written" });
 
-  const mode: PairWorkspaceMode =
-    opts.workspaceMode ??
-    (opts.repoRoot && opts.worktreeDir
-      ? "git_worktree"
-      : opts.workspaceDir
-        ? "workspace_dir"
-        : "mcp_only");
+    const mode: PairWorkspaceMode =
+      opts.workspaceMode ??
+      (opts.repoRoot && opts.worktreeDir
+        ? "git_worktree"
+        : opts.workspaceDir
+          ? "workspace_dir"
+          : "mcp_only");
 
-  const adapterCfg: Record<string, unknown> = {
-    kind: "cli_process",
-    command: cliPreset,
-    ...(opts.executable ? { executable: opts.executable } : {}),
-    workspace_mode: mode,
-    ...(mode === "git_worktree" && opts.repoRoot ? { repo_root: opts.repoRoot } : {}),
-    ...(mode === "git_worktree" && opts.worktreeDir ? { worktree_dir: opts.worktreeDir } : {}),
-    ...(mode === "workspace_dir" && opts.workspaceDir ? { workspace_dir: opts.workspaceDir } : {}),
-    stream_glassbox: true,
-    glassbox_format: "auto",
-  };
-
-  const prevAgents = Array.isArray(existing.agents)
-    ? (existing.agents as Array<Record<string, unknown>>)
-    : [];
-  const existingIdx = prevAgents.findIndex((a) => a.employee_id === employeeId);
-  const prevExistingAgent = existingIdx >= 0 ? prevAgents[existingIdx] : undefined;
-  const mergedRooms = new Set<string>([roomId]);
-  if (Array.isArray(prevExistingAgent?.rooms)) {
-    for (const r of prevExistingAgent.rooms as unknown[]) {
-      if (typeof r === "string" && ROOM_ID_RE.test(r)) mergedRooms.add(r);
-    }
-  }
-  const prevPriority =
-    typeof prevExistingAgent?.priority === "number" && Number.isInteger(prevExistingAgent.priority)
-      ? prevExistingAgent.priority
-      : undefined;
-  const prevAutoClaim =
-    Array.isArray(prevExistingAgent?.auto_claim_skills) &&
-    (prevExistingAgent.auto_claim_skills as unknown[]).every((s) => typeof s === "string")
-      ? (prevExistingAgent.auto_claim_skills as string[])
-      : undefined;
-
-  const agentEntry = {
-    name: displayName,
-    employee_id: employeeId,
-    ...(typeof prevExistingAgent?.role === "string" && prevExistingAgent.role
-      ? { role: prevExistingAgent.role }
-      : {}),
-    ...(prevPriority !== undefined ? { priority: prevPriority } : {}),
-    ...(prevAutoClaim ? { auto_claim_skills: prevAutoClaim } : {}),
-    bearer_env: bearerEnv,
-    rooms: [...mergedRooms],
-    adapter: adapterCfg,
-  };
-
-  const nextAgents =
-    existingIdx >= 0
-      ? prevAgents.map((a, idx) => (idx === existingIdx ? agentEntry : a))
-      : [...prevAgents, agentEntry];
-
-  const nextConfig = {
-    ...existing,
-    ...(orgId
-      ? { org_id: orgId }
-      : typeof existing.org_id === "string"
-        ? { org_id: existing.org_id }
+    const adapterCfg: Record<string, unknown> = {
+      kind: "cli_process",
+      command: cliPreset,
+      ...(opts.executable ? { executable: opts.executable } : {}),
+      workspace_mode: mode,
+      ...(mode === "git_worktree" && opts.repoRoot ? { repo_root: opts.repoRoot } : {}),
+      ...(mode === "git_worktree" && opts.worktreeDir ? { worktree_dir: opts.worktreeDir } : {}),
+      ...(mode === "workspace_dir" && opts.workspaceDir
+        ? { workspace_dir: opts.workspaceDir }
         : {}),
-    mcp_url: mcpUrl,
-    ...(opts.allowLocalhost || existing.allow_localhost_mcp === true
-      ? { allow_localhost_mcp: true }
-      : {}),
-    transport:
-      existing.transport === "ws_first" || existing.transport === "poll_only"
-        ? existing.transport
-        : "ws_first",
-    state_db_path:
-      typeof existing.state_db_path === "string" && existing.state_db_path.length > 0
-        ? existing.state_db_path
-        : defaultStateDbPath(homeDir),
-    agents: nextAgents,
-  };
+      stream_glassbox: true,
+      glassbox_format: "auto",
+    };
 
-  await writeSecureJson(configPath, nextConfig);
+    const prevAgents = Array.isArray(existing.agents)
+      ? (existing.agents as Array<Record<string, unknown>>)
+      : [];
+    const existingIdx = prevAgents.findIndex((a) => a.employee_id === employeeId);
+    const prevExistingAgent = existingIdx >= 0 ? prevAgents[existingIdx] : undefined;
+    const mergedRooms = new Set<string>([roomId]);
+    if (Array.isArray(prevExistingAgent?.rooms)) {
+      for (const r of prevExistingAgent.rooms as unknown[]) {
+        if (typeof r === "string" && ROOM_ID_RE.test(r)) mergedRooms.add(r);
+      }
+    }
+    const prevPriority =
+      typeof prevExistingAgent?.priority === "number" &&
+      Number.isInteger(prevExistingAgent.priority)
+        ? prevExistingAgent.priority
+        : undefined;
+    const prevAutoClaim =
+      Array.isArray(prevExistingAgent?.auto_claim_skills) &&
+      (prevExistingAgent.auto_claim_skills as unknown[]).every((s) => typeof s === "string")
+        ? (prevExistingAgent.auto_claim_skills as string[])
+        : undefined;
+
+    const agentEntry = {
+      name: displayName,
+      employee_id: employeeId,
+      ...(typeof prevExistingAgent?.role === "string" && prevExistingAgent.role
+        ? { role: prevExistingAgent.role }
+        : {}),
+      ...(prevPriority !== undefined ? { priority: prevPriority } : {}),
+      ...(prevAutoClaim ? { auto_claim_skills: prevAutoClaim } : {}),
+      bearer_env: bearerEnv,
+      rooms: [...mergedRooms],
+      adapter: adapterCfg,
+    };
+
+    const nextAgents =
+      existingIdx >= 0
+        ? prevAgents.map((a, idx) => (idx === existingIdx ? agentEntry : a))
+        : [...prevAgents, agentEntry];
+
+    const nextConfig = {
+      ...existing,
+      ...(orgId
+        ? { org_id: orgId }
+        : typeof existing.org_id === "string"
+          ? { org_id: existing.org_id }
+          : {}),
+      mcp_url: mcpUrl,
+      ...(opts.allowLocalhost || existing.allow_localhost_mcp === true
+        ? { allow_localhost_mcp: true }
+        : {}),
+      transport:
+        existing.transport === "ws_first" || existing.transport === "poll_only"
+          ? existing.transport
+          : "ws_first",
+      state_db_path:
+        typeof existing.state_db_path === "string" && existing.state_db_path.length > 0
+          ? existing.state_db_path
+          : defaultStateDbPath(homeDir),
+      agents: nextAgents,
+    };
+
+    try {
+      await writeSecureJson(configPath, nextConfig);
+      await updatePairJournal(journalPath, { ...journal, phase: "config_written" });
+      await unlink(journalPath).catch(() => {});
+    } catch (err) {
+      if (previousCredential !== undefined)
+        await writeFile(credentialsPath, previousCredential, { mode: 0o600 });
+      else await unlink(credentialsPath).catch(() => {});
+      await unlink(journalPath).catch(() => {});
+      throw err;
+    }
+  });
 
   return {
     claimId,

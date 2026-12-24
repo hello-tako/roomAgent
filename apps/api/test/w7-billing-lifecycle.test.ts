@@ -133,6 +133,12 @@ async function apiJson<T = Record<string, unknown>>(
   extraHeaders: Record<string, string> = {},
 ): Promise<{ status: number; data: T }> {
   const headers: Record<string, string> = { ...extraHeaders };
+  const hasIdempotencyKey = Object.keys(headers).some(
+    (header) => header.toLowerCase() === "idempotency-key",
+  );
+  if (method.toUpperCase() !== "GET" && !hasIdempotencyKey) {
+    headers["Idempotency-Key"] = `test-w7-${crypto.randomUUID()}`;
+  }
   if (token) headers.authorization = `Bearer ${token}`;
   let bodyStr: string | undefined;
   if (body !== undefined) {
@@ -365,6 +371,127 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     expect(rec2!.billed_status).toBe("recorded_preview");
     expect(rec2!.estimated_cents).toBe(700);
     expect(rec2!.recorded_ledger.length).toBe(2);
+
+    // The same producer id is idempotent within a tenant, but independent across tenants.
+    const { org: secondOrg } = await createStudio("W7 Metering Tenant Boundary Org");
+    const eventId = "meter-operation-cross-tenant-001";
+    const firstTenant = await recordServerUsageMeters(onOverageEnv, org.id, {
+      period_ym: periodYm,
+      event_id: eventId,
+      agent_messages: 3,
+    });
+    const replay = await recordServerUsageMeters(onOverageEnv, org.id, {
+      period_ym: periodYm,
+      event_id: eventId,
+      agent_messages: 3,
+    });
+    const secondTenant = await recordServerUsageMeters(onOverageEnv, secondOrg.id, {
+      period_ym: periodYm,
+      event_id: eventId,
+      agent_messages: 3,
+    });
+    expect(firstTenant!.meters.agent_messages).toBe(1253);
+    expect(replay!.meters.agent_messages).toBe(1253);
+    expect(secondTenant!.meters.agent_messages).toBe(3);
+  });
+
+  it("W7 metering journal recovers a failed ledger write and fences concurrent duplicate replays", async () => {
+    const { org } = await createStudio("W7 Metering Fault Recovery Org");
+    const envWithOverage = w7Env({
+      BILLING_OVERAGE_ENABLED: "1",
+      OVERAGE_RATE_AGENT_MESSAGE_CENTS: "2",
+    });
+    const periodYm = new Date().toISOString().slice(0, 7);
+    const eventId = "meter-fault-recovery-20261224-001";
+    const storageEventId = `${org.id}:${eventId}`;
+    const nowIso = new Date().toISOString();
+
+    await envWithOverage.DB.prepare(
+      `INSERT INTO w7_usage_meters (
+         org_id, period_ym, agent_messages, tasks_completed, runner_minutes,
+         storage_bytes, packs_installed, integrations_active, updated_at
+       ) VALUES (?, ?, 999, 0, 0, 0, 0, 0, ?)`,
+    )
+      .bind(org.id, periodYm, nowIso)
+      .run();
+    await envWithOverage.DB.prepare(
+      `CREATE TRIGGER injected_ledger_failure
+       BEFORE INSERT ON w7_overage_ledger
+       BEGIN
+         SELECT RAISE(ABORT, 'injected_ledger_failure');
+       END`,
+    ).run();
+
+    const recordEvent = () =>
+      recordServerUsageMeters(envWithOverage, org.id, {
+        period_ym: periodYm,
+        event_id: eventId,
+        agent_messages: 2,
+      });
+    await expect(recordEvent()).rejects.toThrow();
+
+    const afterInjectedFailure = await envWithOverage.DB.prepare(
+      `SELECT agent_messages FROM w7_usage_meters WHERE org_id = ? AND period_ym = ?`,
+    )
+      .bind(org.id, periodYm)
+      .first<{ agent_messages: number }>();
+    const journalAfterFailure = await envWithOverage.DB.prepare(
+      `SELECT status, previous_meter_json FROM w7_usage_events WHERE event_id = ?`,
+    )
+      .bind(storageEventId)
+      .first<{ status: string; previous_meter_json: string }>();
+    const ledgerAfterFailure = await envWithOverage.DB.prepare(
+      `SELECT COUNT(*) AS count FROM w7_overage_ledger WHERE source_event_id = ?`,
+    )
+      .bind(storageEventId)
+      .first<{ count: number }>();
+    expect(afterInjectedFailure?.agent_messages).toBe(1001);
+    expect(journalAfterFailure?.status).toBe("metered");
+    expect(JSON.parse(journalAfterFailure!.previous_meter_json).agent_messages).toBe(999);
+    expect(ledgerAfterFailure?.count).toBe(0);
+
+    await envWithOverage.DB.prepare("DROP TRIGGER injected_ledger_failure").run();
+    const [replayA, replayB] = await Promise.all([recordEvent(), recordEvent()]);
+    expect(replayA?.meters.agent_messages).toBe(1001);
+    expect(replayB?.meters.agent_messages).toBe(1001);
+
+    const recoveredLedger = await envWithOverage.DB.prepare(
+      `SELECT metric, overage_units, estimated_cents, source_event_id
+         FROM w7_overage_ledger WHERE source_event_id = ?`,
+    )
+      .bind(storageEventId)
+      .all<{
+        metric: string;
+        overage_units: number;
+        estimated_cents: number;
+        source_event_id: string;
+      }>();
+    const journalAfterRecovery = await envWithOverage.DB.prepare(
+      `SELECT status FROM w7_usage_events WHERE event_id = ?`,
+    )
+      .bind(storageEventId)
+      .first<{ status: string }>();
+    expect(recoveredLedger.results).toHaveLength(1);
+    expect(recoveredLedger.results?.[0]).toMatchObject({
+      metric: "agent_messages",
+      overage_units: 1,
+      estimated_cents: 2,
+      source_event_id: storageEventId,
+    });
+    expect(journalAfterRecovery?.status).toBe("completed");
+
+    const mismatchedReplay = await recordServerUsageMeters(envWithOverage, org.id, {
+      period_ym: periodYm,
+      event_id: eventId,
+      agent_messages: 3,
+    });
+    expect(mismatchedReplay).toBeNull();
+    const finalMeter = await envWithOverage.DB.prepare(
+      `SELECT agent_messages FROM w7_usage_meters WHERE org_id = ? AND period_ym = ?`,
+    )
+      .bind(org.id, periodYm)
+      .first<{ agent_messages: number }>();
+    expect(finalMeter?.agent_messages).toBe(1001);
   });
 
   it("W7-2 E2E: trial -> paid Team monthly (2 seats $40) -> yearly -> +1 seat ($600) -> payment.failed past_due -> replay ignored -> payment.succeeded -> cancel -> 14d 100% refund", async () => {

@@ -774,6 +774,8 @@ describe("Gateway Bot PAT, REST v1, and MCP OAuth 2.1", () => {
         `evt_fail_${i}`,
         { body: "ping" },
         failingFetch,
+        undefined,
+        { kind: "test", fetcher: failingFetch },
       );
       expect(res.failed).toBe(1);
     }

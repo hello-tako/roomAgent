@@ -411,6 +411,18 @@ export async function routeTaskBySkillsToRoom(
     `${redactSecrets(input.title).slice(0, 160)}` +
     (input.objective ? ` — ${redactSecrets(input.objective).slice(0, 240)}` : "");
 
+  // The TaskDO is the task authority. Claim before emitting the wake so a
+  // concurrent router cannot wake two agents for the same unassigned task.
+  const claimed = await env.TASK.getByName(`tasks:${input.orgId}`).claim({
+    orgId: input.orgId,
+    employeeId: winner.employee_id,
+    taskId: input.taskId,
+    idempotencyKey: `auto_route_${input.taskId}`.slice(0, 80),
+  });
+  if (claimed.decision !== "ALLOW") {
+    return { routed: false, winner: null, seq: null };
+  }
+
   const emitted = await roomStub.emitSystemEvent({
     orgId: input.orgId,
     roomId: input.roomId,
@@ -425,6 +437,7 @@ export async function routeTaskBySkillsToRoom(
     },
     wakeEmployeeIds: [winner.employee_id],
     wakeBody,
+    idempotencyKey: `task-ready_${input.taskId}`,
   });
 
   return {
@@ -873,7 +886,10 @@ export function registerV14AgentOsRoutes(app: ApiApp): void {
       updated_by: row?.updated_by ?? null,
       updated_at: row?.updated_at ?? null,
     };
-    return c.json({ config });
+    return c.json({
+      config,
+      autonomous_enabled: isUltraFlagEnabled(c.env, "AUTONOMOUS_NERVOUS_SYSTEM_ENABLED"),
+    });
   });
 
   // 5. PUT /orgs/:orgId/rooms/:roomId/autopilot-config
@@ -888,10 +904,28 @@ export function registerV14AgentOsRoutes(app: ApiApp): void {
       return err(c, 400, "INVALID_INPUT", "Request body must be a JSON object.");
     }
 
+    const existingRow = await c.env.DB.prepare(
+      `SELECT autopilot_mode, max_idle_chatter_turns, max_mission_hops,
+              max_review_rounds, max_wakes_per_min, human_gates_json
+       FROM room_autopilot_configs WHERE org_id = ? AND room_id = ? LIMIT 1`,
+    )
+      .bind(actor.orgId, actor.roomId)
+      .first<{
+        autopilot_mode: string;
+        max_idle_chatter_turns: number;
+        max_mission_hops: number;
+        max_review_rounds: number;
+        max_wakes_per_min: number;
+        human_gates_json: string;
+      }>();
+    const previousMode: RoomAutopilotConfigMode =
+      existingRow && ROOM_MODE_SET.has(existingRow.autopilot_mode)
+        ? (existingRow.autopilot_mode as RoomAutopilotConfigMode)
+        : "guided";
     const rawMode = body.autopilot_mode;
     const mode: RoomAutopilotConfigMode | null =
       rawMode === undefined
-        ? "guided"
+        ? previousMode
         : typeof rawMode === "string" && ROOM_MODE_SET.has(rawMode)
           ? (rawMode as RoomAutopilotConfigMode)
           : rawMode === "L1" || rawMode === "L2" || rawMode === "L3"
@@ -917,15 +951,40 @@ export function registerV14AgentOsRoutes(app: ApiApp): void {
       return raw;
     };
 
-    const maxIdle = intInRange(body.max_idle_chatter_turns, 3, 1, 20);
-    const maxHops = intInRange(body.max_mission_hops, mode === "full_autopilot" ? 50 : 24, 1, 100);
-    const maxReviews = intInRange(body.max_review_rounds, 3, 1, 10);
-    const maxWakes = intInRange(body.max_wakes_per_min, 30, 1, 120);
+    const maxIdle = intInRange(
+      body.max_idle_chatter_turns,
+      existingRow?.max_idle_chatter_turns ?? 3,
+      1,
+      20,
+    );
+    const maxHops = intInRange(
+      body.max_mission_hops,
+      existingRow?.max_mission_hops ?? (mode === "full_autopilot" ? 50 : 24),
+      1,
+      100,
+    );
+    const maxReviews = intInRange(
+      body.max_review_rounds,
+      existingRow?.max_review_rounds ?? 3,
+      1,
+      10,
+    );
+    const maxWakes = intInRange(
+      body.max_wakes_per_min,
+      existingRow?.max_wakes_per_min ?? 30,
+      1,
+      120,
+    );
     if (maxIdle === null || maxHops === null || maxReviews === null || maxWakes === null) {
       return err(c, 400, "INVALID_INPUT", "Autopilot numeric limits are out of range.");
     }
 
-    let humanGates = ["merge_pr", "external_publish", "budget_threshold", "destructive"];
+    let humanGates = parseJsonStringArray(existingRow?.human_gates_json, [
+      "merge_pr",
+      "external_publish",
+      "budget_threshold",
+      "destructive",
+    ]);
     if (body.human_gates !== undefined) {
       if (!Array.isArray(body.human_gates) || body.human_gates.length > 16) {
         return err(c, 400, "INVALID_INPUT", "human_gates must be an array of up to 16 gate keys.");
@@ -1008,6 +1067,7 @@ export function registerV14AgentOsRoutes(app: ApiApp): void {
         updated_at: nowIso,
       },
       turn_status: turnStatus,
+      autonomous_enabled: isUltraFlagEnabled(c.env, "AUTONOMOUS_NERVOUS_SYSTEM_ENABLED"),
     });
   });
 

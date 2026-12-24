@@ -14,7 +14,12 @@ import {
   usesMaxCompletionTokens,
   type HostedRunnerProviderKind,
 } from "@ai-company/domain";
-import { fetchWithTimeout, resolveAndAssertSafeWebhookUrl } from "./webhooks-route";
+import {
+  createIpPinnedFetch,
+  fetchWithTimeout,
+  resolveAndAssertSafeWebhookUrl,
+  resolveAndPinSafeEgressTarget,
+} from "./webhooks-route";
 
 export type RunnerProvider = HostedRunnerProviderKind;
 
@@ -320,6 +325,7 @@ export async function callByok(
     sysPrompt.trim() || "You are an AI team agent in a Kumiro room. Reply concisely and helpfully.";
   try {
     let url = "https://api.openai.com/v1/chat/completions";
+    let outboundFetcher = fetcher;
     const headers: Record<string, string> = { "content-type": "application/json" };
     let body: unknown = {
       model,
@@ -351,15 +357,16 @@ export async function callByok(
       if (provider === "openai_compatible") {
         const safe = !baseUrl
           ? { ok: false as const, reason: "MISSING_BASE_URL" }
-          : await resolveAndAssertSafeWebhookUrl(baseUrl, dnsFetcher);
+          : await resolveAndPinSafeEgressTarget(baseUrl, dnsFetcher, { requireDnsAnswer: true });
         if (!safe.ok) return errRes(safe.reason);
         url = `${safe.url.toString().replace(/\/$/, "")}/chat/completions`;
+        outboundFetcher = createIpPinnedFetch(fetcher, safe.hostname, safe.pinnedIps, dnsFetcher);
       }
       headers.authorization = `Bearer ${apiKey}`;
     }
     applySafeExtraHeaders(headers, extraHeaders);
     const res = await fetchWithTimeout(
-      fetcher,
+      outboundFetcher,
       url,
       { method: "POST", redirect: "manual", headers, body: JSON.stringify(body) },
       timeoutMs,
@@ -416,6 +423,7 @@ export async function callByokStreaming(
   const controller = new AbortController();
   try {
     let url = "https://api.openai.com/v1/chat/completions";
+    let outboundFetcher = fetcher;
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "text/event-stream, application/json",
@@ -453,9 +461,10 @@ export async function callByokStreaming(
       if (provider === "openai_compatible") {
         const safe = !baseUrl
           ? { ok: false as const, reason: "MISSING_BASE_URL" }
-          : await resolveAndAssertSafeWebhookUrl(baseUrl, dnsFetcher);
+          : await resolveAndPinSafeEgressTarget(baseUrl, dnsFetcher, { requireDnsAnswer: true });
         if (!safe.ok) return errRes(safe.reason);
         url = `${safe.url.toString().replace(/\/$/, "")}/chat/completions`;
+        outboundFetcher = createIpPinnedFetch(fetcher, safe.hostname, safe.pinnedIps, dnsFetcher);
       }
       headers.authorization = `Bearer ${apiKey}`;
     }
@@ -463,7 +472,7 @@ export async function callByokStreaming(
 
     const startedAtMs = Date.now();
     const res = await raceWithTimeout(
-      fetcher(url, {
+      outboundFetcher(url, {
         method: "POST",
         redirect: "manual",
         headers,
@@ -875,6 +884,7 @@ export async function callLlmWithTools(input: {
   const timeoutMs = input.timeoutMs ?? 30_000;
   try {
     let url = "https://api.openai.com/v1/chat/completions";
+    let outboundFetcher = input.fetcher;
     const headers: Record<string, string> = { "content-type": "application/json" };
     let body: unknown;
 
@@ -988,7 +998,9 @@ export async function callLlmWithTools(input: {
       if (input.provider === "openai_compatible") {
         const safe = !input.baseUrl
           ? { ok: false as const, reason: "MISSING_BASE_URL" }
-          : await resolveAndAssertSafeWebhookUrl(input.baseUrl, input.dnsFetcher);
+          : await resolveAndPinSafeEgressTarget(input.baseUrl, input.dnsFetcher, {
+              requireDnsAnswer: true,
+            });
         if (!safe.ok) {
           return {
             ok: false,
@@ -1001,6 +1013,12 @@ export async function callLlmWithTools(input: {
           };
         }
         url = `${safe.url.toString().replace(/\/$/, "")}/chat/completions`;
+        outboundFetcher = createIpPinnedFetch(
+          input.fetcher,
+          safe.hostname,
+          safe.pinnedIps,
+          input.dnsFetcher,
+        );
       }
       headers.authorization = `Bearer ${input.apiKey}`;
       const openAiMsgs = input.messages.map((m) => {
@@ -1041,7 +1059,7 @@ export async function callLlmWithTools(input: {
 
     applySafeExtraHeaders(headers, input.extraHeaders);
     const res = await fetchWithTimeout(
-      input.fetcher,
+      outboundFetcher,
       url,
       { method: "POST", redirect: "manual", headers, body: JSON.stringify(body) },
       timeoutMs,

@@ -77,6 +77,8 @@ jobs:
           python3 scripts/d1_preflight.py manifest
           python3 scripts/d1_preflight.py config
           python3 scripts/test-migrations.py
+          python3 scripts/test-d1-preflight.py
+          python3 scripts/test-capture-d1-evidence.py
           pnpm --filter @ai-company/api types
           pnpm typecheck
           pnpm test
@@ -114,16 +116,94 @@ jobs:
           WRANGLER_SEND_METRICS: "false"
         run: |
           node scripts/preflight-v7-prod.mjs --config apps/api/wrangler.kumiro.jsonc --check-secrets-only --remote
-      - name: Apply production D1 migrations before API deploy
+      - name: Produce production D1 target identity before migration
         if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
         env:
-          # Uses a production-scoped Cloudflare API token stored in GitHub Environment secrets
-          # (Cloudflare Workers deploy does not support GitHub OIDC federation directly).
+          PROD_D1_TARGET_FILE: "${{ runner.temp }}/prod-d1-target.json"
+        run: |
+          set -euo pipefail
+          python3 scripts/d1_preflight.py prepare-target --environment production --config apps/api/wrangler.kumiro.jsonc --out "$PROD_D1_TARGET_FILE"
+          test -s "$PROD_D1_TARGET_FILE"
+      - name: Capture read-only production D1 evidence and Time Travel bookmark before migration
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
           CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_PROD_API_TOKEN }}"
           CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
           WRANGLER_SEND_METRICS: "false"
+          PROD_D1_TARGET_FILE: "${{ runner.temp }}/prod-d1-target.json"
+          PROD_D1_EVIDENCE_DIR: "${{ runner.temp }}/prod-d1-preflight"
+          PROD_D1_BACKUP_BOOKMARK_FILE: "${{ runner.temp }}/prod-d1-backup-bookmark.json"
         run: |
+          set -euo pipefail
+          test -s "$PROD_D1_TARGET_FILE" || { echo "Missing production D1 identity evidence; refusing migration." >&2; exit 1; }
+          python3 scripts/capture-d1-evidence.py --target "$PROD_D1_TARGET_FILE" --config apps/api/wrangler.kumiro.jsonc --out-dir "$PROD_D1_EVIDENCE_DIR" --bookmark-out "$PROD_D1_BACKUP_BOOKMARK_FILE"
+          test -s "$PROD_D1_BACKUP_BOOKMARK_FILE" || { echo "Missing verified pre-migration recovery bookmark; refusing migration." >&2; exit 1; }
+      - name: Verify production D1 preflight evidence, then apply migrations
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
+          CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_PROD_API_TOKEN }}"
+          CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
+          WRANGLER_SEND_METRICS: "false"
+          PROD_D1_TARGET_FILE: "${{ runner.temp }}/prod-d1-target.json"
+          PROD_D1_EVIDENCE_DIR: "${{ runner.temp }}/prod-d1-preflight"
+          PROD_D1_BACKUP_BOOKMARK_FILE: "${{ runner.temp }}/prod-d1-backup-bookmark.json"
+        run: |
+          set -euo pipefail
+          for evidence in account info ledger schema foreign_keys; do
+            test -s "$PROD_D1_EVIDENCE_DIR/$evidence.json" || { echo "Missing production D1 evidence: $evidence.json" >&2; exit 1; }
+          done
+          test -s "$PROD_D1_BACKUP_BOOKMARK_FILE" || { echo "Missing verified pre-migration recovery bookmark; refusing migration." >&2; exit 1; }
+          python3 scripts/d1_preflight.py verify --environment production --target "$PROD_D1_TARGET_FILE" --config apps/api/wrangler.kumiro.jsonc --evidence-dir "$PROD_D1_EVIDENCE_DIR" --out "$RUNNER_TEMP/prod-preflight-before.json"
           pnpm --filter @ai-company/api exec wrangler d1 migrations apply kumiro-prod-db --remote --config wrangler.kumiro.jsonc
+      - name: Preserve production D1 preflight evidence and recovery bookmark
+        if: ${{ always() && inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: prod-d1-preflight-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/prod-d1-preflight/
+            ${{ runner.temp }}/prod-d1-backup-bookmark.json
+            ${{ runner.temp }}/prod-preflight-before.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Capture production D1 postflight evidence
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
+          CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_PROD_API_TOKEN }}"
+          CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
+          WRANGLER_SEND_METRICS: "false"
+          PROD_D1_TARGET_FILE: "${{ runner.temp }}/prod-d1-target.json"
+          PROD_D1_EVIDENCE_DIR: "${{ runner.temp }}/prod-d1-postflight"
+          PROD_D1_BACKUP_BOOKMARK_FILE: "${{ runner.temp }}/prod-d1-postflight-bookmark.json"
+        run: |
+          set -euo pipefail
+          test -s "$PROD_D1_TARGET_FILE" || { echo "Missing production postflight target identity; refusing promotion." >&2; exit 1; }
+          python3 scripts/capture-d1-evidence.py --target "$PROD_D1_TARGET_FILE" --config apps/api/wrangler.kumiro.jsonc --out-dir "$PROD_D1_EVIDENCE_DIR" --bookmark-out "$PROD_D1_BACKUP_BOOKMARK_FILE"
+          test -s "$PROD_D1_BACKUP_BOOKMARK_FILE" || { echo "Missing production postflight Time Travel bookmark; refusing promotion." >&2; exit 1; }
+      - name: Verify production D1 postflight evidence before promotion
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
+          PROD_D1_TARGET_FILE: "${{ runner.temp }}/prod-d1-target.json"
+          PROD_D1_EVIDENCE_DIR: "${{ runner.temp }}/prod-d1-postflight"
+        run: |
+          set -euo pipefail
+          test -s "$PROD_D1_EVIDENCE_DIR/account.json" || exit 1
+          test -s "$PROD_D1_EVIDENCE_DIR/info.json" || exit 1
+          test -s "$PROD_D1_EVIDENCE_DIR/ledger.json" || exit 1
+          test -s "$PROD_D1_EVIDENCE_DIR/schema.json" || exit 1
+          test -s "$PROD_D1_EVIDENCE_DIR/foreign_keys.json" || exit 1
+          python3 scripts/d1_preflight.py verify --environment production --target "$PROD_D1_TARGET_FILE" --config apps/api/wrangler.kumiro.jsonc --evidence-dir "$PROD_D1_EVIDENCE_DIR" --out "$RUNNER_TEMP/prod-preflight-after.json"
+      - name: Preserve production D1 postflight evidence and recovery bookmark
+        if: ${{ always() && inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: prod-d1-postflight-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/prod-d1-postflight/
+            ${{ runner.temp }}/prod-d1-postflight-bookmark.json
+            ${{ runner.temp }}/prod-preflight-after.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Deploy or dry-run production Workers (never touches staging or legacy apps/api/wrangler.jsonc)
         env:
           CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_PROD_API_TOKEN }}"

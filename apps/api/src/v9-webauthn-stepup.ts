@@ -1716,17 +1716,16 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
 
     const nowIso = new Date().toISOString();
     const challengeRow = await c.env.DB.prepare(
-      `UPDATE v9_webauthn_challenges
-       SET status = 'consumed', consumed_at = ?
+      `SELECT * FROM v9_webauthn_challenges
        WHERE id = ?
          AND org_id = ?
          AND user_id = ?
          AND ceremony = 'registration'
          AND status = 'pending'
          AND expires_at > ?
-       RETURNING *`,
+       LIMIT 1`,
     )
-      .bind(nowIso, challengeId, orgId, userId, nowIso)
+      .bind(challengeId, orgId, userId, nowIso)
       .first<WebAuthnChallengeRow>();
 
     if (!challengeRow) {
@@ -1874,8 +1873,6 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
     )
       .bind(orgId, credentialIdB64Url)
       .first<WebAuthnCredentialRow>();
-
-    let credRowId = `wcred_${randomHex(16)}`;
     if (existingCred) {
       if (existingCred.status === "active" || existingCred.user_id !== userId) {
         return jsonErr(
@@ -1885,82 +1882,19 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
           "This WebAuthn credential ID is already registered.",
         );
       }
-      credRowId = existingCred.id;
-      await c.env.DB.prepare(
-        `UPDATE v9_webauthn_credentials
-         SET public_key_spki_b64 = ?,
-             alg = ?,
-             sign_count = ?,
-             transports_json = ?,
-             label = ?,
-             status = 'active',
-             last_used_at = NULL,
-             created_at = ?,
-             revoked_at = NULL
-         WHERE id = ? AND org_id = ? AND user_id = ?`,
-      )
-        .bind(
-          normalizedSpkiB64,
-          alg,
-          authDataCheck.signCount,
-          transportsJson,
-          label,
-          nowIso,
-          existingCred.id,
-          orgId,
-          userId,
-        )
-        .run();
-    } else {
-      try {
-        await c.env.DB.prepare(
-          `INSERT INTO v9_webauthn_credentials (
-             id, org_id, user_id, credential_id_b64url, public_key_spki_b64,
-             alg, sign_count, transports_json, label, status, last_used_at, created_at, revoked_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, NULL)`,
-        )
-          .bind(
-            credRowId,
-            orgId,
-            userId,
-            credentialIdB64Url,
-            normalizedSpkiB64,
-            alg,
-            authDataCheck.signCount,
-            transportsJson,
-            label,
-            nowIso,
-          )
-          .run();
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("UNIQUE constraint failed")) {
-          return jsonErr(
-            c,
-            409,
-            "CREDENTIAL_ALREADY_REGISTERED",
-            "This WebAuthn credential ID is already registered.",
-          );
-        }
-        throw err;
-      }
     }
 
-    const created = await c.env.DB.prepare(
-      `SELECT * FROM v9_webauthn_credentials WHERE id = ? AND org_id = ? LIMIT 1`,
-    )
-      .bind(credRowId, orgId)
-      .first<WebAuthnCredentialRow>();
-
+    // Audit intent is durable before the security mutation; an audit failure blocks activation.
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId,
       actorType: "human",
       actorId: userId,
       category: "token.issue",
-      action: "webauthn.credential.register",
+      action: "webauthn.credential.register.intent",
       targetType: "webauthn_credential",
-      targetId: credRowId,
+      targetId: challengeId,
       metadata: {
+        credential_id_b64url: credentialIdB64Url,
         alg,
         rp_id: challengeRow.rp_id,
         origin: clientDataCheck.origin,
@@ -1968,6 +1902,113 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
         label,
       },
     });
+
+    const finalizedAt = new Date().toISOString();
+    const credRowId = existingCred?.id ?? `wcred_${randomHex(16)}`;
+    const pendingChallenge = `EXISTS (
+      SELECT 1 FROM v9_webauthn_challenges
+      WHERE id = ? AND org_id = ? AND user_id = ?
+        AND ceremony = 'registration' AND status = 'pending' AND expires_at > ?
+    )`;
+    const credentialMutation = existingCred
+      ? c.env.DB.prepare(
+          `UPDATE v9_webauthn_credentials
+           SET public_key_spki_b64 = ?,
+               alg = ?,
+               sign_count = ?,
+               transports_json = ?,
+               label = ?,
+               status = 'active',
+               last_used_at = NULL,
+               created_at = ?,
+               revoked_at = NULL
+           WHERE id = ? AND org_id = ? AND user_id = ? AND status = ?
+             AND ${pendingChallenge}`,
+        ).bind(
+          normalizedSpkiB64,
+          alg,
+          authDataCheck.signCount,
+          transportsJson,
+          label,
+          finalizedAt,
+          existingCred.id,
+          orgId,
+          userId,
+          existingCred.status,
+          challengeId,
+          orgId,
+          userId,
+          finalizedAt,
+        )
+      : c.env.DB.prepare(
+          `INSERT INTO v9_webauthn_credentials (
+             id, org_id, user_id, credential_id_b64url, public_key_spki_b64,
+             alg, sign_count, transports_json, label, status, last_used_at, created_at, revoked_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, NULL
+           WHERE ${pendingChallenge}`,
+        ).bind(
+          credRowId,
+          orgId,
+          userId,
+          credentialIdB64Url,
+          normalizedSpkiB64,
+          alg,
+          authDataCheck.signCount,
+          transportsJson,
+          label,
+          finalizedAt,
+          challengeId,
+          orgId,
+          userId,
+          finalizedAt,
+        );
+    const consumeChallenge = c.env.DB.prepare(
+      `UPDATE v9_webauthn_challenges
+       SET status = 'consumed', consumed_at = ?
+       WHERE id = ? AND org_id = ? AND user_id = ?
+         AND ceremony = 'registration' AND status = 'pending' AND expires_at > ?`,
+    ).bind(finalizedAt, challengeId, orgId, userId, finalizedAt);
+
+    let registrationResults: D1Result[];
+    try {
+      registrationResults = await c.env.DB.batch([credentialMutation, consumeChallenge]);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes("UNIQUE constraint failed")) {
+        return jsonErr(
+          c,
+          409,
+          "CREDENTIAL_ALREADY_REGISTERED",
+          "This WebAuthn credential ID is already registered.",
+        );
+      }
+      throw err;
+    }
+    const credentialChanges = registrationResults[0]?.meta?.changes ?? 0;
+    const challengeChanges = registrationResults[1]?.meta?.changes ?? 0;
+    if (challengeChanges !== 1) {
+      return jsonErr(
+        c,
+        401,
+        "WEBAUTHN_CHALLENGE_INVALID",
+        "Registration challenge is invalid, expired, or already consumed.",
+      );
+    }
+    if (credentialChanges !== 1) {
+      return jsonErr(
+        c,
+        409,
+        "CREDENTIAL_ALREADY_REGISTERED",
+        "This WebAuthn credential ID changed during registration; start a new ceremony.",
+      );
+    }
+
+    const created = await c.env.DB.prepare(
+      `SELECT * FROM v9_webauthn_credentials WHERE id = ? AND org_id = ? LIMIT 1`,
+    )
+      .bind(credRowId, orgId)
+      .first<WebAuthnCredentialRow>();
 
     return c.json({ credential: created ? serializeCredential(created) : null }, 201);
   });
@@ -2377,17 +2418,16 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
     const nowIso = new Date(nowMs).toISOString();
 
     const challengeRow = await c.env.DB.prepare(
-      `UPDATE v9_webauthn_challenges
-       SET status = 'consumed', consumed_at = ?
+      `SELECT * FROM v9_webauthn_challenges
        WHERE id = ?
          AND org_id = ?
          AND user_id = ?
          AND ceremony = 'step_up'
          AND status = 'pending'
          AND expires_at > ?
-       RETURNING *`,
+       LIMIT 1`,
     )
-      .bind(nowIso, challengeId, orgId, userId, nowIso)
+      .bind(challengeId, orgId, userId, nowIso)
       .first<WebAuthnChallengeRow>();
 
     if (
@@ -2493,40 +2533,58 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
       );
     }
 
-    const counterUpdate = await c.env.DB.prepare(
-      `UPDATE v9_webauthn_credentials
-       SET sign_count = ?, last_used_at = ?
-       WHERE id = ?
-         AND org_id = ?
-         AND user_id = ?
-         AND status = 'active'
-         AND ((? = 0 AND sign_count = 0) OR ? > sign_count)`,
-    )
-      .bind(newSignCount, nowIso, credentialRow.id, orgId, userId, newSignCount, newSignCount)
-      .run();
-
-    if ((counterUpdate.meta.changes ?? 0) !== 1) {
-      return jsonErr(
-        c,
-        401,
-        "WEBAUTHN_CLONE_DETECTED",
-        "Concurrent authenticator counter replay detected.",
-      );
-    }
+    // Persist the audit intent before mutating the credential counter or issuing a receipt.
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId,
+      actorType: "human",
+      actorId: userId,
+      category: "task.approval",
+      action: "webauthn.stepup.verify.intent",
+      targetType: challengeRow.action_scope,
+      targetId: challengeRow.target_id,
+      metadata: {
+        challenge_id: challengeRow.id,
+        credential_id: credentialRow.id,
+        tx_digest_sha256: challengeRow.tx_digest_sha256,
+        sign_count: newSignCount,
+        origin: clientDataCheck.origin,
+      },
+    });
 
     const receiptToken = `wsrt_${randomHex(24)}`;
     const receiptTokenSha256 = await sha256Hex(receiptToken);
     const receiptId = `wsr_${randomHex(16)}`;
     const expiresAt = new Date(nowMs + RECEIPT_TTL_MS).toISOString();
 
-    await c.env.DB.prepare(
-      `INSERT INTO v9_webauthn_stepup_receipts (
-         id, org_id, user_id, credential_id, challenge_id,
-         action_scope, target_id, tx_digest_sha256, receipt_token_sha256,
-         status, expires_at, redeemed_at, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, NULL, ?)`,
-    )
-      .bind(
+    // Counter advancement, challenge consumption, and receipt issuance must commit together.
+    // Otherwise a storage failure after either first mutation could strand recovery state.
+    const batchResults = await c.env.DB.batch([
+      c.env.DB.prepare(
+        `UPDATE v9_webauthn_credentials
+         SET sign_count = ?, last_used_at = ?
+         WHERE id = ?
+           AND org_id = ?
+           AND user_id = ?
+           AND status = 'active'
+           AND ((? = 0 AND sign_count = 0) OR ? > sign_count)`,
+      ).bind(newSignCount, nowIso, credentialRow.id, orgId, userId, newSignCount, newSignCount),
+      c.env.DB.prepare(
+        `UPDATE v9_webauthn_challenges
+         SET status = 'consumed', consumed_at = ?
+         WHERE id = ?
+           AND org_id = ?
+           AND user_id = ?
+           AND ceremony = 'step_up'
+           AND status = 'pending'
+           AND expires_at > ?`,
+      ).bind(nowIso, challengeId, orgId, userId, nowIso),
+      c.env.DB.prepare(
+        `INSERT INTO v9_webauthn_stepup_receipts (
+           id, org_id, user_id, credential_id, challenge_id,
+           action_scope, target_id, tx_digest_sha256, receipt_token_sha256,
+           status, expires_at, redeemed_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, NULL, ?)`,
+      ).bind(
         receiptId,
         orgId,
         userId,
@@ -2538,25 +2596,22 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
         receiptTokenSha256,
         expiresAt,
         nowIso,
-      )
-      .run();
+      ),
+    ]);
+    const counterChanges = batchResults[0]?.meta?.changes ?? 0;
+    const challengeChanges = batchResults[1]?.meta?.changes ?? 0;
+    const receiptChanges = batchResults[2]?.meta?.changes ?? 0;
 
-    await recordSensitiveAuditIfEnabled(c.env, {
-      orgId,
-      actorType: "human",
-      actorId: userId,
-      category: "task.approval",
-      action: "webauthn.stepup.verify",
-      targetType: challengeRow.action_scope,
-      targetId: challengeRow.target_id,
-      metadata: {
-        receipt_id: receiptId,
-        credential_id: credentialRow.id,
-        tx_digest_sha256: challengeRow.tx_digest_sha256,
-        sign_count: newSignCount,
-        origin: clientDataCheck.origin,
-      },
-    });
+    if (counterChanges !== 1 || challengeChanges !== 1 || receiptChanges !== 1) {
+      return jsonErr(
+        c,
+        401,
+        counterChanges !== 1 ? "WEBAUTHN_CLONE_DETECTED" : "WEBAUTHN_CHALLENGE_INVALID",
+        counterChanges !== 1
+          ? "Concurrent authenticator counter replay detected."
+          : "Step-up challenge is invalid, expired, or already consumed.",
+      );
+    }
 
     return c.json({
       step_up_receipt: receiptToken,

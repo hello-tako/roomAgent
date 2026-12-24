@@ -377,6 +377,112 @@ export function getRoom(orgId: string, roomId: string) {
   );
 }
 
+export type AgentAutonomyMode =
+  "mention_only" | "skill_auto_claim" | "proactive_ambient" | "mission_lead";
+export type RoomAutopilotMode = "assist" | "guided" | "full_autopilot";
+
+export interface AgentOperatingProfile {
+  employee_id: string;
+  org_id: string;
+  domain: string;
+  role_title: string;
+  charter_md: string;
+  skills: string[];
+  autonomy_mode: AgentAutonomyMode;
+  ambient_threshold: number;
+  priority: number;
+  routing_policy: Record<string, unknown>;
+  allowed_tools: string[];
+  max_steps_per_turn: number;
+  wake_channel: string;
+  updated_by: string | null;
+  updated_at: string | null;
+  is_default?: boolean;
+}
+
+export interface RoomOperatingProfile {
+  display_name: string;
+  profile: AgentOperatingProfile;
+}
+
+export interface RoomAutopilotConfig {
+  org_id: string;
+  room_id: string;
+  autopilot_mode: RoomAutopilotMode;
+  room_do_mode: "L1" | "L2" | "L3";
+  max_idle_chatter_turns: number;
+  max_mission_hops: number;
+  max_review_rounds: number;
+  max_wakes_per_min: number;
+  human_gates: string[];
+  updated_by: string | null;
+  updated_at: string | null;
+}
+
+export interface AmbientEvaluation {
+  employee_id: string;
+  display_name: string | null;
+  message_seq: number;
+  score: number;
+  threshold: number;
+  decision: "wake" | "silent" | "error_silent";
+  reason: string | null;
+  model: string | null;
+  latency_ms: number;
+  created_at: string;
+  delivery_status: string;
+  lead_employee_id: string | null;
+  routing_status: "lead" | "non_lead" | "no_lead" | "legacy";
+}
+
+const roomOsPath = (orgId: string, roomId: string) =>
+  `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}`;
+
+export function getRoomAutopilotConfig(orgId: string, roomId: string) {
+  return requestJson<{ config: RoomAutopilotConfig; autonomous_enabled: boolean }>(
+    `${roomOsPath(orgId, roomId)}/autopilot-config`,
+  );
+}
+
+export function updateRoomAutopilotConfig(
+  orgId: string,
+  roomId: string,
+  autopilot_mode: RoomAutopilotMode,
+) {
+  return requestJson<{
+    config: RoomAutopilotConfig;
+    turn_status: { autopilot_mode: string; wakes_per_min_cap: number };
+    autonomous_enabled: boolean;
+  }>(`${roomOsPath(orgId, roomId)}/autopilot-config`, {
+    method: "PUT",
+    body: { autopilot_mode },
+  });
+}
+
+export function listRoomOperatingProfiles(orgId: string, roomId: string) {
+  return requestJson<{ profiles: RoomOperatingProfile[] }>(
+    `${roomOsPath(orgId, roomId)}/os-profiles`,
+  );
+}
+
+export function updateAgentOperatingProfile(
+  orgId: string,
+  employeeId: string,
+  changes: Partial<Pick<AgentOperatingProfile, "autonomy_mode" | "ambient_threshold" | "priority">>,
+) {
+  return requestJson<{ profile: AgentOperatingProfile; display_name: string }>(
+    `/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(employeeId)}/os-profile`,
+    { method: "PUT", body: changes },
+  );
+}
+
+export function listAmbientEvaluations(orgId: string, roomId: string, limit = 30) {
+  const params = new URLSearchParams({ limit: String(Math.max(1, Math.min(100, limit))) });
+  return requestJson<{ evaluations: AmbientEvaluation[] }>(
+    `${roomOsPath(orgId, roomId)}/ambient-evals?${params.toString()}`,
+  );
+}
+
 export function addRoomMember(orgId: string, roomId: string, employeeId: string) {
   return requestJson<{ room_id: string; employee_id: string; duplicate: boolean }>(
     `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/members`,
@@ -550,6 +656,7 @@ export interface TaskListItem {
   assignee_id: string | null;
   room_id: string | null;
   handoff_count: number;
+  human_review_required?: number;
   pause_reason: string | null;
   updated_at: string;
 }
@@ -694,6 +801,20 @@ export function sendTaskCommand(
       idempotencyKey: makeIdempotencyKey("tcmd"),
     },
   );
+}
+
+export function markTaskCompensationPending(orgId: string, taskId: string) {
+  return requestJson<{
+    task_id: string;
+    state: string;
+    duplicate: boolean;
+    human_review_required: boolean;
+    pause_reason: string | null;
+  }>(`/orgs/${encodeURIComponent(orgId)}/tasks/${encodeURIComponent(taskId)}/compensation-review`, {
+    method: "POST",
+    body: {},
+    idempotencyKey: makeIdempotencyKey("comprev"),
+  });
 }
 
 export function approveArtifact(orgId: string, artifactId: string, version: number) {

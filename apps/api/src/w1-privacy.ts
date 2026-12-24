@@ -26,6 +26,111 @@ const EXPORT_TTL_MS = 7 * 86_400_000;
 const EXPORT_ROW_LIMIT = 5000;
 const EXPORT_ID_PREFIX = "exp_";
 
+const PRESERVED_ORG_TABLES = new Set([
+  "organizations",
+  "org_privacy_policies",
+  "employees",
+  "org_immutable_audit_logs",
+  "artifacts",
+  "artifact_versions",
+  "billing_subscriptions",
+  "w7_billing_invoices",
+  "audit_events",
+  "domain_events",
+  "oauth_workspace_links",
+  "human_session_audit",
+  "human_sessions",
+  "v9_audit_merkle_checkpoints",
+  "v10_compliance_evidence_bundles",
+  "v9_admin_break_glass_sessions",
+  "v9_org_kms_deks",
+]);
+
+type OrgTableRef = { name: string; parents: string[] };
+
+async function deleteRemainingOrgRows(db: D1Database, orgId: string): Promise<void> {
+  const tables = await db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 4) != '_cf_'",
+    )
+    .all<{ name: string }>();
+  const refs: OrgTableRef[] = [];
+  for (const row of tables.results ?? []) {
+    if (PRESERVED_ORG_TABLES.has(row.name)) continue;
+    let columns: { results?: Array<{ name: string }> };
+    try {
+      columns = await db.prepare(`PRAGMA table_info(${row.name})`).all<{ name: string }>();
+    } catch (error) {
+      throw new Error(
+        `ORG_DELETION_SCHEMA_INTROSPECTION_FAILED:table_info:${row.name}:${String(error)}`,
+      );
+    }
+    if (!(columns.results ?? []).some((column) => column.name === "org_id")) continue;
+    let fks: { results?: Array<{ table: string }> };
+    try {
+      fks = await db.prepare(`PRAGMA foreign_key_list(${row.name})`).all<{ table: string }>();
+    } catch (error) {
+      throw new Error(
+        `ORG_DELETION_SCHEMA_INTROSPECTION_FAILED:foreign_key_list:${row.name}:${String(error)}`,
+      );
+    }
+    refs.push({ name: row.name, parents: (fks.results ?? []).map((fk) => fk.table) });
+  }
+  const pending = new Map(refs.map((ref) => [ref.name, ref]));
+  const ordered: string[] = [];
+  while (pending.size > 0) {
+    const ready = [...pending.values()].filter(
+      (ref) =>
+        ![...pending.values()].some(
+          (child) => child.name !== ref.name && child.parents.includes(ref.name),
+        ),
+    );
+    if (ready.length === 0) throw new Error("ORG_DELETION_FK_CYCLE");
+    for (const ref of ready) {
+      ordered.push(ref.name);
+      pending.delete(ref.name);
+    }
+  }
+  for (const table of ordered) {
+    try {
+      await db.prepare(`DELETE FROM ${table} WHERE org_id = ?`).bind(orgId).run();
+    } catch (error) {
+      throw new Error(`ORG_DELETION_TABLE_CLEANUP_FAILED:${table}:${String(error)}`);
+    }
+  }
+}
+
+async function markDeletionRetryPending(
+  db: D1Database,
+  orgId: string,
+  nowIso: string,
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE organizations SET deletion_status = 'deletion_retry_pending', updated_at = ? WHERE id = ?`,
+    )
+    .bind(nowIso, orgId)
+    .run();
+}
+
+export async function cleanupOrgArtifacts(artifacts: R2Bucket, orgId: string): Promise<void> {
+  for (const prefix of [`org/${orgId}/`, `w3-media/${orgId}/`, `w3-collab/${orgId}/`]) {
+    let cursor: string | undefined;
+    for (;;) {
+      const listed = await artifacts.list(
+        cursor ? { prefix, limit: 1000, cursor } : { prefix, limit: 1000 },
+      );
+      const keys = listed.objects.map((object) => object.key);
+      if (keys.length > 0) await artifacts.delete(keys);
+      if (!listed.truncated) break;
+      if (!listed.cursor || listed.cursor === cursor) throw new Error("R2_LIST_CURSOR_INVALID");
+      cursor = listed.cursor;
+    }
+    const remaining = await artifacts.list({ prefix, limit: 1 });
+    if (remaining.objects.length > 0 || remaining.truncated) throw new Error("R2_OBJECTS_REMAIN");
+  }
+}
+
 interface PrivacyPolicyRow {
   org_id: string;
   message_retention_days: number;
@@ -53,9 +158,10 @@ export type OrgDeletionExecutionResult =
         | "NOT_FOUND"
         | "DELETION_NOT_SCHEDULED"
         | "DELETION_COOLING_OFF_ACTIVE"
-        | "DODO_CANCEL_FAILED";
+        | "DODO_CANCEL_FAILED"
+        | "CLEANUP_FAILED";
       message: string;
-      deletion_status?: "deletion_retry_pending";
+      deletion_status?: "deletion_retry_pending" | "deletion_cleanup_pending";
     };
 
 /** Returns true only when W1_PRIVACY_LIFECYCLE_ENABLED is set to "1". */
@@ -294,11 +400,12 @@ export async function executeOrgDeletion(
   const guardSql =
     "AND EXISTS (SELECT 1 FROM org_privacy_policies p WHERE p.org_id = ? AND p.deletion_scheduled_for IS NOT NULL AND p.deletion_scheduled_for <= ?)";
   // organizations.status CHECK constraint allows ('active', 'suspended'); suspend + anonymize name.
+  // Keep deletion non-terminal until the later D1 cleanup and R2 emptiness checks complete.
   // Every statement checks the active cooling-off predicate atomically inside the D1 batch.
   const batchResults = await db.batch([
     db
       .prepare(
-        `UPDATE organizations SET status = 'suspended', name = '[deleted]', deletion_status = 'deleted', updated_at = ?
+        `UPDATE organizations SET status = 'suspended', name = '[deleted]', deletion_status = 'deletion_cleanup_pending', updated_at = ?
          WHERE id = ? ${guardSql}`,
       )
       .bind(nowIso, orgId, orgId, nowIso),
@@ -505,6 +612,9 @@ export async function executeOrgDeletion(
       .prepare(`DELETE FROM w5_tool_sync_deliveries WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
+      .prepare(`DELETE FROM w5_tool_sync_delivery_claims WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
       .prepare(`DELETE FROM v9_linear_agent_sessions WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
@@ -667,6 +777,8 @@ export async function executeOrgDeletion(
       "v11_room_email_channels",
       "v14_agent_turn_runs",
       "v14_budget_reservations",
+      "w7_usage_events",
+      "v14_ambient_lead_claims",
       "v14_ambient_eval_log",
       "mission_runs",
       "agent_working_state",
@@ -702,19 +814,28 @@ export async function executeOrgDeletion(
       )
       .bind(nowIso, kmsShredReceiptSha256, orgId, orgId, nowIso),
     // Revoke active/pending admin break-glass sessions while retaining the audit record.
-    // org_immutable_audit_logs, v9_audit_merkle_checkpoints, and v10_compliance_evidence_bundles
-    // are intentionally preserved for WORM/legal-hold compliance.
+    // Immutable audit evidence, including human_session_audit, is retained. Human sessions
+    // are revoked above and retained only as referenced audit tombstones.
     db
       .prepare(
         `UPDATE v9_admin_break_glass_sessions
-         SET status = 'revoked'
-         WHERE org_id = ? AND status IN ('pending_countersign', 'active') ${guardSql}`,
+         SET status = CASE
+               WHEN status IN ('pending_countersign', 'active') THEN 'revoked'
+               ELSE status
+             END,
+             reason = '[org deleted]',
+             requested_by_admin = '[org deleted]',
+             countersigned_by_admin = NULL,
+             customer_audit_receipt_id = NULL,
+             expires_at = NULL,
+             activated_at = NULL
+         WHERE org_id = ? ${guardSql}`,
       )
       .bind(orgId, orgId, nowIso),
     db
       .prepare(
         `UPDATE org_privacy_policies
-         SET deletion_scheduled_for = NULL, updated_at = ?
+         SET updated_at = ?
          WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= ?`,
       )
       .bind(nowIso, orgId, nowIso),
@@ -730,28 +851,74 @@ export async function executeOrgDeletion(
     };
   }
 
+  try {
+    await deleteRemainingOrgRows(db, orgId);
+  } catch (error) {
+    console.error(
+      JSON.stringify({ event: "org_deletion.db_cleanup_failed", orgId, error: String(error) }),
+    );
+    return {
+      ok: false,
+      status: 503,
+      code: "CLEANUP_FAILED",
+      deletion_status: "deletion_cleanup_pending",
+      message: "Organization data cleanup is pending and will be retried.",
+    };
+  }
+
   if (env?.ORGANIZATION) {
     await env.ORGANIZATION.getByName(`org:${orgId}`).revokeAllHumanSessions(orgId);
   }
 
-  if (env?.ARTIFACTS) {
-    for (const prefix of [`w3-media/${orgId}/`, `w3-collab/${orgId}/`]) {
-      try {
-        let cursor: string | undefined;
-        for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
-          const listed = await env.ARTIFACTS.list(
-            cursor ? { prefix, limit: 500, cursor } : { prefix, limit: 500 },
-          );
-          if (listed.objects.length > 0) {
-            await env.ARTIFACTS.delete(listed.objects.map((obj) => obj.key));
-          }
-          if (!listed.truncated || !listed.cursor) break;
-          cursor = listed.cursor;
-        }
-      } catch {
-        // Best-effort cleanup of W3 R2 media/collab blobs during org deletion.
-      }
-    }
+  if (!env?.ARTIFACTS) {
+    console.error(JSON.stringify({ event: "org_deletion.r2_binding_missing", orgId }));
+    return {
+      ok: false,
+      status: 503,
+      code: "CLEANUP_FAILED",
+      deletion_status: "deletion_cleanup_pending",
+      message: "Organization object cleanup cannot be verified and will be retried.",
+    };
+  }
+  try {
+    await cleanupOrgArtifacts(env.ARTIFACTS, orgId);
+  } catch (error) {
+    console.error(
+      JSON.stringify({ event: "org_deletion.r2_cleanup_failed", orgId, error: String(error) }),
+    );
+    return {
+      ok: false,
+      status: 503,
+      code: "CLEANUP_FAILED",
+      deletion_status: "deletion_cleanup_pending",
+      message: "Organization object cleanup is pending and will be retried.",
+    };
+  }
+
+  const finalized = await db.batch([
+    db
+      .prepare(
+        `UPDATE organizations
+         SET deletion_status = 'deleted', updated_at = ?
+         WHERE id = ? AND status = 'suspended' AND deletion_status = 'deletion_cleanup_pending'`,
+      )
+      .bind(nowIso, orgId),
+    db
+      .prepare(
+        `UPDATE org_privacy_policies
+         SET deletion_scheduled_for = NULL, updated_at = ?
+         WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= ?`,
+      )
+      .bind(nowIso, orgId, nowIso),
+  ]);
+  if ((finalized[0]?.meta?.changes ?? 0) !== 1 || (finalized[1]?.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 503,
+      code: "CLEANUP_FAILED",
+      deletion_status: "deletion_cleanup_pending",
+      message: "Organization cleanup could not be durably finalized and will be retried.",
+    };
   }
 
   if (env?.DOMAIN_EVENTS?.send && ownerContact?.email) {
@@ -793,7 +960,7 @@ export interface W1PrivacyLifecycleSweepResult {
 
 /**
  * Scheduled privacy lifecycle sweep behind W1_PRIVACY_LIFECYCLE_ENABLED:
- * - Executes due org deletions (up to 10 active orgs past 7-day cooling-off).
+ * - Executes due org deletions (up to 10 active or suspended orgs, including retry-pending cleanup).
  * - Marks expired ready org_data_exports as 'expired'.
  * - Prunes room_activity rows older than each org's message_retention_days (bounded batch)
  *   and stale rate_limit_events older than 24 hours.
@@ -816,7 +983,8 @@ export async function runW1PrivacyLifecycleSweep(
     `SELECT p.org_id
      FROM org_privacy_policies p
      JOIN organizations o ON o.id = p.org_id
-     WHERE o.status = 'active'
+     WHERE o.status IN ('active', 'suspended')
+       AND COALESCE(o.deletion_status, 'pending_deletion') IN ('pending_deletion', 'deletion_retry_pending', 'deletion_cleanup_pending', 'deleted')
        AND p.deletion_scheduled_for IS NOT NULL
        AND p.deletion_scheduled_for <= ?
      ORDER BY p.deletion_scheduled_for ASC
@@ -1082,14 +1250,21 @@ async function requireOrgOwner(
   return { ok: true, orgId, userId: actorId };
 }
 
-type PrivacyDeletionStatus = "active" | "pending_deletion" | "deleted";
+type PrivacyDeletionStatus = "active" | "pending_deletion" | "deletion_cleanup_pending" | "deleted";
 
 function deriveDeletionStatus(
   row: Pick<
     PrivacyPolicyRow,
     "deletion_requested_at" | "deletion_scheduled_for" | "deletion_cancelled_at"
   > | null,
+  organizationDeletionStatus?: string | null,
 ): PrivacyDeletionStatus {
+  if (organizationDeletionStatus === "deletion_cleanup_pending") {
+    return "deletion_cleanup_pending";
+  }
+  if (organizationDeletionStatus === "deleted") {
+    return "deleted";
+  }
   if (row?.deletion_scheduled_for) {
     return "pending_deletion";
   }
@@ -1099,12 +1274,16 @@ function deriveDeletionStatus(
   return "active";
 }
 
-function serializePolicy(orgId: string, row: PrivacyPolicyRow | null) {
+function serializePolicy(
+  orgId: string,
+  row: PrivacyPolicyRow | null,
+  organizationDeletionStatus?: string | null,
+) {
   return {
     org_id: orgId,
     message_retention_days: row?.message_retention_days ?? RETENTION_DEFAULT_DAYS,
     audit_retention_days: row?.audit_retention_days ?? RETENTION_DEFAULT_DAYS,
-    deletion_status: deriveDeletionStatus(row),
+    deletion_status: deriveDeletionStatus(row, organizationDeletionStatus),
     deletion_requested_at: row?.deletion_requested_at ?? null,
     deletion_scheduled_for: row?.deletion_scheduled_for ?? null,
     deletion_cancelled_at: row?.deletion_cancelled_at ?? null,
@@ -1129,7 +1308,16 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
       .bind(auth.orgId)
       .first<PrivacyPolicyRow>();
 
-    return c.json(serializePolicy(auth.orgId, row ?? null), 200);
+    const organizationState = await c.env.DB.prepare(
+      `SELECT deletion_status FROM organizations WHERE id = ?`,
+    )
+      .bind(auth.orgId)
+      .first<{ deletion_status: string | null }>();
+
+    return c.json(
+      serializePolicy(auth.orgId, row ?? null, organizationState?.deletion_status ?? null),
+      200,
+    );
   });
 
   app.put("/orgs/:orgId/privacy/retention", async (c) => {
@@ -1780,6 +1968,17 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
       },
     };
 
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: auth.orgId,
+      actorType: "human",
+      actorId: auth.userId,
+      category: "data.export",
+      action: "privacy.export.requested",
+      targetType: "org",
+      targetId: auth.orgId,
+      metadata: { export_id: exportId, format, sha256 },
+    });
+
     await c.env.DB.prepare(
       `INSERT INTO org_data_exports (
          id, org_id, requested_by_user_id, format, status, manifest_json, sha256, created_at, expires_at
@@ -1796,17 +1995,6 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
         expiresAt,
       )
       .run();
-
-    await recordSensitiveAuditIfEnabled(c.env, {
-      orgId: auth.orgId,
-      actorType: "human",
-      actorId: auth.userId,
-      category: "data.export",
-      action: "privacy.export",
-      targetType: "org",
-      targetId: auth.orgId,
-      metadata: { export_id: exportId, format, sha256 },
-    });
 
     c.header("cache-control", "no-store");
     return c.json(
@@ -1978,6 +2166,23 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
       .bind(auth.orgId)
       .first<PrivacyPolicyRow>();
 
+    const organizationState = await c.env.DB.prepare(
+      `SELECT deletion_status FROM organizations WHERE id = ?`,
+    )
+      .bind(auth.orgId)
+      .first<{ deletion_status: string | null }>();
+    if (
+      organizationState?.deletion_status === "deletion_cleanup_pending" ||
+      organizationState?.deletion_status === "deleted"
+    ) {
+      return errorJson(
+        c,
+        409,
+        "INVALID_STATE",
+        "Organization deletion cannot be cancelled after destructive cleanup has started.",
+      );
+    }
+
     if (deriveDeletionStatus(existing ?? null) !== "pending_deletion") {
       return errorJson(
         c,
@@ -1993,9 +2198,13 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
        SET deletion_scheduled_for = NULL,
            deletion_cancelled_at = ?,
            updated_at = ?
-       WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL`,
+       WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL
+         AND EXISTS (
+           SELECT 1 FROM organizations o
+           WHERE o.id = ? AND COALESCE(o.deletion_status, '') NOT IN ('deletion_cleanup_pending', 'deleted')
+         )`,
     )
-      .bind(nowIso, nowIso, auth.orgId)
+      .bind(nowIso, nowIso, auth.orgId, auth.orgId)
       .run();
 
     if ((cancelRes.meta?.changes ?? 0) !== 1) {
@@ -2046,7 +2255,17 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
 
     const result = await executeOrgDeletion(c.env.DB, auth.orgId, Date.now(), c.env);
     if (!result.ok) {
-      return errorJson(c, result.status, result.code, result.message);
+      return c.json(
+        {
+          error: {
+            code: result.code,
+            message: result.message,
+            request_id: c.get("requestId"),
+          },
+          ...(result.deletion_status ? { deletion_status: result.deletion_status } : {}),
+        },
+        result.status,
+      );
     }
 
     await recordSensitiveAuditIfEnabled(c.env, {

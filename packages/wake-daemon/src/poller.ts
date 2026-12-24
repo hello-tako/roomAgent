@@ -33,15 +33,23 @@ export async function pollRoom(
       const since = store.cursor(room, observer);
       const p = page.parse(await client.roomWait(room, since));
       if (p.truncated) await client.roomContext(room);
-      if (
-        p.next_seq < since ||
-        p.events.some((e, i) => e.seq > p.next_seq || e.seq <= (p.events[i - 1]?.seq ?? since))
-      )
+      const events = p.events
+        .filter((e) => e.seq > since && e.seq <= p.next_seq)
+        .sort((a, b) => a.seq - b.seq);
+      const contiguous: typeof events = [];
+      let expected = since + 1;
+      for (const event of events) {
+        if (event.seq !== expected) break;
+        contiguous.push(event);
+        expected += 1;
+      }
+      if (p.next_seq < since || (p.events.length > 0 && contiguous.length === 0))
         throw new Error("INVALID_PAGE");
+      const next = contiguous.at(-1)?.seq ?? since;
       options.onEvents(
-        p.events.map((e) => normalizeWake({ ...e, room_id: room })),
+        contiguous.map((e) => normalizeWake({ ...e, room_id: room })),
         { paused: p.room_state === "paused" },
-        p.next_seq,
+        next,
       );
       attempt = 0;
     } catch {

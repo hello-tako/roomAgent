@@ -10,7 +10,10 @@ import {
 } from "../src/v10-compliance-siem-watchdog";
 import { canonicalizeJcs } from "../src/v9-agent-firewall";
 import { computeMerkleLeafHashHex, computeMerkleTreeHeadHex } from "../src/v9-dpop-merkle-admin2";
-import { appendImmutableAuditEvent, verifyImmutableAuditChain } from "../src/w1-audit-log";
+import {
+  appendImmutableAuditEvent as appendImmutableAuditEventImpl,
+  verifyImmutableAuditChain,
+} from "../src/w1-audit-log";
 import { verifyWebhookSignature } from "../src/webhooks-route";
 import { createStudio, hire, openBrowserSession, organizationStub } from "./helpers";
 
@@ -20,6 +23,12 @@ const ctx = {
 } as unknown as ExecutionContext;
 
 const TEST_KMS_KEK = "v10-h3b-test-master-kek-material-0123456789abcdef";
+const TEST_AUDIT_CHAIN_KEY = "v10-h3-test-audit-chain-key-material";
+
+const appendImmutableAuditEvent = (
+  db: D1Database,
+  input: Parameters<typeof appendImmutableAuditEventImpl>[1],
+) => appendImmutableAuditEventImpl(db, input, { auditChainKey: TEST_AUDIT_CHAIN_KEY });
 
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";
@@ -34,6 +43,7 @@ function v10Env(overrides: Record<string, unknown> = {}): Env {
     ...env,
     V10_COMPLIANCE_SIEM_WATCHDOG_ENABLED: "1",
     W1_IMMUTABLE_AUDIT_ENABLED: "1",
+    AUDIT_CHAIN_KEY: TEST_AUDIT_CHAIN_KEY,
     KMS_MASTER_KEK: TEST_KMS_KEK,
     WEBHOOK_ENCRYPTION_KEY: TEST_KMS_KEK,
     ...overrides,
@@ -475,7 +485,9 @@ describe("Wave H3-B: Compliance Evidence Exporter, OCSF v1.1 SIEM & Self-Healing
     expect(sections.rubric_eval_gate_accuracy?.mean_score).toBe(85);
 
     // Verify immutable audit log appended & chain still valid
-    const chainAfter = await verifyImmutableAuditChain(env.DB, org.id);
+    const chainAfter = await verifyImmutableAuditChain(env.DB, org.id, {
+      auditChainKey: TEST_AUDIT_CHAIN_KEY,
+    });
     expect(chainAfter.valid).toBe(true);
     expect(chainAfter.count).toBe(4);
 

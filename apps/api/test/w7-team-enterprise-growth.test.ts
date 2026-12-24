@@ -605,6 +605,7 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     const { org } = await createStudio("W7 Enterprise Org");
     const { org: otherOrg } = await createStudio("W7 Other Org");
     const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
+    const otherOwnerToken = await issueHumanToken(otherOrg.id, otherOrg.createdByUserId);
     const activeEnv = w7Env();
 
     // 1. SSO config rejects unsafe issuer
@@ -761,6 +762,39 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     };
     expect(scimUser.schemas).toContain("urn:ietf:params:scim:schemas:core:2.0:User");
     expect(scimUser.active).toBe(true);
+    const createJournal = await env.DB.prepare(
+      `SELECT operation, phase, status FROM w7_scim_recovery_operations
+       WHERE org_id = ? AND user_id = ? AND operation = 'create'`,
+    )
+      .bind(org.id, scimUser.id)
+      .first<{ operation: string; phase: string; status: string }>();
+    expect(createJournal).toEqual({ operation: "create", phase: "completed", status: "completed" });
+
+    const scimCreateReplay = await app.fetch(
+      new Request(`https://placeholder-api.test/v1/scim/v2/Users`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${scimTokenBody.scim_token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+          userName: "scim-user@kumiro.example",
+          displayName: "SCIM Sam",
+          active: true,
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(scimCreateReplay.status).toBe(201);
+    expect(((await scimCreateReplay.json()) as { id: string }).id).toBe(scimUser.id);
+    const membershipCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM organization_human_memberships WHERE org_id = ? AND user_id = ?`,
+    )
+      .bind(org.id, scimUser.id)
+      .first<{ n: number }>();
+    expect(Number(membershipCount?.n)).toBe(1);
 
     // List SCIM users scoped to org only (does not contain otherOrg owner)
     const scimList = await app.fetch(
@@ -801,6 +835,13 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     const patchedBody = (await scimPatch.json()) as { active: boolean; displayName: string };
     expect(patchedBody.active).toBe(false);
     expect(patchedBody.displayName).toBe("SCIM Sam Disabled");
+    const updateJournal = await env.DB.prepare(
+      `SELECT operation, phase, status FROM w7_scim_recovery_operations
+       WHERE org_id = ? AND user_id = ? AND operation = 'update'`,
+    )
+      .bind(org.id, scimUser.id)
+      .first<{ operation: string; phase: string; status: string }>();
+    expect(updateJournal).toEqual({ operation: "update", phase: "completed", status: "completed" });
 
     // DELETE SCIM user returns SCIM User JSON with active: false
     const scimDel = await app.fetch(
@@ -813,6 +854,401 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     );
     expect(scimDel.status).toBe(200);
     expect(((await scimDel.json()) as { active: boolean }).active).toBe(false);
+    const deleteJournal = await env.DB.prepare(
+      `SELECT operation, phase, status FROM w7_scim_recovery_operations
+       WHERE org_id = ? AND user_id = ? AND operation = 'delete'`,
+    )
+      .bind(org.id, scimUser.id)
+      .first<{ operation: string; phase: string; status: string }>();
+    expect(deleteJournal).toEqual({ operation: "delete", phase: "completed", status: "completed" });
+
+    const recoveryOperationId = `scimop_${"c".repeat(64)}`;
+    const recoveryUserId = `usr_${"c".repeat(32)}`;
+    const recoveryTimestamp = new Date().toISOString();
+    const recoveryIntent = {
+      version: 1,
+      kind: "create",
+      userName: "recovery-sam@kumiro.example",
+      displayName: "Recovery Sam",
+      externalId: null,
+      active: false,
+      actorId: org.createdByUserId,
+      tokenId: scimTokenBody.token.id,
+      timestamp: recoveryTimestamp,
+    };
+    const stableRecoveryIntent = {
+      active: false,
+      actorId: org.createdByUserId,
+      displayName: "Recovery Sam",
+      externalId: null,
+      kind: "create",
+      tokenId: scimTokenBody.token.id,
+      userName: "recovery-sam@kumiro.example",
+      version: 1,
+    };
+    await env.DB.prepare(
+      `INSERT INTO w7_scim_recovery_operations (
+         operation_id, org_id, user_id, operation, phase, status, last_error,
+         created_at, updated_at, intent_json, intent_hash, claim_token, claim_expires_at
+       ) VALUES (?, ?, ?, 'create', 'profile_write_intent', 'recovery_required',
+                 'ORG_AUTHORITY_UNAVAILABLE', ?, ?, ?, ?, NULL, NULL)`,
+    )
+      .bind(
+        recoveryOperationId,
+        org.id,
+        recoveryUserId,
+        recoveryTimestamp,
+        recoveryTimestamp,
+        JSON.stringify(recoveryIntent),
+        await sha256Hex(JSON.stringify(stableRecoveryIntent)),
+      )
+      .run();
+
+    const insertRecoveryOperation = async (input: {
+      operationId: string;
+      userId: string;
+      operation: "create" | "update" | "delete";
+      phase: string;
+      intent: Record<string, unknown> | null;
+    }) => {
+      const now = new Date().toISOString();
+      const stableIntent = input.intent
+        ? Object.fromEntries(
+            Object.entries(input.intent)
+              .filter(([key]) => key !== "timestamp")
+              .sort(([left], [right]) => left.localeCompare(right)),
+          )
+        : null;
+      await env.DB.prepare(
+        `INSERT INTO w7_scim_recovery_operations (
+           operation_id, org_id, user_id, operation, phase, status, last_error,
+           created_at, updated_at, intent_json, intent_hash, claim_token, claim_expires_at
+         ) VALUES (?, ?, ?, ?, ?, 'recovery_required', 'FIXTURE_RECOVERY_REQUIRED', ?, ?, ?, ?, NULL, NULL)`,
+      )
+        .bind(
+          input.operationId,
+          org.id,
+          input.userId,
+          input.operation,
+          input.phase,
+          now,
+          now,
+          input.intent ? JSON.stringify(input.intent) : null,
+          stableIntent ? await sha256Hex(JSON.stringify(stableIntent)) : null,
+        )
+        .run();
+    };
+
+    const recoveryList = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/enterprise/scim/recovery`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(recoveryList.status).toBe(200);
+    const recoveryListBody = (await recoveryList.json()) as {
+      operations: Array<{ operation_id: string; intent_available: boolean }>;
+    };
+    expect(
+      recoveryListBody.operations.find(
+        (operation) => operation.operation_id === recoveryOperationId,
+      )?.intent_available,
+    ).toBe(true);
+
+    const recoveryPath = `https://placeholder-api.test/orgs/${org.id}/enterprise/scim/recovery/${recoveryOperationId}/reconcile`;
+    const recoveryDryRun = await app.fetch(
+      new Request(recoveryPath, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ dry_run: true }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(recoveryDryRun.status).toBe(200);
+    expect(((await recoveryDryRun.json()) as { dry_run: boolean }).dry_run).toBe(true);
+    const beforeRecovery = await env.DB.prepare(`SELECT id FROM human_users WHERE id = ? LIMIT 1`)
+      .bind(recoveryUserId)
+      .first();
+    expect(beforeRecovery).toBeNull();
+
+    const reconcileRequest = () =>
+      new Request(recoveryPath, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ dry_run: false }),
+      });
+    const reconcileFor = (targetOperationId: string, token = ownerToken, targetOrgId = org.id) =>
+      app.fetch(
+        new Request(
+          `https://placeholder-api.test/orgs/${targetOrgId}/enterprise/scim/recovery/${targetOperationId}/reconcile`,
+          {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+            body: JSON.stringify({ dry_run: false }),
+          },
+        ),
+        activeEnv,
+        ctx,
+      );
+    const activeLeaseExpiry = new Date(Date.now() + 60_000).toISOString();
+    const activeClaimToken = ["test", "claim", "active"].join("_");
+    await env.DB.prepare(
+      `UPDATE w7_scim_recovery_operations SET claim_token = ?, claim_expires_at = ?
+       WHERE org_id = ? AND operation_id = ?`,
+    )
+      .bind(activeClaimToken, activeLeaseExpiry, org.id, recoveryOperationId)
+      .run();
+    expect((await app.fetch(reconcileRequest(), activeEnv, ctx)).status).toBe(409);
+    const expiredLease = new Date(Date.now() - 1_000).toISOString();
+    await env.DB.prepare(
+      `UPDATE w7_scim_recovery_operations SET claim_expires_at = ?
+       WHERE org_id = ? AND operation_id = ?`,
+    )
+      .bind(expiredLease, org.id, recoveryOperationId)
+      .run();
+    const concurrentRecovery = await Promise.all([
+      app.fetch(reconcileRequest(), activeEnv, ctx),
+      app.fetch(reconcileRequest(), activeEnv, ctx),
+    ]);
+    expect(concurrentRecovery.map((response) => response.status).sort()).toEqual([200, 409]);
+    const recoveredJournal = await env.DB.prepare(
+      `SELECT phase, status, intent_json, claim_token FROM w7_scim_recovery_operations
+       WHERE org_id = ? AND operation_id = ? LIMIT 1`,
+    )
+      .bind(org.id, recoveryOperationId)
+      .first<{
+        phase: string;
+        status: string;
+        intent_json: string | null;
+        claim_token: string | null;
+      }>();
+    expect(recoveredJournal).toEqual({
+      phase: "reconciled",
+      status: "completed",
+      intent_json: null,
+      claim_token: null,
+    });
+    const recoveredMembership = await env.DB.prepare(
+      `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+    )
+      .bind(org.id, recoveryUserId)
+      .first<{ status: string }>();
+    expect(recoveredMembership?.status).toBe("suspended");
+    const recoveredProfiles = await organizationStub(org.id).listScimProfiles(org.id);
+    expect(recoveredProfiles.some((profile) => profile.userId === recoveryUserId)).toBe(true);
+
+    // Fill the default one-seat cap with the primary owner before replaying active operations.
+    const seatTimestamp = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO organization_human_memberships (
+         id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at
+       ) VALUES (?, ?, ?, 'owner', 'active', ?, ?, ?)
+       ON CONFLICT(org_id, user_id) DO UPDATE SET role = 'owner', status = 'active', updated_at = excluded.updated_at`,
+    )
+      .bind(
+        `hmem_${crypto.randomUUID().replaceAll("-", "")}`,
+        org.id,
+        org.createdByUserId,
+        org.createdByUserId,
+        seatTimestamp,
+        seatTimestamp,
+      )
+      .run();
+    const occupiedSeats = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM organization_human_memberships WHERE org_id = ? AND status = 'active'`,
+    )
+      .bind(org.id)
+      .first<{ n: number }>();
+    expect(Number(occupiedSeats?.n)).toBe(1);
+
+    const activeCreateOperationId = `scimop_${"d".repeat(64)}`;
+    const activeCreateUserId = `usr_${"d".repeat(32)}`;
+    const activeCreateIntent = {
+      version: 1,
+      kind: "create",
+      userName: "seat-blocked@kumiro.example",
+      displayName: "Seat Blocked",
+      externalId: null,
+      active: true,
+      actorId: org.createdByUserId,
+      tokenId: scimTokenBody.token.id,
+      timestamp: new Date().toISOString(),
+    };
+    await insertRecoveryOperation({
+      operationId: activeCreateOperationId,
+      userId: activeCreateUserId,
+      operation: "create",
+      phase: "profile_write_intent",
+      intent: activeCreateIntent,
+    });
+    expect((await reconcileFor(activeCreateOperationId)).status).toBe(502);
+    const blockedCreateJournal = await env.DB.prepare(
+      `SELECT status, last_error FROM w7_scim_recovery_operations WHERE operation_id = ? AND org_id = ?`,
+    )
+      .bind(activeCreateOperationId, org.id)
+      .first<{ status: string; last_error: string | null }>();
+    expect(blockedCreateJournal).toEqual({
+      status: "recovery_required",
+      last_error: "SCIM_SEAT_LIMIT_CHANGED",
+    });
+    expect(
+      await env.DB.prepare(`SELECT id FROM human_users WHERE id = ? LIMIT 1`)
+        .bind(activeCreateUserId)
+        .first(),
+    ).toBeNull();
+    const afterBlockedCreateProfiles = await organizationStub(org.id).listScimProfiles(org.id);
+    expect(
+      afterBlockedCreateProfiles.some((profile) => profile.userId === activeCreateUserId),
+    ).toBe(false);
+    const blockedCreateDo = await organizationStub(org.id).describeActor({
+      orgId: org.id,
+      actorType: "human",
+      actorId: activeCreateUserId,
+    });
+    expect(blockedCreateDo.roles).toEqual([]);
+
+    const updateOperationId = `scimop_${"e".repeat(64)}`;
+    const updateIntent = {
+      version: 1,
+      kind: "update",
+      finalStatus: "active",
+      finalDisplayName: "Recovery Sam Active",
+      finalUserName: "recovery-sam@kumiro.example",
+      finalExternalId: null,
+      writeProfile: true,
+      updateDisplayName: true,
+      nextActive: true,
+      restoreRole: "member",
+      actorId: org.createdByUserId,
+      tokenId: scimTokenBody.token.id,
+      timestamp: new Date().toISOString(),
+    };
+    await insertRecoveryOperation({
+      operationId: updateOperationId,
+      userId: recoveryUserId,
+      operation: "update",
+      phase: "profile_write_intent",
+      intent: updateIntent,
+    });
+    expect((await reconcileFor(updateOperationId)).status).toBe(502);
+    const updateSeatState = await env.DB.prepare(
+      `SELECT m.status AS membership_status, b.status AS binding_status
+       FROM organization_human_memberships m
+       LEFT JOIN w7_org_role_bindings b ON b.org_id = m.org_id AND b.user_id = m.user_id
+       WHERE m.org_id = ? AND m.user_id = ? LIMIT 1`,
+    )
+      .bind(org.id, recoveryUserId)
+      .first<{ membership_status: string; binding_status: string | null }>();
+    expect(updateSeatState).toEqual({ membership_status: "suspended", binding_status: "revoked" });
+    const blockedUpdateDo = await organizationStub(org.id).describeActor({
+      orgId: org.id,
+      actorType: "human",
+      actorId: recoveryUserId,
+    });
+    expect(blockedUpdateDo.roles).toEqual([]);
+    const blockedUpdateAuth = await organizationStub(org.id).authorize({
+      orgId: org.id,
+      actorType: "human",
+      actorId: recoveryUserId,
+      action: "room.read",
+      resourceType: "organization",
+      resourceId: org.id,
+    });
+    expect(blockedUpdateAuth.decision).toBe("DENY");
+
+    const deleteOperationId = `scimop_${"f".repeat(64)}`;
+    const deleteIntent = {
+      version: 1,
+      kind: "delete",
+      actorId: org.createdByUserId,
+      tokenId: scimTokenBody.token.id,
+      timestamp: new Date().toISOString(),
+    };
+    await insertRecoveryOperation({
+      operationId: deleteOperationId,
+      userId: recoveryUserId,
+      operation: "delete",
+      phase: "profile_delete_intent",
+      intent: deleteIntent,
+    });
+    expect((await reconcileFor(deleteOperationId)).status).toBe(200);
+    const deletedRecoveryMembership = await env.DB.prepare(
+      `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+    )
+      .bind(org.id, recoveryUserId)
+      .first<{ status: string }>();
+    expect(deletedRecoveryMembership?.status).toBe("removed");
+    const deletedRecoveryProfiles = await organizationStub(org.id).listScimProfiles(org.id);
+    expect(deletedRecoveryProfiles.some((profile) => profile.userId === recoveryUserId)).toBe(
+      false,
+    );
+    const deletedRecoveryDo = await organizationStub(org.id).describeActor({
+      orgId: org.id,
+      actorType: "human",
+      actorId: recoveryUserId,
+    });
+    expect(deletedRecoveryDo.roles).toEqual([]);
+
+    const legacyOperationId = `scimop_${"a".repeat(64)}`;
+    await insertRecoveryOperation({
+      operationId: legacyOperationId,
+      userId: `usr_${"a".repeat(32)}`,
+      operation: "create",
+      phase: "profile_write_intent",
+      intent: null,
+    });
+    expect((await reconcileFor(legacyOperationId)).status).toBe(409);
+    const legacyState = await env.DB.prepare(
+      `SELECT status, phase, intent_json FROM w7_scim_recovery_operations WHERE operation_id = ? AND org_id = ?`,
+    )
+      .bind(legacyOperationId, org.id)
+      .first<{ status: string; phase: string; intent_json: string | null }>();
+    expect(legacyState).toEqual({
+      status: "recovery_required",
+      phase: "profile_write_intent",
+      intent_json: null,
+    });
+
+    const ownerChangedOperationId = `scimop_${"b".repeat(64)}`;
+    const ownerChangedIntent = {
+      version: 1,
+      kind: "create",
+      userName: "owner-changed@kumiro.example",
+      displayName: "Owner Changed",
+      externalId: null,
+      active: false,
+      actorId: otherOrg.createdByUserId,
+      tokenId: scimTokenBody.token.id,
+      timestamp: new Date().toISOString(),
+    };
+    await insertRecoveryOperation({
+      operationId: ownerChangedOperationId,
+      userId: `usr_${"b".repeat(32)}`,
+      operation: "create",
+      phase: "profile_write_intent",
+      intent: ownerChangedIntent,
+    });
+    expect((await reconcileFor(ownerChangedOperationId)).status).toBe(502);
+    const ownerChangedState = await env.DB.prepare(
+      `SELECT status, last_error FROM w7_scim_recovery_operations WHERE operation_id = ? AND org_id = ?`,
+    )
+      .bind(ownerChangedOperationId, org.id)
+      .first<{ status: string; last_error: string | null }>();
+    expect(ownerChangedState).toEqual({
+      status: "recovery_required",
+      last_error: "SCIM_PRIMARY_OWNER_CHANGED",
+    });
+    expect((await reconcileFor(ownerChangedOperationId, otherOwnerToken, otherOrg.id)).status).toBe(
+      404,
+    );
 
     // Revoke SCIM token and confirm it stops working
     const revokeRes = await app.fetch(
@@ -2161,6 +2597,15 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     const { store, org } = await createStudio("W7 SCIM Deep Audit Org");
     const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
     const activeEnv = w7Env();
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO billing_subscriptions (
+         dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status,
+         status, plan_tier, seats, seat_quantity, billing_interval, created_at, updated_at
+       ) VALUES (?, ?, ?, 'team_monthly', 'active', 'active', 'active', 'team', 5, 5, 'monthly', ?, ?)`,
+    )
+      .bind(`sub_scim_${org.id}`, org.createdByUserId, org.id, nowIso, nowIso)
+      .run();
 
     // Create SCIM bearer token
     const createScimRes = await app.fetch(

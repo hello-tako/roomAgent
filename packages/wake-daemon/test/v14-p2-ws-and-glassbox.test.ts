@@ -348,8 +348,9 @@ describe("V14-020: WebSocket-first per-agent stream & automatic fallback", () =>
     const sockets: MockWakeSocket[] = [];
     const received: Array<{ roomId: string; seqs: number[] }> = [];
     const modes: AgentTransportMode[] = [];
+    store.setCursor("__agent_stream__", "emp_ws", 49);
+    store.setCursor("room_1", "emp_ws", 1);
     let roomWaitCalls = 0;
-
     const client = new McpClient({
       mcpUrl: "https://api.kumiro.dev/mcp",
       bearer: "kmr_secret_ws_token_123456",
@@ -451,6 +452,7 @@ describe("V14-020: WebSocket-first per-agent stream & automatic fallback", () =>
     const modes: AgentTransportMode[] = [];
     const seen: number[] = [];
     const controller = new AbortController();
+    store.setCursor("room_fb", "emp_fb", 4);
 
     const client = new McpClient({
       mcpUrl: "https://api.kumiro.dev/mcp",
@@ -707,7 +709,9 @@ describe("V14-021: Glass-Box CLI NDJSON Streaming, Multi-Workspace Modes & Secre
         client,
       });
 
-      expect(await readFile(join(nonGitDir, "report.txt"), "utf8")).toBe("non-git ok");
+      expect(await readFile(join(nonGitDir, "emp_fin", "tsk_fin", "report.txt"), "utf8")).toBe(
+        "non-git ok",
+      );
       expect(res.tool_calls_count).toBeGreaterThanOrEqual(3);
       expect(activities.some((a) => a.kind === "thought")).toBe(true);
       expect(activities.some((a) => a.kind === "tool_call" && a.status === "running")).toBe(true);

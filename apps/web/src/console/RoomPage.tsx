@@ -376,6 +376,8 @@ export function RoomPage() {
           presenceMap={data.presenceMap}
           memberNames={data.memberNames}
           currentUser={{ id: currentUserId, displayName: currentUserName }}
+          canManageAgentProfiles={role === "owner" || role === "admin" || role === "manager"}
+          canManageRoomConfig={role === "owner"}
           artifactsVersion={artifactsVersion}
           onSelectTab={layout.openStageTab}
           onClose={layout.closeDetails}

@@ -614,6 +614,25 @@ describe("Wave W2 runtime & interoperability", () => {
     expect(estOk.status).toBe(200);
     expect(((await estOk.json()) as { allowed: boolean }).allowed).toBe(true);
 
+    const missingChargeKey = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/charge`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          employee_id: claudeId,
+          provider: "anthropic",
+          model: "anthropic/claude-sonnet",
+          actual_cents: 1,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(missingChargeKey.status).toBe(400);
+    expect(await missingChargeKey.json()).toMatchObject({
+      error: { code: "IDEMPOTENCY_REQUIRED" },
+    });
+
     // Exceeding per_task_limit_cents (50c) must block with 402 BUDGET_CAP_REACHED
     const overCapCharge = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/charge`, {
@@ -623,6 +642,7 @@ describe("Wave W2 runtime & interoperability", () => {
           employee_id: claudeId,
           provider: "anthropic",
           model: "anthropic/claude-sonnet",
+          idempotency_key: `w2_over_cap_${room.id}`,
           actual_cents: 90,
         }),
       }),
@@ -778,6 +798,7 @@ describe("Wave W2 runtime & interoperability", () => {
         employeeId: assignee,
         provider,
         model,
+        idempotencyKey: `w2_dag_cost_${t.id}`,
         actualCents: 12,
         inputTokens: 1500,
         outputTokens: 500,
@@ -826,6 +847,47 @@ describe("Wave W2 runtime & interoperability", () => {
       "google",
       "openai",
     ]);
+
+    const replayKey = `w2_report_replay_${room.id}`;
+    const chargeReplay = async (actualCents: number) =>
+      worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/charge`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            employee_id: claudeId,
+            provider: "anthropic",
+            model: "anthropic/claude-sonnet",
+            idempotency_key: replayKey,
+            actual_cents: actualCents,
+          }),
+        }),
+        onEnv,
+        ctx,
+      );
+    const firstReplayCharge = await chargeReplay(10);
+    const repeatedReplayCharge = await chargeReplay(10);
+    expect(firstReplayCharge.status).toBe(201);
+    expect(repeatedReplayCharge.status).toBe(201);
+    expect((await chargeReplay(11)).status).toBe(409);
+    const replayEventCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM w7_usage_events
+       WHERE org_id = ? AND source_kind = 'task_cost' AND source_ref_id = ?`,
+    )
+      .bind(org.id, replayKey)
+      .first<{ n: number }>();
+    expect(replayEventCount?.n).toBe(1);
+    const afterReplayReport = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/report`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(
+      ((await afterReplayReport.json()) as { total: { total_actual_cents: number } }).total
+        .total_actual_cents,
+    ).toBe(70);
 
     // 4. W2-6 Risky Approvals: agent self-approval on merge blocked -> owner approves -> signed Slack callback approves external_send
     const claudeToken = await issueEmployeeToken(org.id, org.createdByUserId, claudeId);
@@ -1005,6 +1067,95 @@ describe("Wave W2 runtime & interoperability", () => {
     expect(deniedRun.status).toBe(403);
   }, 20_000);
 
+  it("dual-writes no-budget W2 charges to canonical W7 and deduplicates replay", async () => {
+    const { store, org } = await createStudio("W2 No-Budget Canonical Ledger Org");
+    const room = await store.createRoom(org.id, {
+      name: "No-Budget Ledger Room",
+      departmentId: null,
+    });
+    const idempotencyKey = `w2_no_budget_${room.id}`;
+    const input = {
+      orgId: org.id,
+      roomId: room.id,
+      employeeId: "*",
+      provider: "openai",
+      model: "openai/gpt-5",
+      idempotencyKey,
+      actualCents: 9,
+    };
+
+    const [first, replay] = await Promise.all([
+      checkAndRecordTaskCost(w2Env(), input),
+      checkAndRecordTaskCost(w2Env(), input),
+    ]);
+    expect(first.allowed).toBe(true);
+    expect(replay.allowed).toBe(true);
+    if (first.allowed && replay.allowed) {
+      expect(replay.ledger_entry.id).toBe(first.ledger_entry.id);
+    }
+
+    const legacyCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM task_cost_ledger WHERE org_id = ? AND idempotency_key = ?`,
+    )
+      .bind(org.id, idempotencyKey)
+      .first<{ n: number }>();
+    const canonicalCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM w7_usage_events
+       WHERE org_id = ? AND source_kind = 'task_cost' AND source_ref_id = ?`,
+    )
+      .bind(org.id, idempotencyKey)
+      .first<{ n: number }>();
+    expect(legacyCount?.n).toBe(1);
+    expect(canonicalCount?.n).toBe(1);
+
+    const budgetedRoom = await store.createRoom(org.id, {
+      name: "Budgeted Replay Room",
+      departmentId: null,
+    });
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO room_cost_budgets (
+         id, org_id, room_id, employee_id, monthly_limit_cents, daily_limit_cents,
+         per_task_limit_cents, spent_month_cents, spent_day_cents, month_key, day_key,
+         updated_by, updated_at
+       ) VALUES (?, ?, ?, '*', 20, 20, 20, 0, 0, ?, ?, ?, ?)`,
+    )
+      .bind(
+        `bgt_${crypto.randomUUID().replaceAll("-", "")}`,
+        org.id,
+        budgetedRoom.id,
+        nowIso.slice(0, 7),
+        nowIso.slice(0, 10),
+        org.createdByUserId,
+        nowIso,
+      )
+      .run();
+    const budgetedInput = {
+      ...input,
+      roomId: budgetedRoom.id,
+      idempotencyKey: `w2_budgeted_replay_${budgetedRoom.id}`,
+      actualCents: 11,
+    };
+    const concurrentResults = await Promise.all([
+      checkAndRecordTaskCost(w2Env(), budgetedInput),
+      checkAndRecordTaskCost(w2Env(), budgetedInput),
+    ]);
+    expect(concurrentResults.every((result) => result.allowed)).toBe(true);
+    const budgetCounters = await env.DB.prepare(
+      `SELECT spent_month_cents, spent_day_cents FROM room_cost_budgets
+       WHERE org_id = ? AND room_id = ? AND employee_id = '*'`,
+    )
+      .bind(org.id, budgetedRoom.id)
+      .first<{ spent_month_cents: number; spent_day_cents: number }>();
+    expect(budgetCounters).toEqual({ spent_month_cents: 11, spent_day_cents: 11 });
+
+    const conflict = await checkAndRecordTaskCost(w2Env(), {
+      ...input,
+      actualCents: 10,
+    });
+    expect(conflict).toMatchObject({ allowed: false, code: "IDEMPOTENCY_CONFLICT" });
+  });
+
   it("enforces W2 reviewer security & V7-flag decoupling invariants", async () => {
     const { store, org } = await createStudio("W2 Reviewer Security Org");
     const room = await store.createRoom(org.id, { name: "Reviewer Gate Room", departmentId: null });
@@ -1160,6 +1311,7 @@ describe("Wave W2 runtime & interoperability", () => {
           employee_id: primaryEmployee.id,
           provider: "anthropic",
           model: "anthropic/claude-sonnet",
+          idempotency_key: `w2_floor_${room.id}`,
           input_tokens: 500_000,
           output_tokens: 500_000,
           actual_cents: 0,
@@ -1178,6 +1330,7 @@ describe("Wave W2 runtime & interoperability", () => {
           employee_id: "emp_00000000000000000000000000000099",
           provider: "anthropic",
           model: "anthropic/claude-sonnet",
+          idempotency_key: `w2_foreign_${room.id}`,
           actual_cents: 5,
         }),
       }),
@@ -1506,8 +1659,67 @@ describe("Wave W2 runtime & interoperability", () => {
       ctx,
     );
     expect(spoofEstRes.status).toBe(200);
-    const spoofEstJson = (await spoofEstRes.json()) as { estimated_cents: number };
+    const spoofEstJson = (await spoofEstRes.json()) as {
+      estimated_cents: number;
+      allowed: boolean;
+      pricing_unknown: boolean;
+      reason: string;
+    };
     expect(spoofEstJson.estimated_cents).toBe(100);
+    expect(spoofEstJson).toMatchObject({
+      allowed: false,
+      pricing_unknown: true,
+      reason: "PRICING_REVIEW_REQUIRED",
+    });
+
+    const unknownPriceCharge = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/charge`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          employee_id: claudeId,
+          provider: "anthropic",
+          model: "llama-spoof",
+          idempotency_key: `w2_unknown_price_${room.id}`,
+          input_tokens: 1_000_000,
+          output_tokens: 0,
+          actual_cents: 5,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(unknownPriceCharge.status).toBe(402);
+    expect(await unknownPriceCharge.json()).toMatchObject({
+      error: { code: "PRICING_REVIEW_REQUIRED" },
+    });
+
+    const unknownPriceReplay = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/charge`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          employee_id: claudeId,
+          provider: "anthropic",
+          model: "llama-spoof",
+          idempotency_key: `w2_unknown_price_${room.id}`,
+          input_tokens: 1_000_000,
+          output_tokens: 0,
+          actual_cents: 5,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(unknownPriceReplay.status).toBe(402);
+    const durableReviewCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM w7_usage_events
+       WHERE org_id = ? AND source_kind = 'task_cost'
+         AND source_ref_id = ? AND money_status = 'manual_review_required'`,
+    )
+      .bind(org.id, `w2_unknown_price_${room.id}`)
+      .first<{ n: number }>();
+    expect(durableReviewCount?.n).toBe(1);
 
     await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/budgets`, {

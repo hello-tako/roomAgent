@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { AgentRunnerAdapter } from "../dispatcher.js";
 import { validateWebhookUrl, postSigned } from "../ssrf.js";
+import { redactExactSecrets, sanitizeWakeBatch, sanitizeWakeContext } from "@ai-company/wake-core";
 export class WebhookAgentAdapter implements AgentRunnerAdapter {
   private readonly url: string;
   constructor(
@@ -17,15 +18,18 @@ export class WebhookAgentAdapter implements AgentRunnerAdapter {
     client,
     context,
   }: Parameters<AgentRunnerAdapter["run"]>[0]): Promise<{ tool_calls_count: number }> {
-    const body = JSON.stringify({
-      wake_id: batch.turn_id,
-      room_id: batch.room_id,
-      employee_id: batch.employee_id,
-      hop_number: batch.hop_number,
-      trigger_events: batch.events,
-      room_context: context,
-      callback_mcp_url: client.endpoint,
-    });
+    const safeBatch = sanitizeWakeBatch(batch);
+    const body = redactExactSecrets(
+      JSON.stringify({
+        wake_id: batch.turn_id,
+        room_id: batch.room_id,
+        employee_id: batch.employee_id,
+        hop_number: batch.hop_number,
+        trigger_events: safeBatch.events,
+        room_context: sanitizeWakeContext(context),
+      }),
+      [this.secret],
+    );
     const ts = Math.floor(Date.now() / 1000);
     const sig = createHmac("sha256", this.secret).update(`${ts}.${body}`).digest("hex");
     const headers = {

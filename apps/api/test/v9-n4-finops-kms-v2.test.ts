@@ -1549,6 +1549,8 @@ describe("Wave N4-B: FinOps Microcent Ledger, Real-Time Model Router, Circuit-Br
       `evt_${crypto.randomUUID().replaceAll("-", "")}`,
       { status: "done" },
       mockWebhookFetch,
+      undefined,
+      { kind: "test", fetcher: mockWebhookFetch },
     );
     expect(deliveryStats.delivered).toBe(1);
     expect(capturedSignature).toBeDefined();

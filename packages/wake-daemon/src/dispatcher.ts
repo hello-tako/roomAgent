@@ -58,6 +58,7 @@ export class WakeDispatcher {
         if (e.room_id !== this.room || !Number.isSafeInteger(e.seq) || e.seq > next)
           throw new Error("INVALID_SEQ");
         if (e.seq <= cursor) continue;
+        if (cursor !== 0 && e.seq !== cursor + 1) break;
         cursor = e.seq;
         if (e.seq > observedSeq) {
           observe(chain, e);
@@ -68,14 +69,14 @@ export class WakeDispatcher {
           if (this.runners.has(t.employee_id)) s.append(e, t.employee_id);
       }
       s.setChain(this.room, chain);
-      s.setCursor(this.room, observer, Math.max(cursor, next));
+      s.setCursor(this.room, observer, cursor);
     });
     for (const id of this.runners.keys()) this.schedule(id);
   }
   private due(id: string) {
     const row = this.store.db
       .prepare(
-        "SELECT min(at) AS first,max(at) AS last FROM inbox_events WHERE room_id=? AND employee_id=?",
+        "SELECT min(i.at) AS first,max(i.at) AS last FROM inbox_events i WHERE i.room_id=? AND i.employee_id=? AND NOT EXISTS (SELECT 1 FROM wake_dlq d WHERE d.room_id=i.room_id AND d.employee_id=i.employee_id AND d.status='pending' AND i.seq BETWEEN d.from_seq AND d.to_seq)",
       )
       .get(this.room, id)!;
     if (row.first === null) return;
@@ -127,7 +128,7 @@ export class WakeDispatcher {
       const chain = s.chain(room);
       const events = s.db
         .prepare(
-          "SELECT event_json FROM inbox_events WHERE room_id=? AND employee_id=? ORDER BY seq",
+          "SELECT i.event_json FROM inbox_events i WHERE i.room_id=? AND i.employee_id=? AND NOT EXISTS (SELECT 1 FROM wake_dlq d WHERE d.room_id=i.room_id AND d.employee_id=i.employee_id AND d.status='pending' AND i.seq BETWEEN d.from_seq AND d.to_seq) ORDER BY i.seq",
         )
         .all(room, id)
         .map((r) => JSON.parse(String(r.event_json)) as WakeEvent);
@@ -209,7 +210,8 @@ export class WakeDispatcher {
         result?.tool_calls_count,
         result ? null : "TURN_FAILED",
       );
-      if (result || n >= 3) s.finish(batch);
+      if (result) s.finish(batch);
+      else if (n >= 3) s.deadLetter(batch, n, "TURN_FAILED");
       else
         s.db
           .prepare(

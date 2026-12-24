@@ -16,7 +16,10 @@ import {
   verifyMerkleSthEd25519Signature,
   type EcP256PublicJwk,
 } from "../src/v9-dpop-merkle-admin2";
-import { appendImmutableAuditEvent, verifyImmutableAuditChain } from "../src/w1-audit-log";
+import {
+  appendImmutableAuditEvent as appendImmutableAuditEventImpl,
+  verifyImmutableAuditChain,
+} from "../src/w1-audit-log";
 import { createStudio, hire, organizationStub, roomStub, taskStub } from "./helpers";
 
 const ctx = {
@@ -30,6 +33,11 @@ const CONSOLE_AUD = "c".repeat(64);
 const ADMIN1_EMAIL = "admin-one@example.invalid";
 const ADMIN2_EMAIL = "admin-two@example.invalid";
 const NON_ADMIN_EMAIL = "intruder@example.invalid";
+const TEST_AUDIT_CHAIN_KEY = "v9-n4-dpop-test-audit-chain-key-material";
+const appendImmutableAuditEvent = (
+  db: D1Database,
+  input: Parameters<typeof appendImmutableAuditEventImpl>[1],
+) => appendImmutableAuditEventImpl(db, input, { auditChainKey: TEST_AUDIT_CHAIN_KEY });
 
 let accessSigningKey: CryptoKey;
 let admin1Jwt: string;
@@ -145,6 +153,7 @@ function n4cEnv(overrides: Record<string, unknown> = {}): Env {
     V9_DPOP_MERKLE_ADMIN2_ENABLED: "1",
     W1_SECURITY_HARDENING_ENABLED: "1",
     W1_IMMUTABLE_AUDIT_ENABLED: "1",
+    AUDIT_CHAIN_KEY: TEST_AUDIT_CHAIN_KEY,
     ACCESS_TEAM_DOMAIN: ACCESS_ISSUER,
     ACCESS_AUD: CONSOLE_AUD,
     ADMIN_ACCESS_AUD: ADMIN_AUD,
@@ -1760,7 +1769,9 @@ describe("Wave N4-C: RFC 9449 DPoP + Ephemeral Task Tokens, RFC 9162 Merkle WORM
     });
 
     // Hash-chain verification on org_immutable_audit_logs passes cleanly
-    const chainCheck = await verifyImmutableAuditChain(env.DB, org.id);
+    const chainCheck = await verifyImmutableAuditChain(env.DB, org.id, {
+      auditChainKey: TEST_AUDIT_CHAIN_KEY,
+    });
     expect(chainCheck.valid).toBe(true);
 
     // List break-glass sessions & revoke

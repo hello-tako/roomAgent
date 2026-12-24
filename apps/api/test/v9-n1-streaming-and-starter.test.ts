@@ -539,7 +539,7 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
       method: "PUT",
       json: {
         provider: "openai_compatible",
-        model: "vllm-qwen-coder",
+        model: "qwen3-32b",
         base_url: "https://llm.public-gateway.example/v1",
         api_key: "sk-vllm-1234",
         monthly_budget_cents: 500,

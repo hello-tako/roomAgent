@@ -82,9 +82,22 @@ def check_target(t, cfg, facts):
             and all(b.get("script_name", "kumiro-api") == "kumiro-api" and not b.get("environment") for b in do), "CONFIG_DO")
     require(len(do) == 5 and all(b.get("name") == b["class_name"][:-2].upper() for b in do), "CONFIG_DO_BINDINGS")
     workflows = cfg.get("workflows", [])
-    require(len(workflows) == 1 and workflows[0].get("name") == "kumiro-prod-production-task"
-            and workflows[0].get("binding") == "PRODUCTION_TASK"
-            and workflows[0].get("script_name", "kumiro-api") == "kumiro-api", "CONFIG_WORKFLOW")
+    expected_workflows = {
+        ("PRODUCTION_TASK", "kumiro-prod-production-task", "ProductionTaskWorkflow"),
+        ("AGENT_TURN", "kumiro-prod-agent-turn", "AgentTurnWorkflow"),
+    }
+    require(
+        len(workflows) == len(expected_workflows)
+        and {
+            (item.get("binding"), item.get("name"), item.get("class_name")) for item in workflows
+        }
+        == expected_workflows
+        and all(
+            item.get("script_name", "kumiro-api") == "kumiro-api" and not item.get("environment")
+            for item in workflows
+        ),
+        "CONFIG_WORKFLOW",
+    )
     require(not any(k.startswith("STAGING_") or k in ("LOCAL_PRODUCT_FIXTURE", "BOOTSTRAP_LOCAL_HARNESS",
                 "TEST_MIGRATIONS") for k in cfg["vars"]), "CONFIG_STAGING_OR_LOCAL")
 

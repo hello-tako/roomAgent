@@ -152,6 +152,12 @@ async function apiReq(
     authorization: `Bearer ${bearer}`,
     ...extraHeaders,
   };
+  const hasIdempotencyKey = Object.keys(headers).some(
+    (header) => header.toLowerCase() === "idempotency-key",
+  );
+  if (method.toUpperCase() !== "GET" && !hasIdempotencyKey) {
+    headers["Idempotency-Key"] = `test-gate-e-${crypto.randomUUID()}`;
+  }
   let bodyStr: string | undefined;
   if (body !== undefined) {
     headers["content-type"] = "application/json";
@@ -1335,30 +1341,34 @@ describe("v12 M1 Gate E billing regressions", () => {
     expect(seatsLocked.body).toMatchObject({ error: { code: "ORG_ABUSE_LOCKED" } });
   });
 
-  it("BE-M12: unkeyed checkout always inserts an auto:<uuid> row into billing_checkout_requests", async () => {
+  it("BE-M12: rejects unkeyed checkout before calling the provider or creating a request row", async () => {
     const { testEnv } = makeEnv();
     const { org } = await createStudio("GateE M12");
     const bearer = await issueBearer(org.id, org.createdByUserId);
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    const providerFetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       Response.json({
         session_id: "cks_gem12_1",
         checkout_url: "https://test.checkout.dodopayments.com/session/cks_gem12_1",
       }),
     );
 
-    const res = await apiReq(testEnv, "POST", `/orgs/${org.id}/billing/checkout`, bearer, {
-      plan: "pro",
-      interval: "monthly",
-    });
-    expect(res.status).toBe(200);
+    const res = await apiReq(
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/billing/checkout`,
+      bearer,
+      { plan: "pro", interval: "monthly" },
+      { "Idempotency-Key": "" },
+    );
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ error: { code: "INVALID_IDEMPOTENCY_KEY" } });
+    expect(providerFetch).not.toHaveBeenCalled();
     const row = await env.DB.prepare(
       `SELECT idempotency_key, status, provider_checkout_id FROM billing_checkout_requests WHERE org_id = ?`,
     )
       .bind(org.id)
       .first<{ idempotency_key: string; status: string; provider_checkout_id: string }>();
-    expect(row?.idempotency_key.startsWith("auto:")).toBe(true);
-    expect(row?.status).toBe("created");
-    expect(row?.provider_checkout_id).toBe("cks_gem12_1");
+    expect(row).toBeNull();
   });
 
   it("BE-L3: aligns trialing WEBHOOK_LAG_MS, past_due null grace_until fail-closed, and Team minSeats clamp", () => {

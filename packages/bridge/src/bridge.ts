@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { reconnectDelayMs } from "@ai-company/agent-client";
@@ -132,9 +132,13 @@ export function filterBridgeEvents(
   };
 }
 
-function makeIdempotencyKey(prefix: string): string {
+export function makeIdempotencyKey(prefix: string): string {
   const safePrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
-  return `${safePrefix}_${randomBytes(6).toString("hex")}`.slice(0, 80);
+  // The operation prefix contains the logical recipient/side effect identity.
+  // Never add per-attempt randomness: a timeout followed by a retry must address
+  // the same server-side operation.
+  const digest = createHash("sha256").update(prefix).digest("hex").slice(0, 24);
+  return `${safePrefix}_${digest}`.slice(0, 80);
 }
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -766,6 +770,13 @@ export class RoomAgentBridge {
             if (record) {
               await this.cleanupRecord(record, task.state.toLowerCase(), true);
             }
+          } else if (frame.type === "review.requested" && task.state.toUpperCase() === "REVIEW") {
+            this.logger.warn(`Unsupported REVIEW task ${taskId}: bridge requires human review.`);
+            await this.safeRoomSay(
+              roomId,
+              `Review requested for task ${taskId}, but this bridge does not support human-review actions; no automatic transition was made.`,
+              taskId,
+            );
           } else if (
             (task.assignee_id === this.session.employee_id ||
               (!task.assignee_id && data.dag_update === true)) &&
@@ -1086,7 +1097,11 @@ export class RoomAgentBridge {
         const filtered = filterBridgeEvents(waited.events, this.session.employee_id, trackedIds);
 
         for (const event of waited.events) {
-          if (event.type === "memory.summary_due" || event.type === "AGENT_COOLDOWN") {
+          if (
+            event.type === "memory.summary_due" ||
+            event.type === "AGENT_COOLDOWN" ||
+            event.type === "review.requested"
+          ) {
             await this.handleStreamEvent(event);
           } else if (
             (event.type === "message.created" ||

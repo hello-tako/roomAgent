@@ -315,28 +315,307 @@ describe("V14-010, V14-013, V14-014, V14-015: AgentTurnWorkflow, UnifiedBudget, 
         actorId: owner.actorId,
         body: "Should we deploy now?",
       },
-      { fetcher: decisionFetcher, dnsFetcher: mockDns },
+      {
+        fetcher: decisionFetcher,
+        dnsFetcher: mockDns,
+        workflowInstanceId: "wf_v14_decision_gate_test",
+      },
     );
     expect(gateRun.outcome).toBe("waiting_decision");
     expect(gateRun.decisionGateId).toMatch(/^gate_/);
 
-    const resolveRes = await api(
-      e,
-      `/orgs/${org.id}/rooms/${room.id}/agent-turns/${gateRun.runId}/decision`,
-      { method: "POST", token, json: { option: "Staging first" } },
+    const decisionPath = `/orgs/${org.id}/rooms/${room.id}/agent-turns/${gateRun.runId}/decision`;
+    const unavailableRes = await api(e, decisionPath, {
+      method: "POST",
+      token,
+      json: { option: "Staging first" },
+    });
+    expect(unavailableRes.status).toBe(503);
+    expect(((await unavailableRes.json()) as { error: { code: string } }).error.code).toBe(
+      "WORKFLOW_UNAVAILABLE",
     );
+    const waitingRun = await env.DB.prepare(
+      `SELECT status, workflow_instance_id FROM v14_agent_turn_runs WHERE id = ?`,
+    )
+      .bind(gateRun.runId)
+      .first<{ status: string; workflow_instance_id: string | null }>();
+    expect(waitingRun?.status).toBe("waiting_decision");
+    expect(waitingRun?.workflow_instance_id).toBe("wf_v14_decision_gate_test");
+
+    let decisionDelivered = false;
+    const eWithDecisionWorkflow = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      V9_GLASSBOX_STREAM_ENABLED: "1",
+      CLOUD_AUTOPILOT_RUNNER_ENABLED: "1",
+      WEBHOOK_ENCRYPTION_KEY: ENC,
+      AGENT_TURN: {
+        get: async (instanceId: string) => ({
+          sendEvent: async () => {
+            expect(instanceId).toBe("wf_v14_decision_gate_test");
+            decisionDelivered = true;
+          },
+        }),
+      },
+    });
+    const resolveRes = await api(eWithDecisionWorkflow, decisionPath, {
+      method: "POST",
+      token,
+      json: { option: "Staging first" },
+    });
     expect(resolveRes.status).toBe(200);
     const resolved = (await resolveRes.json()) as { ok: boolean; resolution: string };
     expect(resolved.ok).toBe(true);
     expect(resolved.resolution).toBe("Staging first");
+    expect(decisionDelivered).toBe(true);
 
     // Second resolution returns 409 conflict
-    const dupResolve = await api(
-      e,
-      `/orgs/${org.id}/rooms/${room.id}/agent-turns/${gateRun.runId}/decision`,
-      { method: "POST", token, json: { option: "Production directly" } },
-    );
+    const dupResolve = await api(eWithDecisionWorkflow, decisionPath, {
+      method: "POST",
+      token,
+      json: { option: "Production directly" },
+    });
     expect(dupResolve.status).toBe(409);
+  });
+
+  it("fails honestly on publish and ack denial and replays post-commit final publication idempotently", async () => {
+    const { org, owner, room, stub, agentA, token } =
+      await seedCloudWorkspace("v14-final-say-denied");
+    const e = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      V9_GLASSBOX_STREAM_ENABLED: "1",
+      CLOUD_AUTOPILOT_RUNNER_ENABLED: "1",
+      WEBHOOK_ENCRYPTION_KEY: ENC,
+    });
+    const putRunner = await api(e, `/orgs/${org.id}/agents/${agentA.id}/runner`, {
+      method: "PUT",
+      token,
+      json: {
+        provider: "openai_compatible",
+        model: "Qwen3-32B",
+        base_url: "https://token-api.fpt.ai/v1",
+        api_key: "test-final-publish-token-001",
+        system_prompt: "Return one concise final answer.",
+        max_tokens: 128,
+        monthly_budget_cents: 5000,
+      },
+    });
+    expect(putRunner.status).toBe(200);
+
+    const trigger = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "@Architect verify final delivery handling",
+      mentionsJson: JSON.stringify([agentA.id]),
+      idempotencyKey: "final_publish_denied_trigger",
+    });
+    expect(trigger.decision).toBe("ALLOW");
+    const baseRoom = roomStub(org.id, room.id);
+    const ackStatuses: string[] = [];
+    let denyPublish = true;
+    let denyDoneAck = false;
+    let throwAfterCommitOnce = false;
+    let finalReplyText = "The final response could not be published.";
+    let publishAttempts = 0;
+    let postCommitRetryAttempts = 0;
+    const deniedRoom = {
+      history: (arg: unknown) => baseRoom.history(arg as never),
+      memory: (arg: unknown) => baseRoom.memory(arg as never),
+      turnStatus: (arg: unknown) => baseRoom.turnStatus(arg as never),
+      heartbeat: (arg: unknown) => baseRoom.heartbeat(arg as never),
+      ackDelivery: async (arg: { status?: string }) => {
+        if (arg.status) ackStatuses.push(arg.status);
+        if (denyDoneAck && arg.status === "done") {
+          return {
+            decision: "DENY" as const,
+            reason: "INJECTED_DONE_ACK_FAILURE",
+            status: "delivered" as const,
+          };
+        }
+        return baseRoom.ackDelivery(arg as never);
+      },
+      emitSystemEvent: (arg: unknown) => baseRoom.emitSystemEvent(arg as never),
+      postMessage: async (arg: unknown) => {
+        if (denyPublish) {
+          publishAttempts += 1;
+          return {
+            decision: "DENY" as const,
+            reason: "INJECTED_FINAL_PUBLISH_FAILURE",
+            event: null,
+            duplicate: false,
+          };
+        }
+        postCommitRetryAttempts += 1;
+        const result = await baseRoom.postMessage(arg as never);
+        if (throwAfterCommitOnce) {
+          throwAfterCommitOnce = false;
+          throw new Error("SIMULATED_FINAL_PUBLISH_COMMIT_THEN_TIMEOUT");
+        }
+        return result;
+      },
+    };
+    const injectedEnv = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      V9_GLASSBOX_STREAM_ENABLED: "1",
+      CLOUD_AUTOPILOT_RUNNER_ENABLED: "1",
+      WEBHOOK_ENCRYPTION_KEY: ENC,
+      ROOM: { getByName: () => deniedRoom },
+    });
+    const fetcher: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: finalReplyText } }],
+          usage: { prompt_tokens: 40, completion_tokens: 9 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const dnsFetcher: typeof fetch = async () =>
+      new Response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    const outcome = await executeAgentTurnDirect(
+      injectedEnv,
+      {
+        orgId: org.id,
+        roomId: room.id,
+        employeeId: agentA.id,
+        triggerSeq: trigger.event!.seq,
+        triggerEventId: trigger.event!.event_id,
+        actorType: "human",
+        actorId: owner.actorId,
+        body: "Verify final delivery handling",
+      },
+      { fetcher, dnsFetcher },
+    );
+
+    expect(outcome.outcome).toBe("failed");
+    expect(publishAttempts).toBe(1);
+    expect(ackStatuses).toContain("failed");
+    expect(ackStatuses).not.toContain("done");
+    const row = await env.DB.prepare(
+      `SELECT status, final_reply_seq, error_code FROM v14_agent_turn_runs WHERE id = ?`,
+    )
+      .bind(outcome.runId)
+      .first<{ status: string; final_reply_seq: number | null; error_code: string | null }>();
+    expect(row?.status).toBe("failed");
+    expect(row?.final_reply_seq).toBeNull();
+    expect(row?.error_code).toContain("INJECTED_FINAL_PUBLISH_FAILURE");
+
+    denyPublish = false;
+    denyDoneAck = true;
+    finalReplyText = "The done acknowledgement test response.";
+    const ackTrigger = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "@Architect verify rejected done acknowledgement",
+      mentionsJson: JSON.stringify([agentA.id]),
+      idempotencyKey: "done_ack_failure_trigger",
+    });
+    expect(ackTrigger.decision).toBe("ALLOW");
+    const ackOutcome = await executeAgentTurnDirect(
+      injectedEnv,
+      {
+        orgId: org.id,
+        roomId: room.id,
+        employeeId: agentA.id,
+        triggerSeq: ackTrigger.event!.seq,
+        triggerEventId: ackTrigger.event!.event_id,
+        actorType: "human",
+        actorId: owner.actorId,
+        body: "Verify rejected done acknowledgement",
+      },
+      { fetcher, dnsFetcher },
+    );
+    expect(ackOutcome.outcome).toBe("failed");
+    expect(ackStatuses.slice(-2)).toEqual(["done", "failed"]);
+    const ackRow = await env.DB.prepare(
+      `SELECT status, final_reply_seq, error_code FROM v14_agent_turn_runs WHERE id = ?`,
+    )
+      .bind(ackOutcome.runId)
+      .first<{ status: string; final_reply_seq: number | null; error_code: string | null }>();
+    expect(ackRow?.status).toBe("failed");
+    expect(ackRow?.final_reply_seq).not.toBeNull();
+    expect(ackRow?.error_code).toContain("TRIGGER_DONE_ACK_FAILED:INJECTED_DONE_ACK_FAILURE");
+
+    denyDoneAck = false;
+    finalReplyText = "Retry one logical final publish.";
+    postCommitRetryAttempts = 0;
+    throwAfterCommitOnce = true;
+    const retryTrigger = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "@Architect retry final publish after commit timeout",
+      mentionsJson: JSON.stringify([agentA.id]),
+      idempotencyKey: "final_publish_commit_timeout_trigger",
+    });
+    expect(retryTrigger.decision).toBe("ALLOW");
+    const retryStepNames: string[] = [];
+    const workflow = Object.create(AgentTurnWorkflow.prototype) as AgentTurnWorkflow;
+    Object.defineProperty(workflow, "env", { value: injectedEnv, configurable: true });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("dns-query")) {
+        return new Response(
+          JSON.stringify({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] }),
+          { status: 200, headers: { "content-type": "application/dns-json" } },
+        );
+      }
+      return fetcher(input, init);
+    }) as typeof fetch;
+    try {
+      const retryOutcome = await workflow.run(
+        {
+          instanceId: "wf_inst_final_publish_commit_timeout",
+          timestamp: new Date(),
+          payload: {
+            orgId: org.id,
+            roomId: room.id,
+            employeeId: agentA.id,
+            triggerSeq: retryTrigger.event!.seq,
+            triggerEventId: retryTrigger.event!.event_id,
+            actorType: "human",
+            actorId: owner.actorId,
+            body: "Retry final publish after a commit timeout",
+          },
+        } as unknown as WorkflowEvent<never>,
+        {
+          do: async (name: string, fn: () => Promise<unknown>) => {
+            retryStepNames.push(name);
+            if (name === "step-1-final-say") {
+              try {
+                return await fn();
+              } catch {
+                return fn();
+              }
+            }
+            return fn();
+          },
+          waitForEvent: async () => ({ payload: { resolution: "OK", resolvedBy: owner.actorId } }),
+        } as unknown as WorkflowStep,
+      );
+      expect(retryOutcome.outcome).toBe("completed");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    expect(retryStepNames).toContain("step-1-final-say");
+    expect(postCommitRetryAttempts).toBe(2);
+    const history = await baseRoom.history({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: owner.actorId,
+      limit: 100,
+    });
+    expect(
+      history.events.filter(
+        (event) =>
+          event.type === "message.created" &&
+          event.data.body === "Retry one logical final publish.",
+      ),
+    ).toHaveLength(1);
   });
 
   it("enforces UnifiedBudgetService atomic caps concurrently across room_budgets and room_cost_budgets", async () => {
@@ -412,11 +691,21 @@ describe("V14-010, V14-013, V14-014, V14-015: AgentTurnWorkflow, UnifiedBudget, 
       model: "custom-model-unknown",
       explicitEstimatedCents: 5,
     });
-    expect(second.ok).toBe(true);
-    if (second.ok) {
-      expect(second.pricingUnknown).toBe(true);
-      await refundUnifiedBudget(e, org.id, second.reservationId);
-    }
+    expect(second).toMatchObject({
+      ok: false,
+      code: "PRICING_REVIEW_REQUIRED",
+      pricingUnknown: true,
+    });
+    const reviewEvent = await env.DB.prepare(
+      `SELECT money_status, reason_code FROM w7_usage_events
+       WHERE org_id = ? AND event_kind = 'monetary' AND source_kind = 'sandbox' AND source_ref_id = ?`,
+    )
+      .bind(org.id, "sbx_1")
+      .first<{ money_status: string; reason_code: string }>();
+    expect(reviewEvent).toEqual({
+      money_status: "manual_review_required",
+      reason_code: "MODEL_PRICING_UNKNOWN",
+    });
 
     const summary = await getUnifiedRoomBudgetSummary(e, org.id, room.id);
     expect(summary.monthly_budget_cents).toBe(10);
@@ -693,7 +982,7 @@ describe("V14-010, V14-013, V14-014, V14-015: AgentTurnWorkflow, UnifiedBudget, 
         orgId: org.id,
         roomId: room.id,
         employeeId: agentA.id,
-        triggerSeq: 1,
+        triggerSeq: 0,
         triggerEventId: "evt_mod_m2",
         actorType: "human",
         actorId: owner.actorId,
@@ -894,9 +1183,9 @@ describe("V14-010, V14-013, V14-014, V14-015: AgentTurnWorkflow, UnifiedBudget, 
       expect(timeoutRow?.status).toBe("cancelled");
       expect(timeoutRow?.error_code).toBe("DECISION_TIMEOUT");
 
-      // M2-R2: Workflow step retry of step-1-llm (running fn() twice after step-1-reserve memoized)
-      // completes cleanly (NO DUPLICATE_RESERVATION, NEVER wedged in status='running')!
+      // Settlement-step replay after its D1 commit must be idempotent and must not repeat the LLM call.
       wfCall = 1; // direct text response
+      const llmCallsBeforeSettlementReplay = wfCall;
       const retryStepNames: string[] = [];
       const wfRetry = await wfInstance.run(
         {
@@ -916,9 +1205,8 @@ describe("V14-010, V14-013, V14-014, V14-015: AgentTurnWorkflow, UnifiedBudget, 
         {
           do: async (name: string, fn: () => Promise<unknown>) => {
             retryStepNames.push(name);
-            if (name === "step-1-llm") {
-              // Simulate Workflows running attempt 1, suffering an isolate crash/eviction before checkpointing
-              // step-1-llm's return value, and re-executing step-1-llm with memoized step-1-reserve!
+            if (name === "step-1-budget-settle") {
+              // Simulate a committed D1 settlement whose workflow step output was not checkpointed.
               await fn();
               return fn();
             }
@@ -931,6 +1219,8 @@ describe("V14-010, V14-013, V14-014, V14-015: AgentTurnWorkflow, UnifiedBudget, 
       );
       expect(retryStepNames).toContain("step-1-reserve");
       expect(retryStepNames).toContain("step-1-llm");
+      expect(retryStepNames).toContain("step-1-budget-settle");
+      expect(wfCall - llmCallsBeforeSettlementReplay).toBe(1);
       expect(wfRetry.outcome).toBe("completed");
       const retryRow = await env.DB.prepare(`SELECT status FROM v14_agent_turn_runs WHERE id = ?`)
         .bind(wfRetry.runId!)
@@ -1031,7 +1321,7 @@ describe("V14-010, V14-013, V14-014, V14-015: AgentTurnWorkflow, UnifiedBudget, 
       globalThis.fetch = origFetch;
     }
 
-    // H8: Stale reservation (> 10 min old) is automatically reaped + NaN input safely rejected/clamped
+    // H8: Legacy stale reservations remain visible and consume cap until an operator reviews them.
     const staleAt = new Date(Date.now() - 15 * 60_000).toISOString();
     await env.DB.prepare(
       `INSERT INTO room_budgets (org_id, room_id, monthly_budget_cents, approval_threshold_cents, revision, updated_by)
@@ -1058,9 +1348,17 @@ describe("V14-010, V14-013, V14-014, V14-015: AgentTurnWorkflow, UnifiedBudget, 
       model: "gpt-4o-mini",
       explicitEstimatedCents: 6,
     });
-    expect(afterReap.ok).toBe(true);
-    if (afterReap.ok) {
-      await refundUnifiedBudget(e, org.id, afterReap.reservationId);
-    }
+    expect(afterReap).toMatchObject({ ok: false, code: "BUDGET_EXCEEDED" });
+    const preservedLegacy = await env.DB.prepare(
+      `SELECT id, status, reserved_cents FROM w7_budget_reservations_compat
+       WHERE org_id = ? AND id = ?`,
+    )
+      .bind(org.id, "bres_stale_01")
+      .first<{ id: string; status: string; reserved_cents: number }>();
+    expect(preservedLegacy).toEqual({
+      id: "bres_stale_01",
+      status: "reserved",
+      reserved_cents: 9,
+    });
   });
 });

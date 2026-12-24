@@ -4,6 +4,7 @@ import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
 import { registerV9FinopsKmsV2Routes } from "./v9-finops-kms-v2";
+import { makeW7MonetaryEventId, prepareW7MonetaryEventInsert } from "./w7-monetary-ledger";
 import { w2RoomAccess } from "./w2-room-access";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -52,6 +53,7 @@ export interface TaskCostLedgerRow {
   input_tokens: number;
   output_tokens: number;
   created_at: string;
+  idempotency_key: string | null;
 }
 
 export interface CheckAndRecordTaskCostInput {
@@ -61,6 +63,7 @@ export interface CheckAndRecordTaskCostInput {
   employeeId: string;
   provider: string;
   model: string;
+  idempotencyKey: string;
   inputTokens?: number;
   outputTokens?: number;
   actualCents?: number;
@@ -77,24 +80,31 @@ export type CheckAndRecordTaskCostResult =
     }
   | {
       allowed: false;
-      code: "BUDGET_CAP_REACHED";
+      code:
+        | "BUDGET_CAP_REACHED"
+        | "PRICING_REVIEW_REQUIRED"
+        | "IDEMPOTENCY_REQUIRED"
+        | "IDEMPOTENCY_CONFLICT";
       reason: string;
       estimated_cents: number;
       actual_cents: number;
     };
 
-function makeCostId(prefix: "bgt" | "led"): string {
+function makeCostId(prefix: "bgt"): string {
   return `${prefix}_${crypto.randomUUID().replaceAll("-", "")}`;
 }
 
-function jsonErr(c: Ctx, status: 400 | 402 | 403 | 404, code: string, message: string) {
+function jsonErr(c: Ctx, status: 400 | 402 | 403 | 404 | 409, code: string, message: string) {
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
 }
 
-function resolvePriceRate(provider: string, model: string): ModelPriceRate {
+function resolvePriceRate(
+  provider: string,
+  model: string,
+): { rate: ModelPriceRate; pricingUnknown: boolean } {
   const p = provider.trim().toLowerCase();
   if (!p || p === "default") {
-    return MODEL_PRICE_RATES.default!;
+    return { rate: MODEL_PRICE_RATES.default!, pricingUnknown: true };
   }
   let m = model.trim().toLowerCase();
   if (m.startsWith(`${p}/`)) {
@@ -102,7 +112,7 @@ function resolvePriceRate(provider: string, model: string): ModelPriceRate {
   }
   const combined = `${p}/${m}`;
   if (MODEL_PRICE_RATES[combined]) {
-    return MODEL_PRICE_RATES[combined];
+    return { rate: MODEL_PRICE_RATES[combined]!, pricingUnknown: false };
   }
   for (const [key, rate] of Object.entries(MODEL_PRICE_RATES)) {
     if (key === "default") continue;
@@ -111,10 +121,10 @@ function resolvePriceRate(provider: string, model: string): ModelPriceRate {
     const keyProvider = key.slice(0, slashIdx);
     const keyModelPrefix = key.slice(slashIdx + 1);
     if (keyProvider === p && m.startsWith(keyModelPrefix)) {
-      return rate;
+      return { rate, pricingUnknown: false };
     }
   }
-  return MODEL_PRICE_RATES.default!;
+  return { rate: MODEL_PRICE_RATES.default!, pricingUnknown: true };
 }
 
 function normalizeBudgetRow(
@@ -130,13 +140,13 @@ function normalizeBudgetRow(
   };
 }
 
-/** Deterministically estimates task LLM cost in integer cents from provider, model, and token counts. */
-export function estimateTaskCostCents(input: {
+/** Deterministic cost estimate plus an explicit catalog-coverage signal. */
+export function estimateTaskCostDetails(input: {
   provider: string;
   model: string;
   input_tokens: number;
   output_tokens: number;
-}): number {
+}): { costCents: number; pricingUnknown: boolean } {
   const inTokens =
     typeof input.input_tokens === "number" && Number.isFinite(input.input_tokens)
       ? Math.max(0, Math.floor(input.input_tokens))
@@ -146,12 +156,22 @@ export function estimateTaskCostCents(input: {
       ? Math.max(0, Math.floor(input.output_tokens))
       : 0;
   if (inTokens === 0 && outTokens === 0) {
-    return 0;
+    return { costCents: 0, pricingUnknown: false };
   }
-  const rate = resolvePriceRate(input.provider, input.model);
+  const { rate, pricingUnknown } = resolvePriceRate(input.provider, input.model);
   const rawCents =
     (inTokens * rate.inputPer1MCents + outTokens * rate.outputPer1MCents) / 1_000_000;
-  return Math.max(1, Math.ceil(rawCents));
+  return { costCents: Math.max(1, Math.ceil(rawCents)), pricingUnknown };
+}
+
+/** Deterministically estimates task LLM cost in integer cents from provider, model, and token counts. */
+export function estimateTaskCostCents(input: {
+  provider: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+}): number {
+  return estimateTaskCostDetails(input).costCents;
 }
 
 function evaluateBudgetBreachReason(
@@ -176,6 +196,87 @@ function evaluateBudgetBreachReason(
   return null;
 }
 
+async function resolveTaskCostReplay(
+  env: Env,
+  input: CheckAndRecordTaskCostInput,
+  idempotencyKey: string,
+  estimatedCents: number,
+  actualCents: number,
+  inputTokens: number,
+  outputTokens: number,
+): Promise<CheckAndRecordTaskCostResult | null> {
+  const existing = await env.DB.prepare(
+    `SELECT * FROM w7_task_cost_ledger_compat WHERE org_id = ? AND idempotency_key = ? LIMIT 1`,
+  )
+    .bind(input.orgId, idempotencyKey)
+    .first<TaskCostLedgerRow>();
+  if (existing) {
+    const sameCharge =
+      existing.room_id === input.roomId &&
+      existing.task_id === (input.taskId ?? null) &&
+      existing.employee_id === input.employeeId &&
+      existing.provider === (input.provider.trim() || "default") &&
+      existing.model === (input.model.trim() || "default") &&
+      existing.estimated_cents === estimatedCents &&
+      existing.actual_cents === actualCents &&
+      existing.input_tokens === inputTokens &&
+      existing.output_tokens === outputTokens;
+    return sameCharge
+      ? {
+          allowed: true,
+          estimated_cents: existing.estimated_cents,
+          actual_cents: existing.actual_cents,
+          ledger_entry: existing,
+        }
+      : {
+          allowed: false,
+          code: "IDEMPOTENCY_CONFLICT",
+          reason: "Idempotency key is already bound to a different task-cost charge.",
+          estimated_cents: estimatedCents,
+          actual_cents: actualCents,
+        };
+  }
+
+  const existingEvent = await env.DB.prepare(
+    `SELECT money_status, room_id, employee_id, task_id, provider, model
+     FROM w7_usage_events
+     WHERE org_id = ? AND event_kind = 'monetary' AND source_kind = 'task_cost'
+       AND source_ref_id = ? LIMIT 1`,
+  )
+    .bind(input.orgId, idempotencyKey)
+    .first<{
+      money_status: string;
+      room_id: string;
+      employee_id: string;
+      task_id: string | null;
+      provider: string;
+      model: string;
+    }>();
+  if (!existingEvent) return null;
+  const sameIdentity =
+    existingEvent.room_id === input.roomId &&
+    existingEvent.employee_id === input.employeeId &&
+    existingEvent.task_id === (input.taskId ?? null) &&
+    existingEvent.provider === (input.provider.trim() || "default") &&
+    existingEvent.model === (input.model.trim() || "default");
+  if (sameIdentity && existingEvent.money_status === "manual_review_required") {
+    return {
+      allowed: false,
+      code: "PRICING_REVIEW_REQUIRED",
+      reason: "Verified model pricing is required; operator review is required before charging.",
+      estimated_cents: estimatedCents,
+      actual_cents: 0,
+    };
+  }
+  return {
+    allowed: false,
+    code: "IDEMPOTENCY_CONFLICT",
+    reason: "Idempotency key is already bound to another monetary event.",
+    estimated_cents: estimatedCents,
+    actual_cents: actualCents,
+  };
+}
+
 /**
  * Atomically verifies per-task, daily, and monthly cost limits (with UTC day/month rollover)
  * for both employee-specific and wildcard room budgets, updates accumulators, and logs ledger entry.
@@ -188,15 +289,27 @@ export async function checkAndRecordTaskCost(
   const nowIso = new Date(nowMs).toISOString();
   const monthKey = nowIso.slice(0, 7);
   const dayKey = nowIso.slice(0, 10);
+  const idempotencyKey =
+    typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : "";
+  if (!idempotencyKey || idempotencyKey.length > 512) {
+    return {
+      allowed: false,
+      code: "IDEMPOTENCY_REQUIRED",
+      reason: "A stable caller-supplied idempotency key is required for every W2 charge.",
+      estimated_cents: 0,
+      actual_cents: 0,
+    };
+  }
 
   const inputTokens = Math.max(0, Math.floor(input.inputTokens ?? 0));
   const outputTokens = Math.max(0, Math.floor(input.outputTokens ?? 0));
-  const estimatedCents = estimateTaskCostCents({
+  const estimate = estimateTaskCostDetails({
     provider: input.provider,
     model: input.model,
     input_tokens: inputTokens,
     output_tokens: outputTokens,
   });
+  const estimatedCents = estimate.costCents;
   const hasProvidedActual =
     input.actualCents !== undefined &&
     Number.isSafeInteger(input.actualCents) &&
@@ -207,11 +320,59 @@ export async function checkAndRecordTaskCost(
       ? input.actualCents!
       : estimatedCents;
 
+  const replay = await resolveTaskCostReplay(
+    env,
+    input,
+    idempotencyKey,
+    estimatedCents,
+    actualCents,
+    inputTokens,
+    outputTokens,
+  );
+  if (replay) return replay;
+
+  if (estimate.pricingUnknown) {
+    const review = prepareW7MonetaryEventInsert(
+      env.DB,
+      {
+        orgId: input.orgId,
+        sourceKind: "task_cost",
+        sourceRefId: idempotencyKey,
+        periodYm: monthKey,
+        createdAt: nowIso,
+        roomId: input.roomId,
+        employeeId: input.employeeId,
+        taskId: input.taskId,
+        provider: input.provider.trim() || "default",
+        model: input.model.trim() || "default",
+        moneyStatus: "manual_review_required",
+        estimatedCents,
+        reservedCents: 0,
+        pricingUnknown: true,
+        reasonCode: "MODEL_PRICING_UNKNOWN",
+      },
+      `EXISTS (
+         SELECT 1 FROM rooms r JOIN organizations o ON o.id = r.org_id
+         WHERE r.org_id = ? AND r.id = ? AND r.status = 'active' AND o.status = 'active'
+       )`,
+      [input.orgId, input.roomId],
+      true,
+    );
+    await review.statement.run();
+    return {
+      allowed: false,
+      code: "PRICING_REVIEW_REQUIRED",
+      reason: "Verified model pricing is required; operator review is required before charging.",
+      estimated_cents: estimatedCents,
+      actual_cents: 0,
+    };
+  }
+
   const targetKeys = input.employeeId === "*" ? ["*"] : [input.employeeId, "*"];
   const placeholders = targetKeys.map(() => "?").join(", ");
 
   const entry: TaskCostLedgerRow = {
-    id: makeCostId("led"),
+    id: makeW7MonetaryEventId(input.orgId, "task_cost", idempotencyKey),
     org_id: input.orgId,
     room_id: input.roomId,
     task_id: input.taskId ?? null,
@@ -223,7 +384,38 @@ export async function checkAndRecordTaskCost(
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     created_at: nowIso,
+    idempotency_key: idempotencyKey,
   };
+  const canonicalInsert = prepareW7MonetaryEventInsert(
+    env.DB,
+    {
+      orgId: input.orgId,
+      sourceKind: "task_cost",
+      sourceRefId: idempotencyKey,
+      periodYm: monthKey,
+      createdAt: nowIso,
+      roomId: input.roomId,
+      employeeId: input.employeeId,
+      taskId: input.taskId,
+      provider: entry.provider,
+      model: entry.model,
+      moneyStatus: "settled",
+      estimatedCents,
+      reservedCents: 0,
+      requestedCents: actualCents,
+      acceptedCents: actualCents,
+      overageCents: 0,
+      promptTokens: inputTokens,
+      completionTokens: outputTokens,
+      pricingUnknown: false,
+      moneyUpdatedAt: nowIso,
+    },
+    `EXISTS (
+       SELECT 1 FROM task_cost_ledger
+       WHERE org_id = ? AND idempotency_key = ?
+     )`,
+    [input.orgId, idempotencyKey],
+  );
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const existing = await env.DB.prepare(
@@ -238,9 +430,9 @@ export async function checkAndRecordTaskCost(
       const insertLedgerStmt = env.DB.prepare(
         `INSERT INTO task_cost_ledger (
            id, org_id, room_id, task_id, employee_id, provider, model,
-           estimated_cents, actual_cents, input_tokens, output_tokens, created_at
+           estimated_cents, actual_cents, input_tokens, output_tokens, created_at, idempotency_key
          )
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
          WHERE EXISTS (
            SELECT 1 FROM room_cost_budgets b0
            WHERE b0.org_id = ? AND b0.room_id = ? AND b0.employee_id IN (${placeholders})
@@ -269,6 +461,7 @@ export async function checkAndRecordTaskCost(
         entry.input_tokens,
         entry.output_tokens,
         entry.created_at,
+        entry.idempotency_key,
         input.orgId,
         input.roomId,
         ...targetKeys,
@@ -324,13 +517,41 @@ export async function checkAndRecordTaskCost(
         actualCents,
       );
 
-      const [insertRes, updateRes] = await env.DB.batch([insertLedgerStmt, updateBudgetsStmt]);
+      let batchResults;
+      try {
+        batchResults = await env.DB.batch([
+          insertLedgerStmt,
+          updateBudgetsStmt,
+          canonicalInsert.statement,
+        ]);
+      } catch (error) {
+        const replayAfterConflict = await resolveTaskCostReplay(
+          env,
+          input,
+          idempotencyKey,
+          estimatedCents,
+          actualCents,
+          inputTokens,
+          outputTokens,
+        );
+        if (replayAfterConflict) return replayAfterConflict;
+        throw error;
+      }
+      const [insertRes, updateRes, canonicalResult] = batchResults;
 
       if ((updateRes?.meta.changes ?? 0) === 0) {
         if ((insertRes?.meta.changes ?? 0) > 0) {
-          await env.DB.prepare(`DELETE FROM task_cost_ledger WHERE id = ? AND org_id = ?`)
-            .bind(entry.id, entry.org_id)
-            .run();
+          await env.DB.batch([
+            env.DB.prepare(
+              `DELETE FROM w7_usage_events
+               WHERE org_id = ? AND event_kind = 'monetary' AND source_kind = 'task_cost'
+                 AND source_ref_id = ? AND money_status = 'settled'`,
+            ).bind(entry.org_id, idempotencyKey),
+            env.DB.prepare(`DELETE FROM task_cost_ledger WHERE id = ? AND org_id = ?`).bind(
+              entry.id,
+              entry.org_id,
+            ),
+          ]);
         }
         let reason = evaluateBudgetBreachReason(budgets, actualCents, dayKey, monthKey);
         if (!reason) {
@@ -357,6 +578,10 @@ export async function checkAndRecordTaskCost(
         };
       }
 
+      if (!canonicalResult?.meta.changes) {
+        throw new Error("W7_CANONICAL_TASK_COST_WRITE_FAILED");
+      }
+
       return {
         allowed: true,
         estimated_cents: estimatedCents,
@@ -365,37 +590,60 @@ export async function checkAndRecordTaskCost(
       };
     }
 
-    const insertedNoBudget = await env.DB.prepare(
+    const insertNoBudgetStmt = env.DB.prepare(
       `INSERT INTO task_cost_ledger (
          id, org_id, room_id, task_id, employee_id, provider, model,
-         estimated_cents, actual_cents, input_tokens, output_tokens, created_at
+         estimated_cents, actual_cents, input_tokens, output_tokens, created_at, idempotency_key
        )
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
        WHERE NOT EXISTS (
          SELECT 1 FROM room_cost_budgets b
          WHERE b.org_id = ? AND b.room_id = ? AND b.employee_id IN (${placeholders})
        )`,
-    )
-      .bind(
-        entry.id,
-        entry.org_id,
-        entry.room_id,
-        entry.task_id,
-        entry.employee_id,
-        entry.provider,
-        entry.model,
-        entry.estimated_cents,
-        entry.actual_cents,
-        entry.input_tokens,
-        entry.output_tokens,
-        entry.created_at,
-        input.orgId,
-        input.roomId,
-        ...targetKeys,
-      )
-      .run();
+    ).bind(
+      entry.id,
+      entry.org_id,
+      entry.room_id,
+      entry.task_id,
+      entry.employee_id,
+      entry.provider,
+      entry.model,
+      entry.estimated_cents,
+      entry.actual_cents,
+      entry.input_tokens,
+      entry.output_tokens,
+      entry.created_at,
+      entry.idempotency_key,
+      input.orgId,
+      input.roomId,
+      ...targetKeys,
+    );
 
+    let noBudgetResults;
+    try {
+      noBudgetResults = await env.DB.batch([insertNoBudgetStmt, canonicalInsert.statement]);
+    } catch (error) {
+      const replayAfterConflict = await resolveTaskCostReplay(
+        env,
+        input,
+        idempotencyKey,
+        estimatedCents,
+        actualCents,
+        inputTokens,
+        outputTokens,
+      );
+      if (replayAfterConflict) return replayAfterConflict;
+      throw error;
+    }
+    const [insertedNoBudget, canonicalResult] = noBudgetResults;
+
+    if (!insertedNoBudget || !canonicalResult) {
+      throw new Error("W2_COST_BATCH_RESULT_MISSING");
+    }
     if ((insertedNoBudget.meta.changes ?? 0) > 0) {
+      if (!canonicalResult.meta.changes) {
+        throw new Error("W7_CANONICAL_TASK_COST_WRITE_FAILED");
+      }
       return {
         allowed: true,
         estimated_cents: estimatedCents,
@@ -450,12 +698,13 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
       return jsonErr(c, 400, "INVALID_INPUT", "Invalid cost estimate input.");
     }
 
-    const estimatedCents = estimateTaskCostCents({
+    const estimate = estimateTaskCostDetails({
       provider,
       model,
       input_tokens: inputTokens,
       output_tokens: outputTokens,
     });
+    const estimatedCents = estimate.costCents;
 
     const nowIso = new Date().toISOString();
     const monthKey = nowIso.slice(0, 7);
@@ -471,12 +720,15 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
       .all<CostBudgetRow>();
 
     const budgets = results ?? [];
-    const breach = evaluateBudgetBreachReason(budgets, estimatedCents, dayKey, monthKey);
+    const breach = estimate.pricingUnknown
+      ? "PRICING_REVIEW_REQUIRED"
+      : evaluateBudgetBreachReason(budgets, estimatedCents, dayKey, monthKey);
 
     return c.json({
       estimated_cents: estimatedCents,
       allowed: breach === null,
       reason: breach ?? "ALLOWED",
+      pricing_unknown: estimate.pricingUnknown,
     });
   });
 
@@ -583,6 +835,8 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
     const body = await readJsonObj(c);
     const provider = typeof body?.provider === "string" ? body.provider.trim() : "";
     const model = typeof body?.model === "string" ? body.model.trim() : "";
+    const idempotencyKey =
+      typeof body?.idempotency_key === "string" ? body.idempotency_key.trim() : "";
     const taskId = body?.task_id ?? null;
     const inputTokens = body?.input_tokens ?? 0;
     const outputTokens = body?.output_tokens ?? 0;
@@ -593,6 +847,15 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
           ? actor.actorId
           : "*"
         : body.employee_id;
+
+    if (!idempotencyKey || idempotencyKey.length > 512) {
+      return jsonErr(
+        c,
+        400,
+        "IDEMPOTENCY_REQUIRED",
+        "A stable idempotency_key is required for every cost charge.",
+      );
+    }
 
     if (
       !provider ||
@@ -642,6 +905,7 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
       orgId: actor.orgId,
       roomId: actor.roomId,
       taskId,
+      idempotencyKey,
       employeeId,
       provider,
       model,
@@ -652,7 +916,14 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
     });
 
     if (!result.allowed) {
-      return jsonErr(c, 402, result.code, `Budget cap reached: ${result.reason}`);
+      const status = result.code === "IDEMPOTENCY_CONFLICT" ? 409 : 402;
+      const message =
+        result.code === "PRICING_REVIEW_REQUIRED"
+          ? result.reason
+          : result.code === "IDEMPOTENCY_CONFLICT"
+            ? result.reason
+            : `Budget cap reached: ${result.reason}`;
+      return jsonErr(c, status, result.code, message);
     }
 
     return c.json(
@@ -676,7 +947,7 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
                 COALESCE(SUM(actual_cents), 0) AS total_actual_cents,
                 COALESCE(SUM(input_tokens), 0) AS total_input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS total_output_tokens
-         FROM task_cost_ledger
+         FROM w7_task_cost_ledger_compat
          WHERE org_id = ? AND room_id = ?`,
       )
         .bind(actor.orgId, actor.roomId)
@@ -688,7 +959,7 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
                 COALESCE(SUM(actual_cents), 0) AS actual_cents,
                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens
-         FROM task_cost_ledger
+         FROM w7_task_cost_ledger_compat
          WHERE org_id = ? AND room_id = ?
          GROUP BY task_id
          ORDER BY actual_cents DESC`,
@@ -703,7 +974,7 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
                 COALESCE(SUM(actual_cents), 0) AS actual_cents,
                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens
-         FROM task_cost_ledger
+         FROM w7_task_cost_ledger_compat
          WHERE org_id = ? AND room_id = ?
          GROUP BY provider, model
          ORDER BY actual_cents DESC`,
@@ -711,7 +982,7 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
         .bind(actor.orgId, actor.roomId)
         .all(),
       c.env.DB.prepare(
-        `SELECT * FROM task_cost_ledger
+        `SELECT * FROM w7_task_cost_ledger_compat
          WHERE org_id = ? AND room_id = ?
          ORDER BY created_at DESC
          LIMIT 100`,

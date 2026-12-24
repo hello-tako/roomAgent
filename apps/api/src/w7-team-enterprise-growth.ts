@@ -201,7 +201,7 @@ function adminDenied(): Response {
 
 function scimError(
   c: Ctx,
-  status: 400 | 401 | 403 | 404 | 409 | 502,
+  status: 400 | 401 | 403 | 404 | 409 | 502 | 503,
   detail: string,
   scimType?: string,
 ): Response {
@@ -214,6 +214,689 @@ function scimError(
     },
     status,
   );
+}
+
+type ScimRecoveryKind = "create" | "update" | "delete";
+type ScimRecoveryStatus = "pending" | "completed" | "recovery_required" | "failed";
+
+type ScimRecoveryIntent =
+  | {
+      version: 1;
+      kind: "create";
+      userName: string;
+      displayName: string;
+      externalId: string | null;
+      active: boolean;
+      actorId: string;
+      tokenId: string;
+      timestamp: string;
+    }
+  | {
+      version: 1;
+      kind: "update";
+      finalStatus: "active" | "suspended";
+      finalDisplayName: string;
+      finalUserName: string;
+      finalExternalId: string | null;
+      writeProfile: boolean;
+      updateDisplayName: boolean;
+      nextActive: boolean | null;
+      restoreRole: "owner" | "admin" | "member" | "viewer";
+      actorId: string | null;
+      tokenId: string;
+      timestamp: string;
+    }
+  | {
+      version: 1;
+      kind: "delete";
+      actorId: string | null;
+      tokenId: string;
+      timestamp: string;
+    };
+
+type ScimRecoveryBeginResult =
+  | { state: "claimed"; claimToken: string }
+  | { state: "completed" | "busy" | "recovery_required" | "failed" | "conflict" };
+
+const SCIM_RECOVERY_LEASE_MS = 15 * 60 * 1000;
+
+function canonicalScimPayload(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalScimPayload(item)).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([left], [right]) =>
+      left.localeCompare(right),
+    );
+    return `{${entries
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalScimPayload(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+async function scimRecoveryIntentHash(intent: ScimRecoveryIntent): Promise<string> {
+  const { timestamp: _timestamp, ...stableIntent } = intent;
+  return sha256Hex(canonicalScimPayload(stableIntent));
+}
+
+async function scimRecoveryOperationId(
+  orgId: string,
+  operation: ScimRecoveryKind,
+  userId: string,
+  body: unknown,
+  idempotencyKey?: string,
+): Promise<string> {
+  const stableRequestKey = idempotencyKey?.trim();
+  const requestIdentity = stableRequestKey
+    ? `key:${stableRequestKey}`
+    : `body:${canonicalScimPayload(body)}`;
+  const digest = await sha256Hex(
+    `${orgId}\u001f${operation}\u001f${userId}\u001f${requestIdentity}`,
+  );
+  return `scimop_${digest}`;
+}
+
+async function recordScimActionAudit(
+  env: Env,
+  input: {
+    operationId: string;
+    orgId: string;
+    userId: string;
+    actorId: string;
+    operation: ScimRecoveryKind;
+    metadata?: Record<string, unknown>;
+  },
+): Promise<void> {
+  try {
+    await recordSensitiveAuditIfEnabled(env, {
+      orgId: input.orgId,
+      actorType: "system",
+      actorId: input.actorId,
+      category: "role.change",
+      action: `w7.scim.user.${input.operation}`,
+      targetType: "user",
+      targetId: input.userId,
+      metadata: input.metadata,
+      idempotencyKey: `scim:${input.operationId}:action`,
+    });
+  } catch {
+    throw new Error("SCIM_AUDIT_WRITE_FAILED");
+  }
+}
+
+async function beginScimRecoveryOperation(
+  env: Env,
+  input: {
+    operationId: string;
+    orgId: string;
+    userId: string;
+    operation: ScimRecoveryKind;
+    intent: ScimRecoveryIntent;
+  },
+): Promise<ScimRecoveryBeginResult> {
+  const nowIso = new Date().toISOString();
+  const leaseExpiresAt = new Date(Date.now() + SCIM_RECOVERY_LEASE_MS).toISOString();
+  const claimToken = randomHex(24);
+  const intentJson = canonicalScimPayload(input.intent);
+  const intentHash = await scimRecoveryIntentHash(input.intent);
+  await env.DB.prepare(
+    `INSERT INTO w7_scim_recovery_operations (
+       operation_id, org_id, user_id, operation, phase, status, last_error,
+       created_at, updated_at, intent_json, intent_hash, claim_token, claim_expires_at
+     ) VALUES (?, ?, ?, ?, 'intent', 'pending', NULL, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(operation_id) DO NOTHING`,
+  )
+    .bind(
+      input.operationId,
+      input.orgId,
+      input.userId,
+      input.operation,
+      nowIso,
+      nowIso,
+      intentJson,
+      intentHash,
+      claimToken,
+      leaseExpiresAt,
+    )
+    .run();
+
+  const row = await env.DB.prepare(
+    `SELECT status, intent_hash, claim_token, claim_expires_at
+     FROM w7_scim_recovery_operations WHERE operation_id = ? AND org_id = ? LIMIT 1`,
+  )
+    .bind(input.operationId, input.orgId)
+    .first<{
+      status: ScimRecoveryStatus;
+      intent_hash: string | null;
+      claim_token: string | null;
+      claim_expires_at: string | null;
+    }>();
+  if (!row) return { state: "conflict" };
+  if (row.intent_hash && row.intent_hash !== intentHash) return { state: "conflict" };
+  if (row.claim_token === claimToken) return { state: "claimed", claimToken };
+  if (row.status === "completed") return { state: "completed" };
+  if (row.status === "failed") return { state: "failed" };
+  if (row.claim_expires_at && row.claim_expires_at > nowIso) return { state: "busy" };
+  return { state: "recovery_required" };
+}
+
+async function advanceScimRecoveryOperation(
+  env: Env,
+  operationId: string,
+  claimToken: string,
+  phase: string,
+  status: ScimRecoveryStatus = "pending",
+  errorCode: string | null = null,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const leaseExpiresAt = new Date(Date.now() + SCIM_RECOVERY_LEASE_MS).toISOString();
+  const terminal = status === "completed" || status === "failed";
+  const res = await env.DB.prepare(
+    `UPDATE w7_scim_recovery_operations
+     SET phase = ?, status = ?, last_error = ?, updated_at = ?,
+         intent_json = CASE WHEN ? = 1 THEN NULL ELSE intent_json END,
+         claim_token = CASE WHEN ? = 1 THEN NULL ELSE claim_token END,
+         claim_expires_at = CASE WHEN ? = 1 THEN NULL ELSE ? END
+     WHERE operation_id = ? AND claim_token = ?`,
+  )
+    .bind(
+      phase,
+      status,
+      errorCode,
+      nowIso,
+      terminal ? 1 : 0,
+      status === "pending" ? 0 : 1,
+      status === "pending" ? 0 : 1,
+      leaseExpiresAt,
+      operationId,
+      claimToken,
+    )
+    .run();
+  if ((res.meta.changes ?? 0) !== 1) throw new Error("SCIM_RECOVERY_CLAIM_LOST");
+}
+
+function parseScimRecoveryIntent(
+  raw: string,
+  operation: ScimRecoveryKind,
+): ScimRecoveryIntent | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const intent = value as Record<string, unknown>;
+  if (intent.version !== 1 || intent.kind !== operation) return null;
+  if (
+    typeof intent.timestamp !== "string" ||
+    Number.isNaN(Date.parse(intent.timestamp)) ||
+    typeof intent.tokenId !== "string" ||
+    !intent.tokenId
+  ) {
+    return null;
+  }
+  if (intent.actorId !== null && typeof intent.actorId !== "string") return null;
+
+  if (operation === "create") {
+    if (
+      typeof intent.userName !== "string" ||
+      typeof intent.displayName !== "string" ||
+      (intent.externalId !== null && typeof intent.externalId !== "string") ||
+      typeof intent.active !== "boolean" ||
+      typeof intent.actorId !== "string"
+    ) {
+      return null;
+    }
+    return intent as ScimRecoveryIntent;
+  }
+  if (operation === "update") {
+    if (
+      (intent.finalStatus !== "active" && intent.finalStatus !== "suspended") ||
+      typeof intent.finalDisplayName !== "string" ||
+      typeof intent.finalUserName !== "string" ||
+      (intent.finalExternalId !== null && typeof intent.finalExternalId !== "string") ||
+      typeof intent.writeProfile !== "boolean" ||
+      typeof intent.updateDisplayName !== "boolean" ||
+      (intent.nextActive !== null && typeof intent.nextActive !== "boolean") ||
+      !["owner", "admin", "member", "viewer"].includes(String(intent.restoreRole))
+    ) {
+      return null;
+    }
+    return intent as ScimRecoveryIntent;
+  }
+  return intent as ScimRecoveryIntent;
+}
+
+async function executeScimRecoveryIntent(
+  env: Env,
+  input: {
+    operationId: string;
+    orgId: string;
+    userId: string;
+    operation: ScimRecoveryKind;
+    claimToken: string;
+    intent: ScimRecoveryIntent;
+  },
+): Promise<{ state: "completed" } | { state: "failed"; code: string }> {
+  if (input.intent.kind !== input.operation) throw new Error("SCIM_INTENT_KIND_MISMATCH");
+  const orgRow = await env.DB.prepare(
+    `SELECT created_by_user_id FROM organizations WHERE id = ? AND status = 'active' LIMIT 1`,
+  )
+    .bind(input.orgId)
+    .first<{ created_by_user_id: string }>();
+  if (!orgRow) throw new Error("SCIM_ORGANIZATION_UNAVAILABLE");
+  if (!input.intent.actorId || input.intent.actorId !== orgRow.created_by_user_id) {
+    throw new Error("SCIM_PRIMARY_OWNER_CHANGED");
+  }
+
+  const orgStub = env.ORGANIZATION.getByName(`org:${input.orgId}`);
+  const advance = (
+    phase: string,
+    status: ScimRecoveryStatus = "pending",
+    errorCode: string | null = null,
+  ) =>
+    advanceScimRecoveryOperation(
+      env,
+      input.operationId,
+      input.claimToken,
+      phase,
+      status,
+      errorCode,
+    );
+  const nowIso = input.intent.timestamp;
+  await advance("reconcile_started");
+
+  if (input.intent.kind === "create") {
+    const [existingIdentity, existingMembership, existingProfiles] = await Promise.all([
+      env.DB.prepare(`SELECT id FROM human_users WHERE id = ? LIMIT 1`)
+        .bind(input.userId)
+        .first<{ id: string }>(),
+      env.DB.prepare(
+        `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+      )
+        .bind(input.orgId, input.userId)
+        .first<{ status: string }>(),
+      orgStub.listScimProfiles(input.orgId),
+    ]);
+    const existingProfile = existingProfiles.some((profile) => profile.userId === input.userId);
+    const profile = await orgStub.upsertScimProfile({
+      orgId: input.orgId,
+      userId: input.userId,
+      userName: input.intent.userName,
+      externalId: input.intent.externalId,
+    });
+    if (!profile.ok) throw new Error("SCIM_USER_NAME_CONFLICT");
+    await advance("profile_written");
+
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO human_users (id, display_name, created_at) VALUES (?, ?, ?)`,
+    )
+      .bind(input.userId, input.intent.displayName, nowIso)
+      .run();
+    await advance("local_identity_written");
+
+    const membershipWrite = input.intent.active
+      ? await env.DB.prepare(
+          `INSERT INTO organization_human_memberships (
+             id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at
+           )
+           SELECT ?, ?, ?, 'member', 'active', ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM organization_human_memberships
+                         WHERE org_id = ? AND user_id = ? AND status = 'active')
+              OR (SELECT COUNT(*) FROM organization_human_memberships
+                  WHERE org_id = ? AND status = 'active') <
+                 COALESCE((SELECT seat_quantity FROM billing_subscriptions
+                           WHERE org_id = ? AND entitlement_status = 'active'
+                           ORDER BY updated_at DESC LIMIT 1), 1)
+           ON CONFLICT(org_id, user_id) DO UPDATE SET
+             role = 'member', status = 'active', updated_at = excluded.updated_at`,
+        )
+          .bind(
+            makeId("hmem"),
+            input.orgId,
+            input.userId,
+            orgRow.created_by_user_id,
+            nowIso,
+            nowIso,
+            input.orgId,
+            input.userId,
+            input.orgId,
+            input.orgId,
+          )
+          .run()
+      : await env.DB.prepare(
+          `INSERT OR IGNORE INTO organization_human_memberships (
+             id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at
+           ) VALUES (?, ?, ?, 'member', 'suspended', ?, ?, ?)`,
+        )
+          .bind(
+            makeId("hmem"),
+            input.orgId,
+            input.userId,
+            orgRow.created_by_user_id,
+            nowIso,
+            nowIso,
+          )
+          .run();
+    if (input.intent.active && (membershipWrite.meta.changes ?? 0) !== 1) {
+      if (!existingIdentity && !existingMembership && !existingProfile) {
+        try {
+          await orgStub.deleteScimProfile(input.orgId, input.userId);
+          await env.DB.prepare(
+            `DELETE FROM human_users WHERE id = ?
+             AND NOT EXISTS (SELECT 1 FROM organization_human_memberships WHERE user_id = ?)`,
+          )
+            .bind(input.userId, input.userId)
+            .run();
+          await advance("seat_limit_compensated");
+        } catch {
+          throw new Error("SCIM_COMPENSATION_REQUIRED");
+        }
+      }
+      throw new Error("SCIM_SEAT_LIMIT_CHANGED");
+    }
+    await advance("membership_written");
+
+    await env.DB.prepare(
+      `INSERT INTO w7_org_role_bindings (
+         id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
+       ) VALUES (?, ?, ?, 'member', '[]', ?, ?, ?, ?)
+       ON CONFLICT(org_id, user_id) DO UPDATE SET
+         role = 'member', room_scope_json = '[]', granted_by = excluded.granted_by,
+         status = excluded.status, updated_at = excluded.updated_at`,
+    )
+      .bind(
+        makeId("w7rb"),
+        input.orgId,
+        input.userId,
+        input.intent.tokenId,
+        input.intent.active ? "active" : "revoked",
+        nowIso,
+        nowIso,
+      )
+      .run();
+    await advance("role_binding_written");
+
+    if (input.intent.active) {
+      await advance("organization_membership_write_intent");
+      let decision: { decision: "ALLOW" | "DENY"; reason: string };
+      try {
+        decision = await orgStub.upsertHumanMember({
+          orgId: input.orgId,
+          actorType: "human",
+          actorId: orgRow.created_by_user_id,
+          targetUserId: input.userId,
+          role: "member",
+        });
+      } catch {
+        try {
+          await orgStub.removeHumanMember({
+            orgId: input.orgId,
+            actorType: "human",
+            actorId: orgRow.created_by_user_id,
+            targetUserId: input.userId,
+          });
+          await orgStub.deleteScimProfile(input.orgId, input.userId);
+          await env.DB.batch([
+            env.DB.prepare(
+              `DELETE FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ?`,
+            ).bind(input.orgId, input.userId),
+            env.DB.prepare(
+              `DELETE FROM organization_human_memberships WHERE org_id = ? AND user_id = ?`,
+            ).bind(input.orgId, input.userId),
+            env.DB.prepare(`DELETE FROM human_users WHERE id = ?`).bind(input.userId),
+          ]);
+          return { state: "failed", code: "ORG_AUTHORITY_UNAVAILABLE_COMPENSATED" };
+        } catch {
+          throw new Error("SCIM_COMPENSATION_REQUIRED");
+        }
+      }
+      if (decision.decision !== "ALLOW") {
+        try {
+          await orgStub.removeHumanMember({
+            orgId: input.orgId,
+            actorType: "human",
+            actorId: orgRow.created_by_user_id,
+            targetUserId: input.userId,
+          });
+          await orgStub.deleteScimProfile(input.orgId, input.userId);
+          await env.DB.batch([
+            env.DB.prepare(
+              `DELETE FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ?`,
+            ).bind(input.orgId, input.userId),
+            env.DB.prepare(
+              `DELETE FROM organization_human_memberships WHERE org_id = ? AND user_id = ?`,
+            ).bind(input.orgId, input.userId),
+            env.DB.prepare(`DELETE FROM human_users WHERE id = ?`).bind(input.userId),
+          ]);
+          return { state: "failed", code: "ORG_AUTHORITY_REJECTED_COMPENSATED" };
+        } catch {
+          throw new Error("SCIM_COMPENSATION_REQUIRED");
+        }
+      }
+      await advance("organization_membership_written");
+    } else {
+      await advance("organization_membership_not_required");
+    }
+    await recordScimActionAudit(env, {
+      operationId: input.operationId,
+      orgId: input.orgId,
+      userId: input.userId,
+      actorId: input.intent.tokenId,
+      operation: input.operation,
+      metadata: { active: input.intent.active },
+    });
+    return { state: "completed" };
+  }
+
+  if (input.intent.kind === "update") {
+    const existing = await env.DB.prepare(
+      `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+    )
+      .bind(input.orgId, input.userId)
+      .first<{ status: string }>();
+    if (!existing || existing.status === "removed") throw new Error("SCIM_TARGET_UNAVAILABLE");
+
+    if (input.intent.nextActive === true && existing.status !== "active") {
+      // Atomically reserve an available seat before asking Organization DO to reactivate access.
+      const reservation = await env.DB.prepare(
+        `UPDATE organization_human_memberships SET status = 'active', updated_at = ?
+         WHERE org_id = ? AND user_id = ? AND status NOT IN ('active', 'removed')
+           AND (SELECT COUNT(*) FROM organization_human_memberships
+                WHERE org_id = ? AND status = 'active') <
+               COALESCE((SELECT seat_quantity FROM billing_subscriptions
+                         WHERE org_id = ? AND entitlement_status = 'active'
+                         ORDER BY updated_at DESC LIMIT 1), 1)`,
+      )
+        .bind(nowIso, input.orgId, input.userId, input.orgId, input.orgId)
+        .run();
+      if ((reservation.meta.changes ?? 0) !== 1) {
+        const current = await env.DB.prepare(
+          `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+        )
+          .bind(input.orgId, input.userId)
+          .first<{ status: string }>();
+        if (!current || current.status === "removed") throw new Error("SCIM_TARGET_UNAVAILABLE");
+        if (current.status !== "active") throw new Error("SCIM_SEAT_LIMIT_CHANGED");
+      } else {
+        await advance("seat_reserved");
+      }
+    }
+
+    if (input.intent.writeProfile) {
+      await advance("profile_write_intent");
+      const profile = await orgStub.upsertScimProfile({
+        orgId: input.orgId,
+        userId: input.userId,
+        userName: input.intent.finalUserName,
+        externalId: input.intent.finalExternalId,
+      });
+      if (!profile.ok) throw new Error("SCIM_USER_NAME_CONFLICT");
+      await advance("profile_written");
+    }
+
+    if (input.intent.nextActive === false) {
+      await advance("organization_remove_intent");
+      const decision = await orgStub.removeHumanMember({
+        orgId: input.orgId,
+        actorType: "human",
+        actorId: orgRow.created_by_user_id,
+        targetUserId: input.userId,
+      });
+      if (decision.decision !== "ALLOW") throw new Error("ORG_AUTHORITY_REJECTED");
+      await advance("organization_member_removed");
+    } else if (input.intent.nextActive === true) {
+      await advance("organization_upsert_intent");
+      const decision = await orgStub.upsertHumanMember({
+        orgId: input.orgId,
+        actorType: "human",
+        actorId: orgRow.created_by_user_id,
+        targetUserId: input.userId,
+        role: input.intent.restoreRole,
+      });
+      if (decision.decision !== "ALLOW") throw new Error("ORG_AUTHORITY_REJECTED");
+      await advance("organization_member_upserted");
+    }
+
+    const statements: D1PreparedStatement[] = [
+      env.DB.prepare(
+        `UPDATE organization_human_memberships SET status = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`,
+      ).bind(input.intent.finalStatus, nowIso, input.orgId, input.userId),
+    ];
+    if (input.intent.updateDisplayName) {
+      const multiOrgRow = await env.DB.prepare(
+        `SELECT COUNT(DISTINCT org_id) AS n FROM organization_human_memberships WHERE user_id = ? AND status = 'active'`,
+      )
+        .bind(input.userId)
+        .first<{ n: number }>();
+      if (Number(multiOrgRow?.n ?? 0) <= 1) {
+        statements.push(
+          env.DB.prepare(`UPDATE human_users SET display_name = ? WHERE id = ?`).bind(
+            input.intent.finalDisplayName,
+            input.userId,
+          ),
+        );
+      }
+    }
+    if (input.intent.nextActive === false) {
+      statements.push(
+        env.DB.prepare(
+          `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ? WHERE org_id = ? AND user_id = ?`,
+        ).bind(nowIso, input.orgId, input.userId),
+        env.DB.prepare(`DELETE FROM w7_org_group_members WHERE org_id = ? AND user_id = ?`).bind(
+          input.orgId,
+          input.userId,
+        ),
+        env.DB.prepare(
+          `UPDATE w7_ownership_transfers SET status = 'cancelled' WHERE org_id = ? AND status = 'pending' AND (from_user_id = ? OR to_user_id = ?)`,
+        ).bind(input.orgId, input.userId, input.userId),
+        env.DB.prepare(
+          `DELETE FROM room_roles WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+        ).bind(input.orgId, input.userId),
+        env.DB.prepare(
+          `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+        ).bind(nowIso, input.orgId, input.userId),
+        env.DB.prepare(
+          `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+        ).bind(nowIso, input.orgId, input.userId),
+        env.DB.prepare(
+          `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
+        ).bind(nowIso, input.orgId, input.userId),
+        env.DB.prepare(
+          `UPDATE mcp_oauth_grants SET status = 'denied' WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
+        ).bind(input.orgId, input.userId),
+      );
+    } else if (input.intent.nextActive === true) {
+      statements.push(
+        env.DB.prepare(
+          `UPDATE w7_org_role_bindings SET status = 'active', updated_at = ? WHERE org_id = ? AND user_id = ?`,
+        ).bind(nowIso, input.orgId, input.userId),
+      );
+      const binding = await env.DB.prepare(
+        `SELECT role, room_scope_json FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
+      )
+        .bind(input.orgId, input.userId)
+        .first<{ role: string; room_scope_json: string }>();
+      if (binding?.role === "guest") {
+        for (const roomId of safeParseStringArray(binding.room_scope_json)) {
+          statements.push(
+            env.DB.prepare(
+              `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+               VALUES (?, ?, 'human', ?, 'member')
+               ON CONFLICT(org_id, room_id, actor_type, actor_id) DO UPDATE SET role = 'member'`,
+            ).bind(input.orgId, roomId, input.userId),
+          );
+        }
+      }
+    }
+    await advance("local_commit_intent");
+    await env.DB.batch(statements);
+    await advance("local_state_committed");
+    await recordScimActionAudit(env, {
+      operationId: input.operationId,
+      orgId: input.orgId,
+      userId: input.userId,
+      actorId: input.intent.tokenId,
+      operation: input.operation,
+      metadata: { active: input.intent.finalStatus === "active" },
+    });
+    return { state: "completed" };
+  }
+
+  await advance("organization_remove_intent");
+  const removeDecision = await orgStub.removeHumanMember({
+    orgId: input.orgId,
+    actorType: "human",
+    actorId: orgRow.created_by_user_id,
+    targetUserId: input.userId,
+  });
+  if (removeDecision.decision !== "ALLOW") throw new Error("ORG_AUTHORITY_REJECTED");
+  await advance("organization_member_removed");
+  await advance("profile_delete_intent");
+  await orgStub.deleteScimProfile(input.orgId, input.userId);
+  await advance("profile_deleted");
+  await advance("local_commit_intent");
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE organization_human_memberships SET status = 'removed', updated_at = ? WHERE org_id = ? AND user_id = ?`,
+    ).bind(nowIso, input.orgId, input.userId),
+    env.DB.prepare(
+      `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ? WHERE org_id = ? AND user_id = ?`,
+    ).bind(nowIso, input.orgId, input.userId),
+    env.DB.prepare(`DELETE FROM w7_org_group_members WHERE org_id = ? AND user_id = ?`).bind(
+      input.orgId,
+      input.userId,
+    ),
+    env.DB.prepare(
+      `UPDATE w7_ownership_transfers SET status = 'cancelled' WHERE org_id = ? AND status = 'pending' AND (from_user_id = ? OR to_user_id = ?)`,
+    ).bind(input.orgId, input.userId, input.userId),
+    env.DB.prepare(
+      `DELETE FROM room_roles WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+    ).bind(input.orgId, input.userId),
+    env.DB.prepare(
+      `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+    ).bind(nowIso, input.orgId, input.userId),
+    env.DB.prepare(
+      `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+    ).bind(nowIso, input.orgId, input.userId),
+    env.DB.prepare(
+      `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
+    ).bind(nowIso, input.orgId, input.userId),
+    env.DB.prepare(
+      `UPDATE mcp_oauth_grants SET status = 'denied' WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
+    ).bind(input.orgId, input.userId),
+  ]);
+  await advance("local_state_committed");
+  await recordScimActionAudit(env, {
+    operationId: input.operationId,
+    orgId: input.orgId,
+    userId: input.userId,
+    actorId: input.intent.tokenId,
+    operation: input.operation,
+  });
+  return { state: "completed" };
 }
 
 function isValidCalendarDayBucket(dayBucket: string): boolean {
@@ -2823,6 +3506,237 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     return c.json({ ok: true, id: tokenId, status: "revoked" });
   });
 
+  app.get("/orgs/:orgId/enterprise/scim/recovery", async (c) => {
+    const auth = await requireHumanOrgMember(c, { allowedRoles: ["owner", "admin"] });
+    if (!auth.ok) return auth.response;
+    const rows = await c.env.DB.prepare(
+      `SELECT operation_id, org_id, user_id, operation, phase, status, last_error,
+              created_at, updated_at, claim_expires_at,
+              CASE WHEN intent_json IS NULL THEN 0 ELSE 1 END AS intent_available
+       FROM w7_scim_recovery_operations
+       WHERE org_id = ? AND status != 'completed'
+       ORDER BY updated_at ASC LIMIT 100`,
+    )
+      .bind(auth.actor.orgId)
+      .all<{
+        operation_id: string;
+        org_id: string;
+        user_id: string;
+        operation: ScimRecoveryKind;
+        phase: string;
+        status: ScimRecoveryStatus;
+        last_error: string | null;
+        created_at: string;
+        updated_at: string;
+        claim_expires_at: string | null;
+        intent_available: number;
+      }>();
+    const nowIso = new Date().toISOString();
+    return c.json({
+      org_id: auth.actor.orgId,
+      operations: (rows.results ?? []).map((row) => ({
+        ...row,
+        intent_available: row.intent_available === 1,
+        claim_active: Boolean(row.claim_expires_at && row.claim_expires_at > nowIso),
+      })),
+    });
+  });
+
+  app.post("/orgs/:orgId/enterprise/scim/recovery/:operationId/reconcile", async (c) => {
+    const auth = await requireHumanOrgMember(c, { allowedRoles: ["owner", "admin"] });
+    if (!auth.ok) return auth.response;
+    const operationId = c.req.param("operationId");
+    if (!/^scimop_[a-f0-9]{64}$/.test(operationId)) {
+      return w7Err(c, 400, "INVALID_INPUT", "Invalid SCIM recovery operation ID.");
+    }
+    const body = await readJsonObj(c);
+    if (!body || (body.dry_run !== undefined && typeof body.dry_run !== "boolean")) {
+      return w7Err(c, 400, "INVALID_INPUT", "Provide dry_run as a boolean.");
+    }
+    const dryRun = body.dry_run !== false;
+    const row = await c.env.DB.prepare(
+      `SELECT operation_id, org_id, user_id, operation, phase, status, last_error,
+              intent_json, intent_hash, claim_expires_at
+       FROM w7_scim_recovery_operations WHERE org_id = ? AND operation_id = ? LIMIT 1`,
+    )
+      .bind(auth.actor.orgId, operationId)
+      .first<{
+        operation_id: string;
+        org_id: string;
+        user_id: string;
+        operation: ScimRecoveryKind;
+        phase: string;
+        status: ScimRecoveryStatus;
+        last_error: string | null;
+        intent_json: string | null;
+        intent_hash: string | null;
+        claim_expires_at: string | null;
+      }>();
+    if (!row) return w7Err(c, 404, "NOT_FOUND", "SCIM recovery operation was not found.");
+    if (row.status === "completed" || row.status === "failed") {
+      return w7Err(c, 409, "NOT_RECOVERABLE", "SCIM operation is already terminal.");
+    }
+    if (!row.intent_json) {
+      return w7Err(
+        c,
+        409,
+        "MANUAL_REVIEW_REQUIRED",
+        "This legacy SCIM journal has no replayable intent; inspect it without automatic replay.",
+      );
+    }
+    const intent = parseScimRecoveryIntent(row.intent_json, row.operation);
+    if (!intent || !row.intent_hash || (await scimRecoveryIntentHash(intent)) !== row.intent_hash) {
+      return w7Err(c, 409, "INVALID_RECOVERY_INTENT", "Persisted SCIM intent failed validation.");
+    }
+    const nowIso = new Date().toISOString();
+    if (row.claim_expires_at && row.claim_expires_at > nowIso) {
+      return w7Err(c, 409, "RECOVERY_CLAIMED", "SCIM operation still has an active claim.");
+    }
+    if (dryRun) {
+      const steps =
+        intent.kind === "create"
+          ? [
+              "upsert_scim_profile",
+              "ensure_human_identity_and_membership",
+              "ensure_org_role_binding",
+              ...(intent.active ? ["upsert_organization_authority_member"] : []),
+            ]
+          : intent.kind === "update"
+            ? [
+                ...(intent.writeProfile ? ["upsert_scim_profile"] : []),
+                ...(intent.nextActive === false
+                  ? ["remove_organization_authority_member"]
+                  : intent.nextActive === true
+                    ? ["upsert_organization_authority_member"]
+                    : []),
+                "commit_local_membership_and_security_state",
+              ]
+            : [
+                "remove_organization_authority_member",
+                "delete_scim_profile",
+                "commit_local_removal_and_security_state",
+              ];
+      return c.json({
+        org_id: auth.actor.orgId,
+        operation_id: row.operation_id,
+        operation: row.operation,
+        status: row.status,
+        phase: row.phase,
+        dry_run: true,
+        replayable: true,
+        steps,
+      });
+    }
+
+    const claimToken = randomHex(24);
+    const leaseExpiresAt = new Date(Date.now() + SCIM_RECOVERY_LEASE_MS).toISOString();
+    const claim = await c.env.DB.prepare(
+      `UPDATE w7_scim_recovery_operations
+       SET claim_token = ?, claim_expires_at = ?, status = 'pending', phase = 'reconcile_claimed',
+           last_error = NULL, updated_at = ?
+       WHERE operation_id = ? AND org_id = ? AND status IN ('pending', 'recovery_required')
+         AND intent_json = ? AND (claim_expires_at IS NULL OR claim_expires_at <= ?)`,
+    )
+      .bind(
+        claimToken,
+        leaseExpiresAt,
+        nowIso,
+        operationId,
+        auth.actor.orgId,
+        row.intent_json,
+        nowIso,
+      )
+      .run();
+    if ((claim.meta.changes ?? 0) !== 1) {
+      return w7Err(c, 409, "RECOVERY_CLAIMED", "Another request claimed this SCIM operation.");
+    }
+    const advanceJournal = (
+      phase: string,
+      status: ScimRecoveryStatus = "pending",
+      errorCode: string | null = null,
+    ) => advanceScimRecoveryOperation(c.env, operationId, claimToken, phase, status, errorCode);
+
+    try {
+      await recordSensitiveAuditIfEnabled(c.env, {
+        orgId: auth.actor.orgId,
+        actorType: "human",
+        actorId: auth.actor.userId,
+        category: "role.change",
+        action: "w7.scim.recovery.reconcile",
+        targetType: "scim_operation",
+        targetId: operationId,
+        metadata: { operation: row.operation, user_id: row.user_id, dry_run: false },
+      });
+    } catch {
+      await advanceJournal("reconcile_audit_failed", "recovery_required", "AUDIT_WRITE_FAILED");
+      return w7Err(
+        c,
+        502,
+        "AUDIT_UNAVAILABLE",
+        "SCIM recovery audit intent could not be recorded.",
+      );
+    }
+
+    try {
+      const result = await executeScimRecoveryIntent(c.env, {
+        operationId,
+        orgId: auth.actor.orgId,
+        userId: row.user_id,
+        operation: row.operation,
+        claimToken,
+        intent,
+      });
+      if (result.state === "failed") {
+        await advanceJournal("reconcile_compensated", "failed", result.code);
+        return w7Err(
+          c,
+          409,
+          "SCIM_RECONCILE_COMPENSATED",
+          "SCIM create was compensated and marked failed.",
+        );
+      }
+      await advanceJournal("reconciled", "completed");
+      return c.json({
+        org_id: auth.actor.orgId,
+        operation_id: operationId,
+        operation: row.operation,
+        status: "completed",
+        dry_run: false,
+        reconciled_by: auth.actor.userId,
+      });
+    } catch (error) {
+      const candidate = error instanceof Error ? error.message : "";
+      const errorCode = /^(SCIM|ORG)_[A-Z0-9_]+$/.test(candidate)
+        ? candidate
+        : "SCIM_RECONCILE_FAILED";
+      try {
+        await advanceJournal("reconcile_failed", "recovery_required", errorCode);
+      } catch (journalError) {
+        const journalCode = journalError instanceof Error ? journalError.message : "";
+        if (journalCode === "SCIM_RECOVERY_CLAIM_LOST") {
+          return w7Err(
+            c,
+            409,
+            "RECOVERY_CLAIM_LOST",
+            "SCIM recovery claim was lost; reload the operation.",
+          );
+        }
+        return w7Err(
+          c,
+          503,
+          "RECOVERY_JOURNAL_UNAVAILABLE",
+          "SCIM state may be partially applied; retry reconciliation after the journal is available.",
+        );
+      }
+      return w7Err(
+        c,
+        502,
+        "RECOVERY_REQUIRED",
+        "SCIM reconciliation stopped and remains recoverable.",
+      );
+    }
+  });
+
   // SCIM v2 /v1/scim/v2/Users Endpoints
   app.get("/v1/scim/v2/Users", async (c) => {
     const scim = await authenticateScimBearer(c);
@@ -2968,123 +3882,306 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       }
     }
 
-    const userId = createId("usr");
+    const operationId = await scimRecoveryOperationId(
+      scim.orgId,
+      "create",
+      "new-user",
+      body,
+      c.req.header("idempotency-key"),
+    );
+    const userId = `usr_${operationId.slice("scimop_".length, "scimop_".length + 32)}`;
     const nowIso = new Date().toISOString();
     const orgStub = c.env.ORGANIZATION.getByName(`org:${scim.orgId}`);
-
-    let profileSaved: { ok: true } | { ok: false; reason: "USER_NAME_CONFLICT" };
+    let begin: ScimRecoveryBeginResult;
     try {
-      profileSaved = await orgStub.upsertScimProfile({
+      begin = await beginScimRecoveryOperation(c.env, {
+        operationId,
         orgId: scim.orgId,
         userId,
-        userName,
-        externalId,
+        operation: "create",
+        intent: {
+          version: 1,
+          kind: "create",
+          userName,
+          displayName: displayName.slice(0, 120),
+          externalId,
+          active,
+          actorId: orgRow.created_by_user_id,
+          tokenId: scim.tokenId,
+          timestamp: nowIso,
+        },
       });
     } catch {
-      return scimError(c, 502, "Organization authority unavailable.");
+      return scimError(c, 502, "SCIM recovery journal is unavailable.");
     }
-    if (!profileSaved.ok) {
-      return scimError(
-        c,
-        409,
-        "A user with this userName already exists in this organization.",
-        "uniqueness",
+    if (begin.state === "completed") {
+      const [existing, profiles] = await Promise.all([
+        c.env.DB.prepare(
+          `SELECT m.user_id, u.display_name, m.status, m.created_at, m.updated_at
+           FROM organization_human_memberships m JOIN human_users u ON u.id = m.user_id
+           WHERE m.org_id = ? AND m.user_id = ? LIMIT 1`,
+        )
+          .bind(scim.orgId, userId)
+          .first<{
+            user_id: string;
+            display_name: string;
+            status: string;
+            created_at: string;
+            updated_at: string;
+          }>(),
+        orgStub.listScimProfiles(scim.orgId),
+      ]);
+      if (!existing || existing.status === "removed") {
+        return scimError(c, 404, "SCIM user not found in this organization.");
+      }
+      const profile = profiles.find((item) => item.userId === userId);
+      return c.json(
+        formatScimUser({
+          ...existing,
+          user_name: profile?.userName ?? existing.display_name,
+          external_id: profile?.externalId ?? userId,
+        }),
+        201,
       );
     }
+    if (begin.state !== "claimed") {
+      const message =
+        begin.state === "busy"
+          ? "SCIM operation is already in progress."
+          : begin.state === "recovery_required"
+            ? "SCIM operation requires operator recovery."
+            : begin.state === "failed"
+              ? "SCIM operation already failed; submit a new request identity."
+              : "Idempotency identity conflicts with a different SCIM intent.";
+      return scimError(c, 409, message);
+    }
+    const advanceJournal = (
+      phase: string,
+      status: ScimRecoveryStatus = "pending",
+      errorCode: string | null = null,
+    ) =>
+      advanceScimRecoveryOperation(c.env, operationId, begin.claimToken, phase, status, errorCode);
 
-    await c.env.DB.batch([
-      c.env.DB.prepare(
-        `INSERT INTO human_users (id, display_name, created_at) VALUES (?, ?, ?)`,
-      ).bind(userId, displayName.slice(0, 120), nowIso),
-      c.env.DB.prepare(
-        `INSERT INTO organization_human_memberships (
-           id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at
-         ) VALUES (?, ?, ?, 'member', ?, ?, ?, ?)`,
-      ).bind(
-        makeId("hmem"),
-        scim.orgId,
-        userId,
-        membershipStatus,
-        orgRow.created_by_user_id,
-        nowIso,
-        nowIso,
-      ),
-      c.env.DB.prepare(
-        `INSERT INTO w7_org_role_bindings (
-           id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
-         ) VALUES (?, ?, ?, 'member', '[]', ?, ?, ?, ?)`,
-      ).bind(
-        makeId("w7rb"),
-        scim.orgId,
-        userId,
-        scim.tokenId,
-        active ? "active" : "revoked",
-        nowIso,
-        nowIso,
-      ),
-    ]);
-
-    if (active) {
-      let doDecision: { decision: "ALLOW" | "DENY"; reason: string };
+    try {
+      let profileSaved: { ok: true } | { ok: false; reason: "USER_NAME_CONFLICT" };
+      await advanceJournal("profile_write_intent");
       try {
-        doDecision = await orgStub.upsertHumanMember({
+        profileSaved = await orgStub.upsertScimProfile({
           orgId: scim.orgId,
-          actorType: "human",
-          actorId: orgRow.created_by_user_id,
-          targetUserId: userId,
-          role: "member",
+          userId,
+          userName,
+          externalId,
         });
       } catch {
-        await orgStub.deleteScimProfile(scim.orgId, userId);
-        await c.env.DB.batch([
-          c.env.DB.prepare(
-            `DELETE FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ?`,
-          ).bind(scim.orgId, userId),
-          c.env.DB.prepare(
-            `DELETE FROM organization_human_memberships WHERE org_id = ? AND user_id = ?`,
-          ).bind(scim.orgId, userId),
-          c.env.DB.prepare(`DELETE FROM human_users WHERE id = ?`).bind(userId),
-        ]);
-        return scimError(c, 502, "Organization authority failed during SCIM provisioning.");
+        await advanceJournal("profile_write", "recovery_required", "ORG_AUTHORITY_UNAVAILABLE");
+        return scimError(c, 502, "Organization authority unavailable.");
       }
-      if (doDecision.decision !== "ALLOW") {
-        await orgStub.deleteScimProfile(scim.orgId, userId);
-        await c.env.DB.batch([
-          c.env.DB.prepare(
-            `DELETE FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ?`,
-          ).bind(scim.orgId, userId),
-          c.env.DB.prepare(
-            `DELETE FROM organization_human_memberships WHERE org_id = ? AND user_id = ?`,
-          ).bind(scim.orgId, userId),
-          c.env.DB.prepare(`DELETE FROM human_users WHERE id = ?`).bind(userId),
-        ]);
-        return scimError(c, 409, "Organization authority rejected SCIM user provisioning.");
+      if (!profileSaved.ok) {
+        await advanceJournal("profile_conflict", "failed");
+        return scimError(
+          c,
+          409,
+          "A user with this userName already exists in this organization.",
+          "uniqueness",
+        );
       }
+      await advanceJournal("profile_written");
+
+      await c.env.DB.prepare(
+        `INSERT OR IGNORE INTO human_users (id, display_name, created_at) VALUES (?, ?, ?)`,
+      )
+        .bind(userId, displayName.slice(0, 120), nowIso)
+        .run();
+      await advanceJournal("local_identity_written");
+
+      // The seat predicate and membership write are one SQLite statement. A prior
+      // entitlement read is advisory only; concurrent SCIM creates cannot both pass
+      // this cap check between read and write.
+      const membershipWrite = active
+        ? await c.env.DB.prepare(
+            `INSERT INTO organization_human_memberships (
+             id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at
+           )
+           SELECT ?, ?, ?, 'member', 'active', ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM organization_human_memberships
+                         WHERE org_id = ? AND user_id = ? AND status = 'active')
+              OR (SELECT COUNT(*) FROM organization_human_memberships
+                  WHERE org_id = ? AND status = 'active') <
+                 COALESCE((SELECT seat_quantity FROM billing_subscriptions
+                           WHERE org_id = ? AND entitlement_status = 'active'
+                           ORDER BY updated_at DESC LIMIT 1), 1)
+           ON CONFLICT(org_id, user_id) DO UPDATE SET
+             role = 'member', status = 'active', updated_at = excluded.updated_at`,
+          )
+            .bind(
+              makeId("hmem"),
+              scim.orgId,
+              userId,
+              orgRow.created_by_user_id,
+              nowIso,
+              nowIso,
+              scim.orgId,
+              userId,
+              scim.orgId,
+              scim.orgId,
+            )
+            .run()
+        : await c.env.DB.prepare(
+            `INSERT OR IGNORE INTO organization_human_memberships (
+             id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at
+           ) VALUES (?, ?, ?, 'member', 'suspended', ?, ?, ?)`,
+          )
+            .bind(makeId("hmem"), scim.orgId, userId, orgRow.created_by_user_id, nowIso, nowIso)
+            .run();
+
+      if (active && (membershipWrite.meta.changes ?? 0) !== 1) {
+        let profileRemoved = false;
+        try {
+          await orgStub.deleteScimProfile(scim.orgId, userId);
+          profileRemoved = true;
+        } catch {
+          // Leave a durable recovery marker if the profile compensation cannot be confirmed.
+        }
+        await c.env.DB.prepare(`DELETE FROM human_users WHERE id = ?`).bind(userId).run();
+        await advanceJournal(
+          profileRemoved ? "seat_limit_compensated" : "profile_cleanup_required",
+          profileRemoved ? "failed" : "recovery_required",
+          profileRemoved ? null : "PROFILE_COMPENSATION_FAILED",
+        );
+        return scimError(c, 409, "Organization seat limit reached.", "tooMany");
+      }
+      await advanceJournal("membership_written");
+
+      await c.env.DB.prepare(
+        `INSERT INTO w7_org_role_bindings (
+         id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
+       ) VALUES (?, ?, ?, 'member', '[]', ?, ?, ?, ?)
+       ON CONFLICT(org_id, user_id) DO UPDATE SET
+         role = 'member', room_scope_json = '[]', granted_by = excluded.granted_by,
+         status = excluded.status, updated_at = excluded.updated_at`,
+      )
+        .bind(
+          makeId("w7rb"),
+          scim.orgId,
+          userId,
+          scim.tokenId,
+          active ? "active" : "revoked",
+          nowIso,
+          nowIso,
+        )
+        .run();
+      await advanceJournal("role_binding_written");
+
+      if (active) {
+        let doDecision: { decision: "ALLOW" | "DENY"; reason: string };
+        await advanceJournal("organization_membership_write_intent");
+        try {
+          doDecision = await orgStub.upsertHumanMember({
+            orgId: scim.orgId,
+            actorType: "human",
+            actorId: orgRow.created_by_user_id,
+            targetUserId: userId,
+            role: "member",
+          });
+        } catch {
+          try {
+            await orgStub.deleteScimProfile(scim.orgId, userId);
+            await c.env.DB.batch([
+              c.env.DB.prepare(
+                `DELETE FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ?`,
+              ).bind(scim.orgId, userId),
+              c.env.DB.prepare(
+                `DELETE FROM organization_human_memberships WHERE org_id = ? AND user_id = ?`,
+              ).bind(scim.orgId, userId),
+              c.env.DB.prepare(`DELETE FROM human_users WHERE id = ?`).bind(userId),
+            ]);
+            await advanceJournal(
+              "compensated_after_authority_failure",
+              "failed",
+              "ORG_AUTHORITY_UNAVAILABLE",
+            );
+          } catch {
+            await advanceJournal(
+              "compensation_required",
+              "recovery_required",
+              "COMPENSATION_FAILED",
+            );
+          }
+          return scimError(c, 502, "Organization authority failed during SCIM provisioning.");
+        }
+        if (doDecision.decision !== "ALLOW") {
+          try {
+            await orgStub.deleteScimProfile(scim.orgId, userId);
+            await c.env.DB.batch([
+              c.env.DB.prepare(
+                `DELETE FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ?`,
+              ).bind(scim.orgId, userId),
+              c.env.DB.prepare(
+                `DELETE FROM organization_human_memberships WHERE org_id = ? AND user_id = ?`,
+              ).bind(scim.orgId, userId),
+              c.env.DB.prepare(`DELETE FROM human_users WHERE id = ?`).bind(userId),
+            ]);
+            await advanceJournal(
+              "compensated_after_authority_rejection",
+              "failed",
+              "ORG_AUTHORITY_REJECTED",
+            );
+          } catch {
+            await advanceJournal(
+              "compensation_required",
+              "recovery_required",
+              "COMPENSATION_FAILED",
+            );
+          }
+          return scimError(c, 409, "Organization authority rejected SCIM user provisioning.");
+        }
+        await advanceJournal("organization_membership_written");
+      } else {
+        await advanceJournal("organization_membership_not_required");
+      }
+
+      await recordScimActionAudit(c.env, {
+        operationId,
+        orgId: scim.orgId,
+        userId,
+        actorId: scim.tokenId,
+        operation: "create",
+        metadata: { active },
+      });
+      await advanceJournal("completed", "completed");
+
+      return c.json(
+        formatScimUser({
+          user_id: userId,
+          display_name: displayName.slice(0, 120),
+          status: membershipStatus,
+          created_at: nowIso,
+          updated_at: nowIso,
+          user_name: userName,
+          external_id: externalId ?? userId,
+        }),
+        201,
+      );
+    } catch (error) {
+      const candidate = error instanceof Error ? error.message : "";
+      const errorCode = /^(SCIM|ORG|AUDIT)_[A-Z0-9_]+$/.test(candidate)
+        ? candidate
+        : "SCIM_OPERATION_FAILED";
+      try {
+        await advanceJournal("live_operation_interrupted", "recovery_required", errorCode);
+      } catch (journalError) {
+        const journalCode = journalError instanceof Error ? journalError.message : "";
+        if (journalCode === "SCIM_RECOVERY_CLAIM_LOST") {
+          return scimError(c, 409, "SCIM operation claim changed; reload the operation.");
+        }
+        return scimError(
+          c,
+          503,
+          "SCIM state may be partially applied; recovery journal is temporarily unavailable.",
+        );
+      }
+      return scimError(c, 502, "SCIM operation stopped and requires recovery.");
     }
-
-    await recordSensitiveAuditIfEnabled(c.env, {
-      orgId: scim.orgId,
-      actorType: "system",
-      actorId: scim.tokenId,
-      category: "role.change",
-      action: "w7.scim.user.create",
-      targetType: "user",
-      targetId: userId,
-      metadata: { active },
-    });
-
-    return c.json(
-      formatScimUser({
-        user_id: userId,
-        display_name: displayName.slice(0, 120),
-        status: membershipStatus,
-        created_at: nowIso,
-        updated_at: nowIso,
-        user_name: userName,
-        external_id: externalId ?? userId,
-      }),
-      201,
-    );
   });
 
   app.get("/v1/scim/v2/Users/:userId", async (c) => {
@@ -3254,180 +4351,336 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     }
 
     const nowIso = new Date().toISOString();
-    const finalStatus =
-      nextActive === undefined ? existing.status : nextActive ? "active" : "suspended";
+    const finalStatus: "active" | "suspended" =
+      nextActive === undefined
+        ? existing.status === "active"
+          ? "active"
+          : "suspended"
+        : nextActive
+          ? "active"
+          : "suspended";
     const finalDisplayName = nextDisplayName ?? existing.display_name;
 
     const finalUserName = nextUserName ?? existingProfile?.userName ?? finalDisplayName;
     const finalExternalId =
       nextExternalId !== undefined ? nextExternalId : (existingProfile?.externalId ?? null);
-
-    if (
-      nextUserName !== undefined ||
-      nextExternalId !== undefined ||
-      existingProfile !== undefined
-    ) {
-      let profileRes: { ok: true } | { ok: false; reason: "USER_NAME_CONFLICT" };
-      try {
-        profileRes = await orgStub.upsertScimProfile({
-          orgId: scim.orgId,
-          userId,
-          userName: finalUserName,
-          externalId: finalExternalId,
-        });
-      } catch {
-        return scimError(c, 502, "Organization authority unavailable.");
-      }
-      if (!profileRes.ok) {
-        return scimError(
-          c,
-          409,
-          "A user with this userName already exists in this organization.",
-          "uniqueness",
-        );
-      }
+    const restoreRole: "owner" | "admin" | "member" | "viewer" =
+      existing.role === "owner" || existing.role === "admin" || existing.role === "viewer"
+        ? existing.role
+        : "member";
+    const operationId = await scimRecoveryOperationId(
+      scim.orgId,
+      "update",
+      userId,
+      body,
+      c.req.header("idempotency-key"),
+    );
+    let begin: ScimRecoveryBeginResult;
+    try {
+      begin = await beginScimRecoveryOperation(c.env, {
+        operationId,
+        orgId: scim.orgId,
+        userId,
+        operation: "update",
+        intent: {
+          version: 1,
+          kind: "update",
+          finalStatus,
+          finalDisplayName,
+          finalUserName,
+          finalExternalId,
+          writeProfile:
+            nextUserName !== undefined ||
+            nextExternalId !== undefined ||
+            existingProfile !== undefined,
+          updateDisplayName: nextDisplayName !== undefined,
+          nextActive: nextActive ?? null,
+          restoreRole,
+          actorId: orgRow?.created_by_user_id ?? null,
+          tokenId: scim.tokenId,
+          timestamp: nowIso,
+        },
+      });
+    } catch {
+      return scimError(c, 502, "SCIM recovery journal is unavailable.");
     }
-
-    if (nextActive === false && orgRow?.created_by_user_id) {
-      let doRes: { decision: "ALLOW" | "DENY"; reason: string };
-      try {
-        doRes = await orgStub.removeHumanMember({
-          orgId: scim.orgId,
-          actorType: "human",
-          actorId: orgRow.created_by_user_id,
-          targetUserId: userId,
-        });
-      } catch {
-        return scimError(c, 502, "Organization authority unavailable.");
-      }
-      if (doRes.decision !== "ALLOW") {
-        return scimError(c, 409, "Organization authority rejected SCIM user deactivation.");
-      }
-    } else if (nextActive === true && orgRow?.created_by_user_id) {
-      const roleRow = await c.env.DB.prepare(
-        `SELECT role FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
-      )
-        .bind(scim.orgId, userId)
-        .first<{ role: string }>();
-      const restoreRole =
-        roleRow?.role === "owner" || roleRow?.role === "admin" || roleRow?.role === "viewer"
-          ? roleRow.role
-          : "member";
-      let doRes: { decision: "ALLOW" | "DENY"; reason: string };
-      try {
-        doRes = await orgStub.upsertHumanMember({
-          orgId: scim.orgId,
-          actorType: "human",
-          actorId: orgRow.created_by_user_id,
-          targetUserId: userId,
-          role: restoreRole,
-        });
-      } catch {
-        return scimError(c, 502, "Organization authority unavailable.");
-      }
-      if (doRes.decision !== "ALLOW") {
-        return scimError(c, 409, "Organization authority rejected SCIM user reactivation.");
-      }
+    if (begin.state === "completed") {
+      return c.json(
+        formatScimUser({
+          user_id: existing.user_id,
+          display_name: existing.display_name,
+          status: existing.status,
+          created_at: existing.created_at,
+          updated_at: existing.updated_at,
+          user_name: existingProfile?.userName ?? existing.display_name,
+          external_id: existingProfile?.externalId ?? userId,
+        }),
+      );
     }
+    if (begin.state !== "claimed") {
+      const message =
+        begin.state === "busy"
+          ? "SCIM operation is already in progress."
+          : begin.state === "recovery_required"
+            ? "SCIM operation requires operator recovery."
+            : begin.state === "failed"
+              ? "SCIM operation already failed; submit a new request identity."
+              : "Idempotency identity conflicts with a different SCIM intent.";
+      return scimError(c, 409, message);
+    }
+    const advanceJournal = (
+      phase: string,
+      status: ScimRecoveryStatus = "pending",
+      errorCode: string | null = null,
+    ) =>
+      advanceScimRecoveryOperation(c.env, operationId, begin.claimToken, phase, status, errorCode);
 
-    const stmts: D1PreparedStatement[] = [
-      c.env.DB.prepare(
-        `UPDATE organization_human_memberships SET status = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`,
-      ).bind(finalStatus, nowIso, scim.orgId, userId),
-    ];
-
-    if (nextDisplayName !== undefined) {
-      const multiOrgRow = await c.env.DB.prepare(
-        `SELECT COUNT(DISTINCT org_id) AS n FROM organization_human_memberships WHERE user_id = ? AND status = 'active'`,
-      )
-        .bind(userId)
-        .first<{ n: number }>();
-      if (Number(multiOrgRow?.n ?? 0) <= 1) {
-        stmts.push(
-          c.env.DB.prepare(`UPDATE human_users SET display_name = ? WHERE id = ?`).bind(
-            finalDisplayName,
+    try {
+      if (
+        nextUserName !== undefined ||
+        nextExternalId !== undefined ||
+        existingProfile !== undefined
+      ) {
+        let profileRes: { ok: true } | { ok: false; reason: "USER_NAME_CONFLICT" };
+        await advanceJournal("profile_write_intent");
+        try {
+          profileRes = await orgStub.upsertScimProfile({
+            orgId: scim.orgId,
             userId,
-          ),
-        );
+            userName: finalUserName,
+            externalId: finalExternalId,
+          });
+        } catch {
+          await advanceJournal("profile_write", "recovery_required", "ORG_AUTHORITY_UNAVAILABLE");
+          return scimError(c, 502, "Organization authority unavailable.");
+        }
+        if (!profileRes.ok) {
+          await advanceJournal("profile_conflict", "failed");
+          return scimError(
+            c,
+            409,
+            "A user with this userName already exists in this organization.",
+            "uniqueness",
+          );
+        }
+        await advanceJournal("profile_written");
       }
-    }
 
-    if (nextActive === false) {
-      stmts.push(
+      if (nextActive === true && existing.status !== "active") {
+        const reservation = await c.env.DB.prepare(
+          `UPDATE organization_human_memberships SET status = 'active', updated_at = ?
+         WHERE org_id = ? AND user_id = ? AND status NOT IN ('active', 'removed')
+           AND (SELECT COUNT(*) FROM organization_human_memberships
+                WHERE org_id = ? AND status = 'active') <
+               COALESCE((SELECT seat_quantity FROM billing_subscriptions
+                         WHERE org_id = ? AND entitlement_status = 'active'
+                         ORDER BY updated_at DESC LIMIT 1), 1)`,
+        )
+          .bind(nowIso, scim.orgId, userId, scim.orgId, scim.orgId)
+          .run();
+        if ((reservation.meta.changes ?? 0) !== 1) {
+          const current = await c.env.DB.prepare(
+            `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+          )
+            .bind(scim.orgId, userId)
+            .first<{ status: string }>();
+          if (!current || current.status === "removed") {
+            await advanceJournal("target_removed", "failed", "SCIM_TARGET_UNAVAILABLE");
+            return scimError(c, 404, "SCIM user not found in this organization.");
+          }
+          if (current.status !== "active") {
+            await advanceJournal(
+              "seat_limit_changed",
+              "recovery_required",
+              "SCIM_SEAT_LIMIT_CHANGED",
+            );
+            return scimError(c, 409, "Organization seat limit reached.", "tooMany");
+          }
+        } else {
+          await advanceJournal("seat_reserved");
+        }
+      }
+
+      if (nextActive === false && orgRow?.created_by_user_id) {
+        let doRes: { decision: "ALLOW" | "DENY"; reason: string };
+        await advanceJournal("organization_remove_intent");
+        try {
+          doRes = await orgStub.removeHumanMember({
+            orgId: scim.orgId,
+            actorType: "human",
+            actorId: orgRow.created_by_user_id,
+            targetUserId: userId,
+          });
+        } catch {
+          await advanceJournal(
+            "organization_remove",
+            "recovery_required",
+            "ORG_AUTHORITY_UNAVAILABLE",
+          );
+          return scimError(c, 502, "Organization authority unavailable.");
+        }
+        if (doRes.decision !== "ALLOW") {
+          await advanceJournal(
+            "organization_remove_rejected",
+            "recovery_required",
+            "ORG_AUTHORITY_REJECTED",
+          );
+          return scimError(c, 409, "Organization authority rejected SCIM user deactivation.");
+        }
+        await advanceJournal("organization_member_removed");
+      } else if (nextActive === true && orgRow?.created_by_user_id) {
+        let doRes: { decision: "ALLOW" | "DENY"; reason: string };
+        await advanceJournal("organization_upsert_intent");
+        try {
+          doRes = await orgStub.upsertHumanMember({
+            orgId: scim.orgId,
+            actorType: "human",
+            actorId: orgRow.created_by_user_id,
+            targetUserId: userId,
+            role: restoreRole,
+          });
+        } catch {
+          await advanceJournal(
+            "organization_upsert",
+            "recovery_required",
+            "ORG_AUTHORITY_UNAVAILABLE",
+          );
+          return scimError(c, 502, "Organization authority unavailable.");
+        }
+        if (doRes.decision !== "ALLOW") {
+          await advanceJournal(
+            "organization_upsert_rejected",
+            "recovery_required",
+            "ORG_AUTHORITY_REJECTED",
+          );
+          return scimError(c, 409, "Organization authority rejected SCIM user reactivation.");
+        }
+        await advanceJournal("organization_member_upserted");
+      }
+
+      const stmts: D1PreparedStatement[] = [
         c.env.DB.prepare(
-          `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ? WHERE org_id = ? AND user_id = ?`,
-        ).bind(nowIso, scim.orgId, userId),
-        c.env.DB.prepare(`DELETE FROM w7_org_group_members WHERE org_id = ? AND user_id = ?`).bind(
-          scim.orgId,
-          userId,
-        ),
-        c.env.DB.prepare(
-          `UPDATE w7_ownership_transfers SET status = 'cancelled' WHERE org_id = ? AND status = 'pending' AND (from_user_id = ? OR to_user_id = ?)`,
-        ).bind(scim.orgId, userId, userId),
-        c.env.DB.prepare(
-          `DELETE FROM room_roles WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
-        ).bind(scim.orgId, userId),
-        c.env.DB.prepare(
-          `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
-        ).bind(nowIso, scim.orgId, userId),
-        c.env.DB.prepare(
-          `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
-        ).bind(nowIso, scim.orgId, userId),
-        c.env.DB.prepare(
-          `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
-        ).bind(nowIso, scim.orgId, userId),
-        c.env.DB.prepare(
-          `UPDATE mcp_oauth_grants SET status = 'denied' WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
-        ).bind(scim.orgId, userId),
-      );
-    } else if (nextActive === true) {
-      stmts.push(
-        c.env.DB.prepare(
-          `UPDATE w7_org_role_bindings SET status = 'active', updated_at = ? WHERE org_id = ? AND user_id = ?`,
-        ).bind(nowIso, scim.orgId, userId),
-      );
-      const bindingRow = await c.env.DB.prepare(
-        `SELECT role, room_scope_json FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
-      )
-        .bind(scim.orgId, userId)
-        .first<{ role: string; room_scope_json: string }>();
-      if (bindingRow?.role === "guest") {
-        for (const scopedRoomId of safeParseStringArray(bindingRow.room_scope_json)) {
+          `UPDATE organization_human_memberships SET status = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`,
+        ).bind(finalStatus, nowIso, scim.orgId, userId),
+      ];
+
+      if (nextDisplayName !== undefined) {
+        const multiOrgRow = await c.env.DB.prepare(
+          `SELECT COUNT(DISTINCT org_id) AS n FROM organization_human_memberships WHERE user_id = ? AND status = 'active'`,
+        )
+          .bind(userId)
+          .first<{ n: number }>();
+        if (Number(multiOrgRow?.n ?? 0) <= 1) {
           stmts.push(
-            c.env.DB.prepare(
-              `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
-               VALUES (?, ?, 'human', ?, 'member')
-               ON CONFLICT(org_id, room_id, actor_type, actor_id) DO UPDATE SET role = 'member'`,
-            ).bind(scim.orgId, scopedRoomId, userId),
+            c.env.DB.prepare(`UPDATE human_users SET display_name = ? WHERE id = ?`).bind(
+              finalDisplayName,
+              userId,
+            ),
           );
         }
       }
+
+      if (nextActive === false) {
+        stmts.push(
+          c.env.DB.prepare(
+            `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ? WHERE org_id = ? AND user_id = ?`,
+          ).bind(nowIso, scim.orgId, userId),
+          c.env.DB.prepare(
+            `DELETE FROM w7_org_group_members WHERE org_id = ? AND user_id = ?`,
+          ).bind(scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE w7_ownership_transfers SET status = 'cancelled' WHERE org_id = ? AND status = 'pending' AND (from_user_id = ? OR to_user_id = ?)`,
+          ).bind(scim.orgId, userId, userId),
+          c.env.DB.prepare(
+            `DELETE FROM room_roles WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+          ).bind(scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+          ).bind(nowIso, scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+          ).bind(nowIso, scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
+          ).bind(nowIso, scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE mcp_oauth_grants SET status = 'denied' WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
+          ).bind(scim.orgId, userId),
+        );
+      } else if (nextActive === true) {
+        stmts.push(
+          c.env.DB.prepare(
+            `UPDATE w7_org_role_bindings SET status = 'active', updated_at = ? WHERE org_id = ? AND user_id = ?`,
+          ).bind(nowIso, scim.orgId, userId),
+        );
+        const bindingRow = await c.env.DB.prepare(
+          `SELECT role, room_scope_json FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
+        )
+          .bind(scim.orgId, userId)
+          .first<{ role: string; room_scope_json: string }>();
+        if (bindingRow?.role === "guest") {
+          for (const scopedRoomId of safeParseStringArray(bindingRow.room_scope_json)) {
+            stmts.push(
+              c.env.DB.prepare(
+                `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+               VALUES (?, ?, 'human', ?, 'member')
+               ON CONFLICT(org_id, room_id, actor_type, actor_id) DO UPDATE SET role = 'member'`,
+              ).bind(scim.orgId, scopedRoomId, userId),
+            );
+          }
+        }
+      }
+
+      await advanceJournal("local_commit_intent");
+      try {
+        await c.env.DB.batch(stmts);
+      } catch {
+        await advanceJournal("local_commit", "recovery_required", "D1_COMMIT_FAILED");
+        return scimError(c, 502, "SCIM membership update needs recovery.");
+      }
+      await advanceJournal("local_state_committed");
+
+      await recordScimActionAudit(c.env, {
+        operationId,
+        orgId: scim.orgId,
+        userId,
+        actorId: scim.tokenId,
+        operation: "update",
+        metadata: { active: finalStatus === "active" },
+      });
+      await advanceJournal("completed", "completed");
+
+      return c.json(
+        formatScimUser({
+          user_id: userId,
+          display_name: finalDisplayName,
+          status: finalStatus,
+          created_at: existing.created_at,
+          updated_at: nowIso,
+          user_name: finalUserName,
+          external_id: finalExternalId ?? userId,
+        }),
+      );
+    } catch (error) {
+      const candidate = error instanceof Error ? error.message : "";
+      const errorCode = /^(SCIM|ORG|AUDIT)_[A-Z0-9_]+$/.test(candidate)
+        ? candidate
+        : "SCIM_OPERATION_FAILED";
+      try {
+        await advanceJournal("live_operation_interrupted", "recovery_required", errorCode);
+      } catch (journalError) {
+        const journalCode = journalError instanceof Error ? journalError.message : "";
+        if (journalCode === "SCIM_RECOVERY_CLAIM_LOST") {
+          return scimError(c, 409, "SCIM operation claim changed; reload the operation.");
+        }
+        return scimError(
+          c,
+          503,
+          "SCIM state may be partially applied; recovery journal is temporarily unavailable.",
+        );
+      }
+      return scimError(c, 502, "SCIM operation stopped and requires recovery.");
     }
-
-    await c.env.DB.batch(stmts);
-
-    await recordSensitiveAuditIfEnabled(c.env, {
-      orgId: scim.orgId,
-      actorType: "system",
-      actorId: scim.tokenId,
-      category: "role.change",
-      action: "w7.scim.user.patch",
-      targetType: "user",
-      targetId: userId,
-      metadata: { active: finalStatus === "active" },
-    });
-
-    return c.json(
-      formatScimUser({
-        user_id: userId,
-        display_name: finalDisplayName,
-        status: finalStatus,
-        created_at: existing.created_at,
-        updated_at: nowIso,
-        user_name: finalUserName,
-        external_id: finalExternalId ?? userId,
-      }),
-    );
   };
 
   app.patch("/v1/scim/v2/Users/:userId", handleScimUserUpdate);
@@ -3474,78 +4727,178 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
 
     const existingProfile = scimProfiles.find((p) => p.userId === userId);
     const nowIso = new Date().toISOString();
-
-    if (orgRow?.created_by_user_id) {
-      let doRes: { decision: "ALLOW" | "DENY"; reason: string };
-      try {
-        doRes = await orgStub.removeHumanMember({
-          orgId: scim.orgId,
-          actorType: "human",
-          actorId: orgRow.created_by_user_id,
-          targetUserId: userId,
-        });
-      } catch {
-        return scimError(c, 502, "Organization authority unavailable.");
-      }
-      if (doRes.decision !== "ALLOW") {
-        return scimError(c, 409, "Organization authority rejected SCIM user removal.");
-      }
-    }
-
-    await orgStub.deleteScimProfile(scim.orgId, userId);
-
-    await c.env.DB.batch([
-      c.env.DB.prepare(
-        `UPDATE organization_human_memberships SET status = 'removed', updated_at = ? WHERE org_id = ? AND user_id = ?`,
-      ).bind(nowIso, scim.orgId, userId),
-      c.env.DB.prepare(
-        `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ? WHERE org_id = ? AND user_id = ?`,
-      ).bind(nowIso, scim.orgId, userId),
-      c.env.DB.prepare(`DELETE FROM w7_org_group_members WHERE org_id = ? AND user_id = ?`).bind(
-        scim.orgId,
-        userId,
-      ),
-      c.env.DB.prepare(
-        `UPDATE w7_ownership_transfers SET status = 'cancelled' WHERE org_id = ? AND status = 'pending' AND (from_user_id = ? OR to_user_id = ?)`,
-      ).bind(scim.orgId, userId, userId),
-      c.env.DB.prepare(
-        `DELETE FROM room_roles WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
-      ).bind(scim.orgId, userId),
-      c.env.DB.prepare(
-        `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
-      ).bind(nowIso, scim.orgId, userId),
-      c.env.DB.prepare(
-        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
-      ).bind(nowIso, scim.orgId, userId),
-      c.env.DB.prepare(
-        `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
-      ).bind(nowIso, scim.orgId, userId),
-      c.env.DB.prepare(
-        `UPDATE mcp_oauth_grants SET status = 'denied' WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
-      ).bind(scim.orgId, userId),
-    ]);
-
-    await recordSensitiveAuditIfEnabled(c.env, {
-      orgId: scim.orgId,
-      actorType: "system",
-      actorId: scim.tokenId,
-      category: "role.change",
-      action: "w7.scim.user.delete",
-      targetType: "user",
-      targetId: userId,
-    });
-
-    return c.json(
-      formatScimUser({
-        user_id: userId,
-        display_name: existing.display_name,
-        status: "removed",
-        created_at: existing.created_at,
-        updated_at: nowIso,
-        user_name: existingProfile?.userName ?? existing.display_name,
-        external_id: existingProfile?.externalId ?? userId,
-      }),
+    const operationId = await scimRecoveryOperationId(
+      scim.orgId,
+      "delete",
+      userId,
+      {},
+      c.req.header("idempotency-key"),
     );
+    let begin: ScimRecoveryBeginResult;
+    try {
+      begin = await beginScimRecoveryOperation(c.env, {
+        operationId,
+        orgId: scim.orgId,
+        userId,
+        operation: "delete",
+        intent: {
+          version: 1,
+          kind: "delete",
+          actorId: orgRow?.created_by_user_id ?? null,
+          tokenId: scim.tokenId,
+          timestamp: nowIso,
+        },
+      });
+    } catch {
+      return scimError(c, 502, "SCIM recovery journal is unavailable.");
+    }
+    if (begin.state === "completed") {
+      return c.json(
+        formatScimUser({
+          user_id: userId,
+          display_name: existing.display_name,
+          status: "removed",
+          created_at: existing.created_at,
+          updated_at: existing.updated_at,
+          user_name: existingProfile?.userName ?? existing.display_name,
+          external_id: existingProfile?.externalId ?? userId,
+        }),
+      );
+    }
+    if (begin.state !== "claimed") {
+      const message =
+        begin.state === "busy"
+          ? "SCIM operation is already in progress."
+          : begin.state === "recovery_required"
+            ? "SCIM operation requires operator recovery."
+            : begin.state === "failed"
+              ? "SCIM operation already failed; submit a new request identity."
+              : "Idempotency identity conflicts with a different SCIM intent.";
+      return scimError(c, 409, message);
+    }
+    const advanceJournal = (
+      phase: string,
+      status: ScimRecoveryStatus = "pending",
+      errorCode: string | null = null,
+    ) =>
+      advanceScimRecoveryOperation(c.env, operationId, begin.claimToken, phase, status, errorCode);
+
+    try {
+      if (orgRow?.created_by_user_id) {
+        let doRes: { decision: "ALLOW" | "DENY"; reason: string };
+        await advanceJournal("organization_remove_intent");
+        try {
+          doRes = await orgStub.removeHumanMember({
+            orgId: scim.orgId,
+            actorType: "human",
+            actorId: orgRow.created_by_user_id,
+            targetUserId: userId,
+          });
+        } catch {
+          await advanceJournal(
+            "organization_remove",
+            "recovery_required",
+            "ORG_AUTHORITY_UNAVAILABLE",
+          );
+          return scimError(c, 502, "Organization authority unavailable.");
+        }
+        if (doRes.decision !== "ALLOW") {
+          await advanceJournal(
+            "organization_remove_rejected",
+            "recovery_required",
+            "ORG_AUTHORITY_REJECTED",
+          );
+          return scimError(c, 409, "Organization authority rejected SCIM user removal.");
+        }
+        await advanceJournal("organization_member_removed");
+      }
+
+      await advanceJournal("profile_delete_intent");
+      try {
+        await orgStub.deleteScimProfile(scim.orgId, userId);
+      } catch {
+        await advanceJournal("profile_delete", "recovery_required", "ORG_AUTHORITY_UNAVAILABLE");
+        return scimError(c, 502, "SCIM profile removal needs recovery.");
+      }
+      await advanceJournal("profile_deleted");
+
+      await advanceJournal("local_commit_intent");
+      try {
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `UPDATE organization_human_memberships SET status = 'removed', updated_at = ? WHERE org_id = ? AND user_id = ?`,
+          ).bind(nowIso, scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ? WHERE org_id = ? AND user_id = ?`,
+          ).bind(nowIso, scim.orgId, userId),
+          c.env.DB.prepare(
+            `DELETE FROM w7_org_group_members WHERE org_id = ? AND user_id = ?`,
+          ).bind(scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE w7_ownership_transfers SET status = 'cancelled' WHERE org_id = ? AND status = 'pending' AND (from_user_id = ? OR to_user_id = ?)`,
+          ).bind(scim.orgId, userId, userId),
+          c.env.DB.prepare(
+            `DELETE FROM room_roles WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+          ).bind(scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+          ).bind(nowIso, scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+          ).bind(nowIso, scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
+          ).bind(nowIso, scim.orgId, userId),
+          c.env.DB.prepare(
+            `UPDATE mcp_oauth_grants SET status = 'denied' WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
+          ).bind(scim.orgId, userId),
+        ]);
+      } catch {
+        await advanceJournal("local_commit", "recovery_required", "D1_COMMIT_FAILED");
+        return scimError(c, 502, "SCIM membership removal needs recovery.");
+      }
+      await advanceJournal("local_state_committed");
+
+      await recordScimActionAudit(c.env, {
+        operationId,
+        orgId: scim.orgId,
+        userId,
+        actorId: scim.tokenId,
+        operation: "delete",
+      });
+      await advanceJournal("completed", "completed");
+
+      return c.json(
+        formatScimUser({
+          user_id: userId,
+          display_name: existing.display_name,
+          status: "removed",
+          created_at: existing.created_at,
+          updated_at: nowIso,
+          user_name: existingProfile?.userName ?? existing.display_name,
+          external_id: existingProfile?.externalId ?? userId,
+        }),
+      );
+    } catch (error) {
+      const candidate = error instanceof Error ? error.message : "";
+      const errorCode = /^(SCIM|ORG|AUDIT)_[A-Z0-9_]+$/.test(candidate)
+        ? candidate
+        : "SCIM_OPERATION_FAILED";
+      try {
+        await advanceJournal("live_operation_interrupted", "recovery_required", errorCode);
+      } catch (journalError) {
+        const journalCode = journalError instanceof Error ? journalError.message : "";
+        if (journalCode === "SCIM_RECOVERY_CLAIM_LOST") {
+          return scimError(c, 409, "SCIM operation claim changed; reload the operation.");
+        }
+        return scimError(
+          c,
+          503,
+          "SCIM state may be partially applied; recovery journal is temporarily unavailable.",
+        );
+      }
+      return scimError(c, 502, "SCIM operation stopped and requires recovery.");
+    }
   });
 
   // Scheduled Audit Exports

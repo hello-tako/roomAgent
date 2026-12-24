@@ -18,11 +18,63 @@ const OUTBOUND_TIMEOUT_MS = 5_000;
 const DOH_TIMEOUT_MS = 2_000;
 const OUTBOUND_CONCURRENCY = 4;
 
+/** Stable reason used whenever a Worker lacks a real socket-pinning egress provider. */
+export const WORKERS_SOCKET_PINNING_UNAVAILABLE = "WORKERS_SOCKET_PINNING_UNAVAILABLE";
+
+/** A fetch function alone is not an egress capability; the provider must be explicit. */
+export type TrustedEgressProvider = {
+  kind: "trusted" | "test";
+  fetcher: typeof fetch;
+};
+
+export function resolveTrustedEgressProvider(
+  provider: TrustedEgressProvider | undefined,
+): TrustedEgressProvider | { ok: false; reason: typeof WORKERS_SOCKET_PINNING_UNAVAILABLE } {
+  if (!provider || typeof provider.fetcher !== "function") {
+    return { ok: false, reason: WORKERS_SOCKET_PINNING_UNAVAILABLE };
+  }
+  return provider;
+}
+
 export class WebhookKeyMissingError extends Error {
   constructor() {
     super("WEBHOOK_ENCRYPTION_KEY_MISSING");
     this.name = "WebhookKeyMissingError";
   }
+}
+
+async function readBoundedRequestBody(req: Request, maxBytes: number): Promise<string | null> {
+  const declared = req.headers.get("content-length");
+  if (declared !== null && declared.trim() !== "") {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > maxBytes) return null;
+  }
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 export async function fetchWithTimeout(
@@ -458,10 +510,10 @@ export async function verifyNoDnsRebindBeforeSend(
  * Wraps an outbound fetcher with pre-send DNS-rebinding verification and strict hostname + IP-set
  * validation without leaking internal metadata headers to external endpoints.
  *
- * Note: Cloudflare Workers `fetch` lacks socket-level IP pinning, so this wrapper re-validates DNS
- * immediately before send and relies on Cloudflare's edge egress block against private IPs to close
- * the remaining TOCTOU window. Self-hosted or non-Workers runtimes should route untrusted egress
- * through a pinning proxy.
+ * Note: this validates a caller-supplied fetch boundary only. Cloudflare Workers `fetch` lacks
+ * socket-level IP pinning; callers must not use this wrapper as proof that a Worker request is
+ * pinned. Worker production egress is therefore fail-closed in dispatchOrgWebhooks below until a
+ * real proxy/binding contract is supplied.
  */
 export function createIpPinnedFetch(
   fetcher: typeof fetch,
@@ -637,6 +689,7 @@ export async function dispatchOrgWebhooks(
   payload: Record<string, unknown>,
   fetcher: typeof fetch = fetch,
   timeoutMs: number = OUTBOUND_TIMEOUT_MS,
+  egressProvider?: TrustedEgressProvider,
 ): Promise<{ attempted: number; delivered: number; failed: number; blocked: number }> {
   const rows = await env.DB.prepare(
     `SELECT id, org_id, url, signing_secret, events_json, consecutive_failures
@@ -694,6 +747,8 @@ export async function dispatchOrgWebhooks(
         payload,
         fetcher,
         timeoutMs,
+        undefined,
+        egressProvider,
       );
       if (outcome) {
         if (outcome === "delivered") {
@@ -705,10 +760,19 @@ export async function dispatchOrgWebhooks(
       attempted += 1;
       const deliveryId = createId("whd");
       const nowIso = new Date().toISOString();
-      const urlCheck =
-        fetcher === fetch
-          ? await resolveAndAssertSafeWebhookUrl(endpoint.url, fetcher)
-          : assertSafeWebhookUrl(endpoint.url);
+      const egress = resolveTrustedEgressProvider(egressProvider);
+      if ("ok" in egress) {
+        blocked += 1;
+        await env.DB.prepare(
+          `INSERT INTO webhook_deliveries
+             (id, org_id, endpoint_id, event_id, event_type, status, last_error, created_at)
+           VALUES (?, ?, ?, ?, ?, 'blocked_ssrf', ?, ?)`,
+        )
+          .bind(deliveryId, orgId, endpoint.id, eventId, eventType, egress.reason, nowIso)
+          .run();
+        continue;
+      }
+      const urlCheck = await resolveAndAssertSafeWebhookUrl(endpoint.url, fetcher);
       if (!urlCheck.ok) {
         blocked += 1;
         await env.DB.prepare(
@@ -733,7 +797,7 @@ export async function dispatchOrgWebhooks(
           : await revealSigningSecret(env, endpoint.signing_secret);
         const sig = await signWebhookPayload(plainSecret, ts, rawBody);
         const res = await fetchWithTimeout(
-          fetcher,
+          egress.fetcher,
           urlCheck.url.toString(),
           {
             method: "POST",
@@ -1275,18 +1339,13 @@ export function registerWebhookRoutes(app: ApiApp): void {
       );
     }
 
-    let rawBody: string;
+    let rawBody: string | null;
     try {
-      rawBody = await c.req.text();
+      rawBody = await readBoundedRequestBody(c.req.raw, MAX_INBOUND_BODY_BYTES);
     } catch {
-      return c.json(
-        {
-          error: { code: "INVALID_INPUT", message: "Could not read body.", request_id: requestId },
-        },
-        400,
-      );
+      rawBody = null;
     }
-    if (new TextEncoder().encode(rawBody).byteLength > MAX_INBOUND_BODY_BYTES) {
+    if (rawBody === null) {
       return c.json(
         {
           error: {
@@ -1381,8 +1440,7 @@ export function registerWebhookRoutes(app: ApiApp): void {
     // L2: Derive deterministic idempotency key from verified v1 signature when x-idempotency-key is absent.
     const v1Match = /v1=([0-9a-f]{64})/i.exec(sigHeader ?? "");
     const sigKey = v1Match?.[1] ? v1Match[1].slice(0, 32).toLowerCase() : randomHex(8);
-    const idempotencyKey =
-      c.req.header("x-idempotency-key")?.trim() || `inh_${hook.id.slice(-12)}_${sigKey}`;
+    const idempotencyKey = `inh_${hook.id.slice(-12)}_${sigKey}`;
 
     if (hook.target_action === "task.create") {
       const title = typeof payload.title === "string" ? payload.title.trim().slice(0, 120) : "";

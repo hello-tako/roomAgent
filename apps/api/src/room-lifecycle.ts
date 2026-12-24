@@ -394,6 +394,8 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
         "v11_room_email_channels",
         "v14_agent_turn_runs",
         "v14_budget_reservations",
+        "w7_usage_events",
+        "v14_ambient_lead_claims",
         "v14_ambient_eval_log",
         "mission_runs",
         "agent_working_state",
@@ -565,6 +567,9 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
         ).bind(orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
         env.DB.prepare(
           `DELETE FROM w5_tool_sync_deliveries WHERE org_id=? AND connector_id IN (SELECT id FROM w5_tool_connectors WHERE org_id=? AND room_id=?) ${purgeGuard}`,
+        ).bind(orgId, orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
+        env.DB.prepare(
+          `DELETE FROM w5_tool_sync_delivery_claims WHERE org_id=? AND connector_id IN (SELECT id FROM w5_tool_connectors WHERE org_id=? AND room_id=?) ${purgeGuard}`,
         ).bind(orgId, orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
         env.DB.prepare(
           `DELETE FROM w5_tool_connectors WHERE org_id=? AND room_id=? ${purgeGuard}`,

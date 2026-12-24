@@ -19,6 +19,16 @@ on:
         required: true
         default: true
         type: boolean
+      candidate_sha:
+        description: "Approved immutable commit SHA to stage (40 hex characters)"
+        required: false
+        default: ""
+        type: string
+      confirm_staging:
+        description: "Type DEPLOY_STAGING to confirm a live staging deploy (required when dry_run is false)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -44,6 +54,26 @@ jobs:
               ;;
           esac
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+          fetch-depth: 1
+      - name: Require immutable candidate SHA
+        env:
+          CANDIDATE_SHA: "${{ inputs.candidate_sha || github.sha }}"
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "candidate_sha must be a full 40-character commit SHA" >&2; exit 1; }
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA" || { echo "checked out commit does not match candidate_sha" >&2; exit 1; }
+      - name: Require explicit staging confirmation
+        if: ${{ inputs.dry_run == false }}
+        env:
+          CONFIRM_STAGING: "${{ inputs.confirm_staging }}"
+        run: |
+          if [ "$CONFIRM_STAGING" != "DEPLOY_STAGING" ]; then
+            echo "Refusing live staging deploy: confirm_staging must be DEPLOY_STAGING when dry_run is false." >&2
+            exit 1
+          fi
+          echo "Staging confirmation verified."
       - uses: pnpm/action-setup@v4
         with:
           version: 10.33.2
@@ -65,6 +95,8 @@ jobs:
           python3 scripts/d1_preflight.py manifest
           python3 scripts/d1_preflight.py config
           python3 scripts/test-migrations.py
+          python3 scripts/test-d1-preflight.py
+          python3 scripts/test-capture-d1-evidence.py
           pnpm --filter @ai-company/api types
           pnpm typecheck
           pnpm test
@@ -92,16 +124,92 @@ jobs:
           pnpm --filter @ai-company/landing build
           pnpm --filter @ai-company/web build
           pnpm --filter @ai-company/admin build
-      - name: Apply staging D1 migrations before API deploy
+      - name: Produce staging D1 target identity before migration
         if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
         env:
-          # Uses a staging-scoped Cloudflare API token stored in GitHub Environment secrets
-          # (Cloudflare Workers deploy does not support GitHub OIDC federation directly).
+          STAGING_D1_TARGET_FILE: "${{ runner.temp }}/staging-d1-target.json"
+        run: |
+          set -euo pipefail
+          python3 scripts/d1_preflight.py prepare-target --environment staging --config apps/api/wrangler.kumiro.staging.jsonc --out "$STAGING_D1_TARGET_FILE"
+          test -s "$STAGING_D1_TARGET_FILE"
+      - name: Capture read-only staging D1 evidence and Time Travel bookmark before migration
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
           CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_STAGING_API_TOKEN }}"
           CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
           WRANGLER_SEND_METRICS: "false"
+          STAGING_D1_TARGET_FILE: "${{ runner.temp }}/staging-d1-target.json"
+          STAGING_D1_EVIDENCE_DIR: "${{ runner.temp }}/staging-d1-preflight"
+          STAGING_D1_BACKUP_BOOKMARK_FILE: "${{ runner.temp }}/staging-d1-backup-bookmark.json"
         run: |
+          set -euo pipefail
+          test -s "$STAGING_D1_TARGET_FILE" || { echo "Missing staging D1 identity evidence; refusing migration." >&2; exit 1; }
+          python3 scripts/capture-d1-evidence.py --target "$STAGING_D1_TARGET_FILE" --config apps/api/wrangler.kumiro.staging.jsonc --out-dir "$STAGING_D1_EVIDENCE_DIR" --bookmark-out "$STAGING_D1_BACKUP_BOOKMARK_FILE"
+          test -s "$STAGING_D1_BACKUP_BOOKMARK_FILE" || { echo "Missing verified staging pre-migration recovery bookmark; refusing migration." >&2; exit 1; }
+      - name: Verify staging D1 preflight evidence, then apply migrations
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
+          CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_STAGING_API_TOKEN }}"
+          CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
+          WRANGLER_SEND_METRICS: "false"
+          STAGING_D1_TARGET_FILE: "${{ runner.temp }}/staging-d1-target.json"
+          STAGING_D1_EVIDENCE_DIR: "${{ runner.temp }}/staging-d1-preflight"
+          STAGING_D1_BACKUP_BOOKMARK_FILE: "${{ runner.temp }}/staging-d1-backup-bookmark.json"
+        run: |
+          set -euo pipefail
+          for evidence in account info ledger schema foreign_keys; do
+            test -s "$STAGING_D1_EVIDENCE_DIR/$evidence.json" || { echo "Missing staging D1 evidence: $evidence.json" >&2; exit 1; }
+          done
+          test -s "$STAGING_D1_BACKUP_BOOKMARK_FILE" || { echo "Missing verified staging pre-migration recovery bookmark; refusing migration." >&2; exit 1; }
+          python3 scripts/d1_preflight.py verify --environment staging --target "$STAGING_D1_TARGET_FILE" --config apps/api/wrangler.kumiro.staging.jsonc --evidence-dir "$STAGING_D1_EVIDENCE_DIR" --out "$RUNNER_TEMP/staging-preflight-before.json"
           pnpm --filter @ai-company/api exec wrangler d1 migrations apply kumiro-db --remote --config wrangler.kumiro.staging.jsonc
+      - name: Preserve staging D1 preflight evidence and recovery bookmark
+        if: ${{ always() && inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-d1-preflight-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/staging-d1-preflight/
+            ${{ runner.temp }}/staging-d1-backup-bookmark.json
+            ${{ runner.temp }}/staging-preflight-before.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Capture staging D1 postflight evidence
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
+          CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_STAGING_API_TOKEN }}"
+          CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
+          WRANGLER_SEND_METRICS: "false"
+          STAGING_D1_TARGET_FILE: "${{ runner.temp }}/staging-d1-target.json"
+          STAGING_D1_EVIDENCE_DIR: "${{ runner.temp }}/staging-d1-postflight"
+          STAGING_D1_BACKUP_BOOKMARK_FILE: "${{ runner.temp }}/staging-d1-postflight-bookmark.json"
+        run: |
+          set -euo pipefail
+          test -s "$STAGING_D1_TARGET_FILE" || { echo "Missing staging postflight target identity; refusing promotion." >&2; exit 1; }
+          python3 scripts/capture-d1-evidence.py --target "$STAGING_D1_TARGET_FILE" --config apps/api/wrangler.kumiro.staging.jsonc --out-dir "$STAGING_D1_EVIDENCE_DIR" --bookmark-out "$STAGING_D1_BACKUP_BOOKMARK_FILE"
+          test -s "$STAGING_D1_BACKUP_BOOKMARK_FILE" || { echo "Missing staging postflight Time Travel bookmark; refusing promotion." >&2; exit 1; }
+      - name: Verify staging D1 integrity after migrations
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
+          STAGING_D1_TARGET_FILE: "${{ runner.temp }}/staging-d1-target.json"
+          STAGING_D1_EVIDENCE_DIR: "${{ runner.temp }}/staging-d1-postflight"
+        run: |
+          set -euo pipefail
+          for evidence in account info ledger schema foreign_keys; do
+            test -s "$STAGING_D1_EVIDENCE_DIR/$evidence.json" || { echo "Missing staging postflight evidence: $evidence.json" >&2; exit 1; }
+          done
+          python3 scripts/d1_preflight.py verify --environment staging --target "$STAGING_D1_TARGET_FILE" --config apps/api/wrangler.kumiro.staging.jsonc --evidence-dir "$STAGING_D1_EVIDENCE_DIR" --out "$RUNNER_TEMP/staging-preflight-after.json"
+      - name: Preserve staging D1 postflight evidence and recovery bookmark
+        if: ${{ always() && inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-d1-postflight-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/staging-d1-postflight/
+            ${{ runner.temp }}/staging-d1-postflight-bookmark.json
+            ${{ runner.temp }}/staging-preflight-after.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Deploy or dry-run staging Workers (never touches prod or legacy apps/api/wrangler.jsonc)
         env:
           CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_STAGING_API_TOKEN }}"

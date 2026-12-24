@@ -14,6 +14,7 @@ import { runCli as runConnectCli } from "@kumiro/connect/cli";
 import { KUMIRO_CLI_VERSION } from "./index.js";
 import {
   DEFAULT_API_BASE_URL,
+  assertSafeConfigPath,
   defaultDaemonConfigPath,
   loginWithDeviceFlow,
   PAIR_AGENT_KINDS,
@@ -182,7 +183,9 @@ export async function runKumiroCli(
 
     const jsonMode = flags.json === true;
     const homeDir = strFlag(flags, "home") ?? options.homeDir ?? homedir();
-    const configPath = strFlag(flags, "config") ?? defaultDaemonConfigPath(homeDir);
+    const configPath = assertSafeConfigPath(
+      strFlag(flags, "config") ?? defaultDaemonConfigPath(homeDir),
+    );
     const allowLocalhost = flags["allow-localhost"] === true;
 
     if (command === "pair") {
@@ -224,7 +227,7 @@ export async function runKumiroCli(
         workspaceDir: strFlag(flags, "workspace-dir"),
         repoRoot: strFlag(flags, "repo-root"),
         worktreeDir: strFlag(flags, "worktree-dir"),
-        configPath,
+        configPath: assertSafeConfigPath(configPath),
         homeDir,
         allowLocalhost,
         timeoutMs: numFlag(flags, "timeout-ms"),

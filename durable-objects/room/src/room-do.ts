@@ -1759,26 +1759,6 @@ export class RoomDO extends DurableObject<RoomEnv> {
             { allowAgentWakes: true },
           );
         }
-        this.ctx.waitUntil(
-          Promise.allSettled(
-            activeTargets.map((employeeId) =>
-              this.env.AGENT.getByName(`agent:${input.orgId}:${employeeId}`).pushStreamEvent({
-                orgId: input.orgId,
-                employeeId,
-                type: "room.message",
-                data: {
-                  ...applied.envelope.data,
-                  room_id: input.roomId,
-                  room_seq: applied.envelope.seq,
-                  event_type: input.type,
-                  target_employee_id: employeeId,
-                  mentions_json: JSON.stringify([employeeId]),
-                  body: wakeBody,
-                },
-              }),
-            ),
-          ).then(() => undefined),
-        );
       }
     }
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
@@ -3245,6 +3225,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
       cmd.actorId,
     )[0];
     if (!prev) return fail("NOT_DELIVERED");
+    if (prev.status === cmd.status && (prev.status === "done" || prev.status === "failed")) {
+      return { ...allow(this.seq()), status: prev.status, updatedAt: at };
+    }
     if (prev.status === "done" || prev.status === "failed") {
       return fail("INVALID_TRANSITION", prev.status);
     }
@@ -4714,13 +4697,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
         last_actor_id TEXT NOT NULL,
         source_bridge_id TEXT,
         email_loop_depth INTEGER NOT NULL DEFAULT 0,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        created_at_ms INTEGER NOT NULL
+	        attempts INTEGER NOT NULL DEFAULT 0,
+	        delivery_status TEXT NOT NULL DEFAULT 'pending',
+	        lease_until_ms INTEGER NOT NULL DEFAULT 0,
+	        next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
+	        stream_accepted INTEGER NOT NULL DEFAULT 0,
+	        queue_accepted INTEGER NOT NULL DEFAULT 0,
+	        created_at_ms INTEGER NOT NULL
       )`,
       `CREATE INDEX IF NOT EXISTS room_wake_outbox_due_idx
         ON room_wake_outbox (coalesce_until_ms ASC)`,
-      `CREATE UNIQUE INDEX IF NOT EXISTS room_wake_outbox_target_lane_uq
-        ON room_wake_outbox (target_employee_id, lane)`,
       `CREATE TABLE IF NOT EXISTS room_wake_rate_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         created_at_ms INTEGER NOT NULL
@@ -4729,6 +4715,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
     }
+    this.ctx.storage.sql.exec(`DROP INDEX IF EXISTS room_wake_outbox_target_lane_uq`);
+    this.ctx.storage.sql.exec(
+      `CREATE INDEX IF NOT EXISTS room_wake_outbox_target_lane_idx
+       ON room_wake_outbox (target_employee_id, lane, delivery_status)`,
+    );
     this.ctx.storage.sql.exec(
       `CREATE TABLE IF NOT EXISTS ws_tickets (
         ticket_hash TEXT PRIMARY KEY,
@@ -4773,13 +4764,25 @@ export class RoomDO extends DurableObject<RoomEnv> {
         // Upgraded.
       }
     }
-    try {
-      this.ctx.storage.sql.exec(
-        `ALTER TABLE room_wake_outbox ADD COLUMN email_loop_depth INTEGER NOT NULL DEFAULT 0`,
-      );
-    } catch {
-      // Upgraded.
+    for (const alter of [
+      `email_loop_depth INTEGER NOT NULL DEFAULT 0`,
+      `delivery_status TEXT NOT NULL DEFAULT 'pending'`,
+      `lease_until_ms INTEGER NOT NULL DEFAULT 0`,
+      `next_retry_at_ms INTEGER NOT NULL DEFAULT 0`,
+      `stream_accepted INTEGER NOT NULL DEFAULT 0`,
+      `queue_accepted INTEGER NOT NULL DEFAULT 0`,
+    ]) {
+      try {
+        this.ctx.storage.sql.exec(`ALTER TABLE room_wake_outbox ADD COLUMN ${alter}`);
+      } catch {
+        // Upgraded.
+      }
     }
+    this.ctx.storage.sql.exec(
+      `UPDATE room_wake_outbox
+	       SET stream_accepted = 1, queue_accepted = 1
+	       WHERE delivery_status = 'sent' AND stream_accepted = 0 AND queue_accepted = 0`,
+    );
   }
 
   private ensureRoomStateRow(): void {
@@ -5444,14 +5447,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
       mcpEventData?: RoomData;
       emailLoopDepth?: number;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const v7Enabled = this.isV7Enabled();
     const mcpEventsEnabled =
       v7Enabled ||
       isUltraFlagEnabled(this.env, "V11_MCP_2_CIMD_ENABLED") ||
       isUltraFlagEnabled(this.env, "V11_KNOCK_PAIR_ENABLED");
     if (!this.env.AGENT_DELIVERY || (!v7Enabled && !mcpEventsEnabled)) {
-      return;
+      return false;
     }
     try {
       const wantBridges = v7Enabled && options?.includeBridges !== false && body.trim().length > 0;
@@ -5462,7 +5465,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         options?.includeMcpEvents === true &&
         Boolean(this.env.DB);
       if (!wantBridges && !wantWakes && !wantMcpEvents) {
-        return;
+        return false;
       }
 
       const targetChunks: string[][] = [];
@@ -5795,7 +5798,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
       }
 
-      if (jobs.length === 0) return;
+      if (jobs.length === 0) return false;
 
       const queue = this.env.AGENT_DELIVERY;
       const hasSendBatch = typeof (queue as { sendBatch?: unknown }).sendBatch === "function";
@@ -5809,8 +5812,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
           }
         }
       }
-    } catch {
-      // Queue / migration table may be absent in isolated legacy DO unit tests.
+      return true;
+    } catch (error) {
+      throw error;
     }
   }
 
@@ -5856,11 +5860,20 @@ export class RoomDO extends DurableObject<RoomEnv> {
           mentioned,
           at,
         };
-        const existing = this.ctx.storage.sql
-          .exec<{ id: string; events_json: string; event_count: number; email_loop_depth: number }>(
+        let existing = this.ctx.storage.sql
+          .exec<{
+            id: string;
+            events_json: string;
+            event_count: number;
+            email_loop_depth: number;
+          }>(
             `SELECT id, events_json, event_count, email_loop_depth
              FROM room_wake_outbox
              WHERE target_employee_id = ? AND lane = ?
+               AND delivery_status = 'pending'
+               AND stream_accepted = 0 AND queue_accepted = 0
+               AND lease_until_ms = 0
+             ORDER BY created_at_ms DESC
              LIMIT 1`,
             targetEmp,
             lane,
@@ -5959,6 +5972,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
       last_actor_id: string;
       source_bridge_id: string | null;
       email_loop_depth: number;
+      attempts: number;
+      delivery_status: string;
+      lease_until_ms: number;
+      next_retry_at_ms: number;
+      stream_accepted: number;
+      queue_accepted: number;
     };
     let rows: OutboxRow[];
     try {
@@ -5967,18 +5986,25 @@ export class RoomDO extends DurableObject<RoomEnv> {
           force
             ? `SELECT id, lane, target_employee_id, org_id, room_id, coalesce_until_ms,
                       events_json, event_count, first_seq, last_seq, last_event_id,
-                      last_actor_type, last_actor_id, source_bridge_id, email_loop_depth
-               FROM room_wake_outbox
-               ORDER BY CASE lane WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, coalesce_until_ms ASC
+                      last_actor_type, last_actor_id, source_bridge_id, email_loop_depth, attempts,
+	                      delivery_status, lease_until_ms, next_retry_at_ms, stream_accepted, queue_accepted
+	               FROM room_wake_outbox
+	               WHERE delivery_status != 'dead'
+	                 AND (delivery_status != 'sent' OR stream_accepted = 0 OR queue_accepted = 0)
+	               ORDER BY CASE lane WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, coalesce_until_ms ASC
                LIMIT 50`
             : `SELECT id, lane, target_employee_id, org_id, room_id, coalesce_until_ms,
                       events_json, event_count, first_seq, last_seq, last_event_id,
-                      last_actor_type, last_actor_id, source_bridge_id, email_loop_depth
-               FROM room_wake_outbox
-               WHERE coalesce_until_ms <= ?
+                      last_actor_type, last_actor_id, source_bridge_id, email_loop_depth, attempts,
+	                      delivery_status, lease_until_ms, next_retry_at_ms, stream_accepted, queue_accepted
+	               FROM room_wake_outbox
+	               WHERE coalesce_until_ms <= ?
+	                 AND delivery_status != 'dead'
+	                AND (delivery_status != 'sent' OR stream_accepted = 0 OR queue_accepted = 0)
+	                 AND (delivery_status = 'pending' OR (delivery_status = 'processing' AND lease_until_ms <= ?))
                ORDER BY CASE lane WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, coalesce_until_ms ASC
                LIMIT 50`,
-          ...(force ? [] : [nowMs]),
+          ...(force ? [] : [nowMs, nowMs]),
         )
         .toArray();
     } catch {
@@ -6001,8 +6027,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
           .exec<OutboxRow>(
             `SELECT id, lane, target_employee_id, org_id, room_id, coalesce_until_ms,
                     events_json, event_count, first_seq, last_seq, last_event_id,
-                    last_actor_type, last_actor_id, source_bridge_id, email_loop_depth
-             FROM room_wake_outbox WHERE id = ? LIMIT 1`,
+                    last_actor_type, last_actor_id, source_bridge_id, email_loop_depth, attempts,
+	                    delivery_status, lease_until_ms, next_retry_at_ms, stream_accepted, queue_accepted
+	             FROM room_wake_outbox WHERE id = ? LIMIT 1`,
             row.id,
           )
           .toArray()[0];
@@ -6018,7 +6045,18 @@ export class RoomDO extends DurableObject<RoomEnv> {
           throttled += 1;
           return;
         }
-        this.ctx.storage.sql.exec(`DELETE FROM room_wake_outbox WHERE id = ?`, current.id);
+        const leaseUntil = nowMs + 30_000;
+        this.ctx.storage.sql.exec(
+          `UPDATE room_wake_outbox
+           SET delivery_status = 'processing', lease_until_ms = ?, attempts = attempts + 1
+           WHERE id = ? AND (delivery_status = 'pending' OR (delivery_status = 'processing' AND lease_until_ms <= ?))`,
+          leaseUntil,
+          current.id,
+          nowMs,
+        );
+        current.delivery_status = "processing";
+        current.lease_until_ms = leaseUntil;
+        current.attempts += 1;
         claimed = current;
       });
       if (!claimed) continue;
@@ -6033,51 +6071,93 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
       const coalescedBody = buildCoalescedWakeBody(items);
       const anyMentioned = items.some((item) => item.mentioned);
+      const deliveryEventId = `wake_${targetRow.id}`;
 
-      await this.env.AGENT.getByName(`agent:${targetRow.org_id}:${targetRow.target_employee_id}`)
-        .pushStreamEvent({
-          orgId: targetRow.org_id,
-          employeeId: targetRow.target_employee_id,
-          type: "wake.dispatch",
-          eventId: targetRow.last_event_id,
-          data: {
-            room_id: targetRow.room_id,
-            room_seq: targetRow.last_seq,
-            first_seq: targetRow.first_seq,
-            target_employee_id: targetRow.target_employee_id,
-            lane: targetRow.lane,
-            coalesced_count: targetRow.event_count,
-            events_json: JSON.stringify(items),
-            actor_type: targetRow.last_actor_type,
-            actor_id: targetRow.last_actor_id,
-            body: coalescedBody,
-            ...(anyMentioned
-              ? { mentions_json: JSON.stringify([targetRow.target_employee_id]) }
-              : {}),
-            at: new Date(nowMs).toISOString(),
-          },
-        })
-        .catch(() => {});
+      try {
+        if (targetRow.stream_accepted !== 1) {
+          await this.env.AGENT.getByName(
+            `agent:${targetRow.org_id}:${targetRow.target_employee_id}`,
+          ).pushStreamEvent({
+            orgId: targetRow.org_id,
+            employeeId: targetRow.target_employee_id,
+            type: "wake.dispatch",
+            eventId: deliveryEventId,
+            data: {
+              room_id: targetRow.room_id,
+              room_seq: targetRow.last_seq,
+              first_seq: targetRow.first_seq,
+              target_employee_id: targetRow.target_employee_id,
+              lane: targetRow.lane,
+              coalesced_count: targetRow.event_count,
+              events_json: JSON.stringify(items),
+              actor_type: targetRow.last_actor_type,
+              actor_id: targetRow.last_actor_id,
+              body: coalescedBody,
+              ...(anyMentioned
+                ? { mentions_json: JSON.stringify([targetRow.target_employee_id]) }
+                : {}),
+              at: new Date(nowMs).toISOString(),
+            },
+          });
+          this.ctx.storage.sql.exec(
+            `UPDATE room_wake_outbox SET stream_accepted = 1 WHERE id = ?`,
+            targetRow.id,
+          );
+          targetRow.stream_accepted = 1;
+          // Count stream delivery independently; queue acceptance has its own durable retry state.
+          dispatched += 1;
+        }
 
-      await this.enqueueAgentWakes(
-        targetRow.org_id,
-        targetRow.room_id,
-        [targetRow.target_employee_id],
-        targetRow.last_seq,
-        targetRow.last_event_id,
-        targetRow.last_actor_type as EventActorType,
-        targetRow.last_actor_id,
-        coalescedBody,
-        {
-          allowAgentWakes: true,
-          includeBridges: false,
-          includeMcpEvents: false,
-          mentionTargets: anyMentioned ? [targetRow.target_employee_id] : [],
-          emailLoopDepth: targetRow.email_loop_depth ?? 0,
-          ...(targetRow.source_bridge_id ? { sourceBridgeId: targetRow.source_bridge_id } : {}),
-        },
-      );
-      dispatched += 1;
+        if (targetRow.queue_accepted !== 1) {
+          const queueAccepted = await this.enqueueAgentWakes(
+            targetRow.org_id,
+            targetRow.room_id,
+            [targetRow.target_employee_id],
+            targetRow.last_seq,
+            deliveryEventId,
+            targetRow.last_actor_type as EventActorType,
+            targetRow.last_actor_id,
+            coalescedBody,
+            {
+              allowAgentWakes: true,
+              includeBridges: false,
+              includeMcpEvents: false,
+              mentionTargets: anyMentioned ? [targetRow.target_employee_id] : [],
+              emailLoopDepth: targetRow.email_loop_depth ?? 0,
+              ...(targetRow.source_bridge_id ? { sourceBridgeId: targetRow.source_bridge_id } : {}),
+            },
+          );
+          if (!queueAccepted) throw new Error("AGENT_DELIVERY_NOT_ACCEPTED");
+          this.ctx.storage.sql.exec(
+            `UPDATE room_wake_outbox SET queue_accepted = 1 WHERE id = ?`,
+            targetRow.id,
+          );
+          targetRow.queue_accepted = 1;
+        }
+        this.ctx.storage.sql.exec(
+          `UPDATE room_wake_outbox SET delivery_status = 'sent', lease_until_ms = 0, next_retry_at_ms = 0 WHERE id = ?`,
+          targetRow.id,
+        );
+      } catch (error) {
+        const retryAt = nowMs + Math.min(300_000, 1_000 * 2 ** Math.min(targetRow.attempts, 8));
+        const dead = targetRow.attempts >= 10;
+        this.ctx.storage.sql.exec(
+          `UPDATE room_wake_outbox SET delivery_status = ?, lease_until_ms = 0, next_retry_at_ms = ?, coalesce_until_ms = ? WHERE id = ?`,
+          dead ? "dead" : "pending",
+          retryAt,
+          retryAt,
+          targetRow.id,
+        );
+        console.warn(
+          JSON.stringify({
+            level: "warn",
+            event: dead ? "room.wake.dead_lettered" : "room.wake.retry_scheduled",
+            id: targetRow.id,
+            attempts: targetRow.attempts,
+            reason: error instanceof Error ? error.message : "unknown",
+          }),
+        );
+      }
     }
 
     if (throttled > 0) {

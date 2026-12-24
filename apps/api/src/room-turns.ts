@@ -140,8 +140,7 @@ export function registerRoomTurns(app: ApiApp) {
           mode !== undefined ? configMode : null,
           typeof wakesCap === "number" ? wakesCap : null,
         )
-        .run()
-        .catch(() => {});
+        .run();
     }
     const status = await room.turnStatus(actor);
     return status ? c.json(status) : c.json({ error: { code: "FORBIDDEN" } }, 403);

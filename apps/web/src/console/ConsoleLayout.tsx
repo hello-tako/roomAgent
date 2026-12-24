@@ -322,6 +322,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const [orgId, setOrgId] = useState("");
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [notifications, setNotifications] = useState<ConsoleNotification[]>([]);
+  const [workspaceSwitching, setWorkspaceSwitching] = useState(false);
 
   const [collapsed, setCollapsed] = useState(false);
   const [roomsExpanded, setRoomsExpanded] = useState(true);
@@ -340,6 +341,8 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const [creatingRoom, setCreatingRoom] = useState(false);
 
   const searchSeqRef = useRef(0);
+  const roomsRequestSeqRef = useRef(0);
+  const workspaceSwitchSeqRef = useRef(0);
   const wsMenuRef = useRef<HTMLDivElement>(null);
   const wsTriggerRef = useRef<HTMLButtonElement>(null);
   const notifRef = useRef<HTMLDivElement>(null);
@@ -384,9 +387,20 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   }, [location.pathname, location.search, navigate, syncSession]);
 
   const refreshRooms = useCallback(async () => {
-    if (!orgId) return;
+    if (!orgId || workspaceSwitching) return;
+    const requestSeq = ++roomsRequestSeqRef.current;
+    const requestedOrgId = orgId;
     try {
-      const [roomRes, notifRes] = await Promise.all([listRooms(orgId), listNotifications(orgId)]);
+      const [roomRes, notifRes] = await Promise.all([
+        listRooms(requestedOrgId),
+        listNotifications(requestedOrgId),
+      ]);
+      if (
+        requestSeq !== roomsRequestSeqRef.current ||
+        requestedOrgId !== orgId ||
+        workspaceSwitching
+      )
+        return;
       setRooms(
         Array.isArray(roomRes.items)
           ? [...roomRes.items].sort((a, b) => b.created_at.localeCompare(a.created_at))
@@ -394,13 +408,20 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       );
       setNotifications(Array.isArray(notifRes) ? notifRes : []);
     } catch {
-      // handled by unauthorized listener or inline UI
+      if (
+        requestSeq === roomsRequestSeqRef.current &&
+        requestedOrgId === orgId &&
+        !workspaceSwitching
+      ) {
+        setRooms([]);
+        setNotifications([]);
+      }
     }
-  }, [orgId]);
+  }, [orgId, workspaceSwitching]);
 
   useEffect(() => {
-    if (orgId) void refreshRooms();
-  }, [orgId, refreshRooms]);
+    if (orgId && !workspaceSwitching) void refreshRooms();
+  }, [orgId, refreshRooms, workspaceSwitching]);
 
   useEffect(() => {
     setMobileMenuOpen(false);
@@ -490,13 +511,27 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       setOpenMenu(null);
       setMobileMenuOpen(false);
       if (!workspaceId || workspaceId === orgId) return;
+      const previousOrgId = orgId;
+      const switchSeq = ++workspaceSwitchSeqRef.current;
+      ++roomsRequestSeqRef.current;
+      setRooms([]);
+      setNotifications([]);
+      setWorkspaceSwitching(true);
+      setOrgId(workspaceId);
       void switchWorkspaceSession(workspaceId)
         .then(({ workspaceId: nextOrgId }) => {
+          if (switchSeq !== workspaceSwitchSeqRef.current) return;
           setOrgId(nextOrgId);
+          setWorkspaceSwitching(false);
           pushToast({ tone: "success", title: msg("wsSwitched") });
           void navigate(`${CONSOLE_URL}/overview`);
         })
         .catch((err: unknown) => {
+          if (switchSeq !== workspaceSwitchSeqRef.current) return;
+          setRooms([]);
+          setNotifications([]);
+          setOrgId(previousOrgId);
+          setWorkspaceSwitching(false);
           pushToast({
             tone: "error",
             title: msg("wsFailed"),

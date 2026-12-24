@@ -1292,7 +1292,66 @@ export class TaskDO extends DurableObject<TaskEnv> {
       // Hold the child lock through D1 insert so parent propagation cannot race it.
       return this.withTaskLock(taskId, () => this.create(command, taskId));
     }
+    if (command.command === "cancel" && this.consumeCancelFault()) {
+      throw new Error("CANCEL_COMPENSATION_INJECTED");
+    }
     return this.withTaskLock(command.taskId, () => this.mutate(command));
+  }
+
+  async markCompensationPending(input: {
+    orgId: string;
+    actorType: "human" | "employee";
+    actorId: string;
+    taskId: string;
+    idempotencyKey: string;
+  }): Promise<TaskResult> {
+    const bound = this.bound();
+    if (
+      !bound ||
+      input.orgId !== bound.orgId ||
+      !isId(input.taskId, "task") ||
+      !idempotencyKey(input.idempotencyKey)
+    ) {
+      return denied("INVALID_INPUT");
+    }
+    return this.withTaskLock(input.taskId, async () => {
+      const current = this.taskById(input.taskId);
+      if (!current) return denied("TENANT_BOUNDARY");
+      const command: TaskCommand = {
+        orgId: input.orgId,
+        actorType: input.actorType,
+        actorId: input.actorId,
+        idempotencyKey: input.idempotencyKey,
+        command: "cancel",
+        taskId: input.taskId,
+        assigneeId: null,
+        title: null,
+        objective: null,
+        roomId: null,
+        dependsOn: [],
+      };
+      if (input.actorType !== "human") return denied("NO_PERMISSION", current);
+      const authorization = await this.authorize(command, "task.cancel", current.id, null);
+      if (authorization.decision === "DENY") return denied(authorization.reason, current);
+      if (["CANCELLED", "COMPLETED", "FAILED"].includes(current.state)) {
+        return allowed(current, "COMPENSATION_ALREADY_TERMINAL", true);
+      }
+      const replay = this.replay(command);
+      if (replay) return replay;
+      if (current.human_review_required === 1 && current.pause_reason === "COMPENSATION_PENDING") {
+        return allowed(current, "COMPENSATION_PENDING", true);
+      }
+      const result = await this.transition(command, current, {
+        state: "PAUSED",
+        assigneeId: current.assignee_id,
+        handoffCount: current.handoff_count,
+        humanReviewRequired: 1,
+        pauseReason: "COMPENSATION_PENDING",
+        reason: "COMPENSATION_PENDING",
+      });
+      if (result.decision === "ALLOW") await this.publishStaged(command);
+      return result;
+    });
   }
 
   async claim(input: {
@@ -1563,6 +1622,18 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
     this.ctx.storage.sql.exec(
       `INSERT INTO publish_fault (id, remaining) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET remaining = excluded.remaining`,
+      times,
+    );
+    return { armed: true };
+  }
+
+  async armCancelFault(times: number): Promise<{ armed: boolean }> {
+    if (!this.testMode() || !Number.isInteger(times) || times < 0 || times > 8) {
+      return { armed: false };
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO cancel_fault (id, remaining) VALUES (1, ?)
        ON CONFLICT(id) DO UPDATE SET remaining = excluded.remaining`,
       times,
     );
@@ -2021,6 +2092,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
         lease: leaseRowToRecord(lease),
         duplicate: true,
       };
+    }
+    if (lease.status === "expired" || lease.expires_at_ms <= Date.now()) {
+      return { decision: "DENY", reason: "LEASE_EXPIRED", lease: null, duplicate: false };
     }
     const nowMs = Date.now();
     const released: LeaseRecord = {
@@ -2852,6 +2926,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (command.command === "resume" && command.actorType !== "human") {
       return denied("NO_PERMISSION", current);
     }
+    if (command.command === "resume" && current.pause_reason === "COMPENSATION_PENDING") {
+      return denied("COMPENSATION_RECONCILIATION_REQUIRED", current);
+    }
     if (command.command === "assign" && current.state === "PAUSED") {
       return denied("LOOP_GUARD", current);
     }
@@ -2993,7 +3070,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
     employeeId: string,
     type: "task.assigned" | "task.updated" | "task.cancelled" | "lease.expiring" | "lease.expired",
     data: Record<string, string | number | boolean | null>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       const review =
         type === "task.assigned" &&
@@ -3010,8 +3087,10 @@ export class TaskDO extends DurableObject<TaskEnv> {
         type: review ? "review.requested" : type,
         data,
       });
+      return true;
     } catch {
       // Push notification is best-effort; canonical task state is already persisted.
+      return false;
     }
   }
 
@@ -3999,6 +4078,18 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return true;
   }
 
+  private consumeCancelFault(): boolean {
+    if (!this.testMode()) return false;
+    const row = this.ctx.storage.sql
+      .exec<{ remaining: number }>(`SELECT remaining FROM cancel_fault WHERE id = 1`)
+      .toArray()[0];
+    if (!row || row.remaining <= 0) return false;
+    this.ctx.storage.sql.exec(
+      `UPDATE cancel_fault SET remaining = remaining - 1 WHERE id = 1 AND remaining > 0`,
+    );
+    return true;
+  }
+
   private stageEvent(command: TaskCommand, before: TaskRow | null, row: TaskRow): void {
     const event = buildTaskEvent({
       command: command.command,
@@ -4282,13 +4373,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
       )
       .toArray();
     for (const row of expiring) {
-      this.ctx.storage.sql.exec(
-        `UPDATE leases SET expiring_notified_at_ms = ? WHERE id = ? AND status = 'active'`,
-        nowMs,
-        row.id,
-      );
       const remainingS = Math.max(0, Math.ceil((row.expires_at_ms - nowMs) / 1000));
-      await this.notifyAgentStream(orgId, row.employee_id, "lease.expiring", {
+      const delivered = await this.notifyAgentStream(orgId, row.employee_id, "lease.expiring", {
         lease_id: row.id,
         task_id: row.task_id,
         room_id: row.room_id,
@@ -4318,6 +4404,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
             },
           })
           .catch(() => {});
+      }
+      if (delivered) {
+        this.ctx.storage.sql.exec(
+          `UPDATE leases SET expiring_notified_at_ms = ? WHERE id = ? AND status = 'active'`,
+          nowMs,
+          row.id,
+        );
       }
     }
     return expiring.length;
@@ -4484,6 +4577,10 @@ export class TaskDO extends DurableObject<TaskEnv> {
       UNIQUE (actor_type, actor_id, idempotency_key)
     )`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS publish_fault (
+      id INTEGER PRIMARY KEY,
+      remaining INTEGER NOT NULL
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS cancel_fault (
       id INTEGER PRIMARY KEY,
       remaining INTEGER NOT NULL
     )`);

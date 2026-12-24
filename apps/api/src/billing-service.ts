@@ -152,6 +152,29 @@ export type ServiceOutcome = {
   body: Record<string, unknown>;
 };
 
+const BILLING_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{8,80}$/;
+
+export function requireBillingIdempotencyKey(
+  requestId: string,
+  raw: string | undefined,
+): { ok: true; key: string } | { ok: false; outcome: ServiceOutcome } {
+  const key = raw?.trim() ?? "";
+  if (!BILLING_IDEMPOTENCY_KEY_RE.test(key)) {
+    return {
+      ok: false,
+      outcome: {
+        status: 400,
+        body: billingErrorBody(
+          requestId,
+          "INVALID_IDEMPOTENCY_KEY",
+          "A stable Idempotency-Key header is required for billing mutations.",
+        ),
+      },
+    };
+  }
+  return { ok: true, key };
+}
+
 export interface BillingActor {
   userId: string;
   role: string;
@@ -1554,17 +1577,14 @@ export async function createCheckoutSession(
     };
   }
   if (!hasCallerKey) {
-    if (input.requireIdempotencyKey) {
-      return {
-        status: 400,
-        body: billingErrorBody(
-          requestId,
-          "INVALID_IDEMPOTENCY_KEY",
-          "A valid idempotency key is required.",
-        ),
-      };
-    }
-    idempotencyKey = `auto:${crypto.randomUUID()}`;
+    return {
+      status: 400,
+      body: billingErrorBody(
+        requestId,
+        "INVALID_IDEMPOTENCY_KEY",
+        "A stable Idempotency-Key header is required for billing mutations.",
+      ),
+    };
   }
 
   const tier = parseExtendedTier(input.rawPlan);
@@ -1903,6 +1923,8 @@ export async function changeSubscriptionPlan(
   input: ChangePlanInput,
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
+  const stableKey = requireBillingIdempotencyKey(requestId, input.callerIdempotencyKey);
+  if (!stableKey.ok) return stableKey.outcome;
   if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
@@ -1965,9 +1987,7 @@ export async function changeSubscriptionPlan(
   const currentSeats = normalizeRowSeats(sub);
 
   if (targetTier === "free") {
-    const idempotencyKey =
-      input.callerIdempotencyKey?.trim() ||
-      `downgrade-free:${input.orgId}:${sub.dodo_subscription_id}:${requestId}`;
+    const idempotencyKey = stableKey.key;
     const dodoRes = await dodoRequest(e, {
       method: "PATCH",
       path: `/subscriptions/${encodeURIComponent(sub.dodo_subscription_id)}`,
@@ -2108,9 +2128,7 @@ export async function changeSubscriptionPlan(
       currentInterval === targetInterval &&
       seatCount > currentSeats);
   const prorationBillingMode = isUpgrade ? "prorated_immediately" : "difference_immediately";
-  const idempotencyKey =
-    input.callerIdempotencyKey?.trim() ||
-    `change-plan:${input.orgId}:${sub.dodo_subscription_id}:${productId}:${seatCount}:${requestId}`;
+  const idempotencyKey = stableKey.key;
 
   const dodoRes = await dodoRequest(e, {
     method: "POST",
@@ -2213,6 +2231,8 @@ export async function updateSubscriptionSeats(
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
+  const stableKey = requireBillingIdempotencyKey(requestId, input.callerIdempotencyKey);
+  if (!stableKey.ok) return stableKey.outcome;
   if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
@@ -2307,9 +2327,7 @@ export async function updateSubscriptionSeats(
 
   const increase = wanted > currentSeats;
   const effectiveAt = increase ? "immediately" : "next_billing_date";
-  const idempotencyKey =
-    input.callerIdempotencyKey?.trim() ||
-    `seats:${input.orgId}:${sub.dodo_subscription_id}:${wanted}:${requestId}`;
+  const idempotencyKey = stableKey.key;
 
   const dodoRes = await dodoRequest(e, {
     method: "POST",
@@ -2385,6 +2403,8 @@ export async function cancelSubscription(
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
+  const stableKey = requireBillingIdempotencyKey(requestId, input.callerIdempotencyKey);
+  if (!stableKey.ok) return stableKey.outcome;
   if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
@@ -2412,9 +2432,7 @@ export async function cancelSubscription(
   const cancelAtPeriodEnd = input.immediate === true ? false : input.cancelAtPeriodEnd !== false;
 
   if (isRealUpstreamDodoSubId(sub.dodo_subscription_id) && currentStatus !== "canceled") {
-    const idempotencyKey =
-      input.callerIdempotencyKey?.trim() ||
-      `cancel:${input.orgId}:${sub.dodo_subscription_id}:${cancelAtPeriodEnd ? "eop" : "now"}:${requestId}`;
+    const idempotencyKey = stableKey.key;
     const dodoRes = await dodoRequest(e, {
       method: "PATCH",
       path: `/subscriptions/${encodeURIComponent(sub.dodo_subscription_id)}`,
@@ -2501,6 +2519,8 @@ export async function reactivateSubscription(
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
+  const stableKey = requireBillingIdempotencyKey(requestId, input.callerIdempotencyKey);
+  if (!stableKey.ok) return stableKey.outcome;
   if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
@@ -2538,9 +2558,7 @@ export async function reactivateSubscription(
   }
 
   if (isRealUpstreamDodoSubId(sub.dodo_subscription_id)) {
-    const idempotencyKey =
-      input.callerIdempotencyKey?.trim() ||
-      `reactivate:${input.orgId}:${sub.dodo_subscription_id}:${requestId}`;
+    const idempotencyKey = stableKey.key;
     const dodoRes = await dodoRequest(e, {
       method: "PATCH",
       path: `/subscriptions/${encodeURIComponent(sub.dodo_subscription_id)}`,
@@ -2680,11 +2698,14 @@ export async function refundSubscription(
     actorUserId: string;
     invoiceId?: string;
     reason?: string;
+    callerIdempotencyKey?: string;
     requireBillingEnabled?: boolean;
     fetcher?: typeof fetch;
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
+  const stableKey = requireBillingIdempotencyKey(requestId, input.callerIdempotencyKey);
+  if (!stableKey.ok) return stableKey.outcome;
   if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
@@ -2943,7 +2964,7 @@ export async function refundSubscription(
     };
   }
 
-  const refundIdempotencyKey = `refund:${input.orgId}:${paymentId}`;
+  const refundIdempotencyKey = stableKey.key;
   const dodoRefund = await dodoRequest(e, {
     method: "POST",
     path: "/refunds",
@@ -3122,6 +3143,8 @@ export async function createPortalSession(
   },
 ): Promise<ServiceOutcome> {
   const e = env as BillingEnv;
+  const stableKey = requireBillingIdempotencyKey(requestId, input.callerIdempotencyKey);
+  if (!stableKey.ok) return stableKey.outcome;
   if (input.requireBillingEnabled !== false && !isUltraFlagEnabled(e, "BILLING_ENABLED")) {
     return {
       status: 503,
@@ -3141,8 +3164,7 @@ export async function createPortalSession(
     };
   }
 
-  const idempotencyKey =
-    input.callerIdempotencyKey?.trim() || `portal:${input.orgId}:${customerId}:${requestId}`;
+  const idempotencyKey = stableKey.key;
   const dodoRes = await dodoRequest(e, {
     method: "POST",
     path: `/customers/${encodeURIComponent(customerId)}/customer-portal/session`,

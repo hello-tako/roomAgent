@@ -11,6 +11,7 @@ import { isFeatureDisabledError } from "../../api/errors";
 import type { EmployeeSummary, LeaseItem, RoomDetailResponse, RoomEvent } from "../../api/kumiro";
 import { listRichArtifacts, type RichArtifactRecord } from "../../api/w3";
 import { StageDocsTab, StageMediaTab } from "./StageDocsTab";
+import { StageAutonomyTab } from "./StageAutonomyTab";
 import { StageCodeTab, StageMembersTab, StageTasksTab } from "./StageWorkTabs";
 import { useRoomCopy } from "./room-i18n";
 import {
@@ -41,6 +42,8 @@ export interface RoomRightStageProps {
   presenceMap: Map<string, PresenceInfo>;
   memberNames: Map<string, string>;
   currentUser: { id: string; displayName: string };
+  canManageAgentProfiles: boolean;
+  canManageRoomConfig: boolean;
   artifactsVersion: number;
   onSelectTab: (tab: StageTab) => void;
   onClose: () => void;
@@ -79,6 +82,7 @@ export function RoomRightStage(props: RoomRightStageProps) {
       { id: "tasks", label: t("tabTasks") },
       { id: "docs", label: t("tabDocs") },
       { id: "members", label: t("tabMembers") },
+      { id: "autonomy", label: t("tabAutonomy") },
     ];
     if (fourthTab === "code") base.push({ id: "code", label: t("tabCode") });
     else if (fourthTab === "media") base.push({ id: "media", label: t("tabMedia") });
@@ -201,6 +205,14 @@ export function RoomRightStage(props: RoomRightStageProps) {
           <StageCodeTab leases={props.leases} artifacts={artifacts} events={props.events} />
         )}
         {effectiveTab === "media" && <StageMediaTab artifacts={artifacts} />}
+        {effectiveTab === "autonomy" && (
+          <StageAutonomyTab
+            orgId={orgId}
+            roomId={roomId}
+            canManageAgentProfiles={props.canManageAgentProfiles}
+            canManageRoomConfig={props.canManageRoomConfig}
+          />
+        )}
       </div>
     </div>
   );

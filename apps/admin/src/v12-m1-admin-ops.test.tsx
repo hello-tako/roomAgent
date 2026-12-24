@@ -407,7 +407,7 @@ describe("V12 M1 T023 Admin Commercial Ops UI", () => {
     }
   });
 
-  it("keeps Commercial Ops visible in AdminWorkspace even when VITE_W7_ADMIN_OPS_ENABLED is 0", async () => {
+  it("does not render or access Commercial Ops when VITE_W7_ADMIN_OPS_ENABLED is 0", async () => {
     installDom("/commercial");
     vi.resetModules();
     const { Workspace } = await import("./AdminWorkspace");
@@ -418,8 +418,9 @@ describe("V12 M1 T023 Admin Commercial Ops UI", () => {
         root.render(<Workspace revoke={vi.fn()} theme="light" onToggleTheme={vi.fn()} />);
       });
       await flush();
-      expect(container.text()).toContain("Commercial Ops");
-      expect(container.text()).toContain("Commercial operations");
+      expect(container.text()).toContain("Page not found");
+      expect(container.text()).not.toContain("Commercial operations");
+      expect(container.text()).not.toContain("Loading commercial operations");
       await act(async () => {
         root.unmount();
       });

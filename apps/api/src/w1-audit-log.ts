@@ -1,4 +1,4 @@
-import { createId, isId, redactSecrets, sha256Hex } from "@ai-company/domain";
+import { createId, isId, redactSecrets } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { resolveHttpPrincipal } from "./http-principal";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
@@ -46,7 +46,7 @@ async function hmacSha256Hex(keyMaterial: string, payload: string): Promise<stri
   return hex;
 }
 
-/** Reads AUDIT_CHAIN_KEY from env; logs a warning and returns null (SHA-256 fallback) when unset. */
+/** Reads the mandatory AUDIT_CHAIN_KEY from env. */
 export function resolveAuditChainKey(
   env?: Partial<Env> | { AUDIT_CHAIN_KEY?: unknown } | null,
   warnOnMissing: boolean = true,
@@ -58,15 +58,8 @@ export function resolveAuditChainKey(
   if (raw.length > 0) {
     return raw;
   }
-  if (warnOnMissing) {
-    console.warn(
-      JSON.stringify({
-        level: "warn",
-        event: "audit.chain_key_missing",
-        message: "AUDIT_CHAIN_KEY is not configured; falling back to SHA-256 audit chain hash.",
-      }),
-    );
-  }
+  if (warnOnMissing)
+    console.error(JSON.stringify({ level: "error", event: "audit.chain_key_missing" }));
   return null;
 }
 
@@ -95,6 +88,7 @@ export interface AppendImmutableAuditInput {
   targetId?: string | null;
   metadata?: Record<string, unknown>;
   ipHash?: string | null;
+  idempotencyKey?: string | null;
 }
 
 export interface ImmutableAuditReceipt {
@@ -121,6 +115,7 @@ interface AuditLogRow {
   metadata_json: string;
   ip_hash: string | null;
   created_at: string;
+  idempotency_key: string | null;
 }
 
 interface AuditVerifyRow {
@@ -171,13 +166,11 @@ export function computeImmutableAuditHash(
     created_at: input.created_at,
   });
   const trimmedKey = typeof auditChainKey === "string" ? auditChainKey.trim() : "";
-  if (trimmedKey.length > 0) {
-    return hmacSha256Hex(trimmedKey, canonical);
-  }
-  return sha256Hex(canonical);
+  if (trimmedKey.length === 0) throw new Error("AUDIT_CHAIN_KEY_REQUIRED");
+  return hmacSha256Hex(trimmedKey, canonical);
 }
 
-/** Appends a keyed HMAC-SHA256 (or fallback SHA-256) hash-chained immutable audit log event. */
+/** Appends a keyed HMAC-SHA256 hash-chained immutable audit log event. */
 export async function appendImmutableAuditEvent(
   db: D1Database,
   input: AppendImmutableAuditInput,
@@ -187,10 +180,62 @@ export async function appendImmutableAuditEvent(
     throw new Error(`INVALID_AUDIT_CATEGORY:${input.category}`);
   }
   const auditChainKey = options?.auditChainKey ?? null;
+  if (!auditChainKey?.trim()) throw new Error("AUDIT_CHAIN_KEY_REQUIRED");
   const targetId = input.targetId ?? null;
   const targetType = input.targetType ?? null;
   const ipHash = input.ipHash ?? null;
-  const metadataJson = input.metadata ? redactSecrets(JSON.stringify(input.metadata)) : "{}";
+  const idempotencyKey = input.idempotencyKey?.trim() || null;
+  const metadata = input.metadata ? { ...input.metadata } : {};
+  if (idempotencyKey !== null) metadata.__idempotency_key = idempotencyKey;
+  const metadataJson = redactSecrets(JSON.stringify(metadata));
+
+  const receiptForExisting = (row: AuditLogRow): ImmutableAuditReceipt => {
+    const storedMetadata = safeParseMetadata(row.metadata_json);
+    if (
+      row.idempotency_key !== idempotencyKey ||
+      storedMetadata.__idempotency_key !== idempotencyKey
+    ) {
+      throw new Error("IMMUTABLE_AUDIT_IDEMPOTENCY_INCONSISTENT");
+    }
+    const payloadMatches =
+      row.org_id === input.orgId &&
+      row.actor_type === input.actorType &&
+      row.actor_id === input.actorId &&
+      row.category === input.category &&
+      row.action === input.action &&
+      row.target_type === targetType &&
+      row.target_id === targetId &&
+      row.metadata_json === metadataJson &&
+      row.ip_hash === ipHash;
+    if (!payloadMatches) throw new Error("IMMUTABLE_AUDIT_IDEMPOTENCY_CONFLICT");
+    return {
+      id: row.id,
+      org_id: row.org_id,
+      seq: row.seq,
+      prev_hash: row.prev_hash,
+      entry_hash: row.entry_hash,
+      created_at: row.created_at,
+    };
+  };
+
+  const findExisting = async (): Promise<ImmutableAuditReceipt | null> => {
+    if (idempotencyKey === null) return null;
+    const existing = await db
+      .prepare(
+        `SELECT id, org_id, seq, prev_hash, entry_hash, actor_type, actor_id,
+                category, action, target_type, target_id, metadata_json, ip_hash,
+                created_at, idempotency_key
+         FROM org_immutable_audit_logs
+         WHERE org_id = ? AND idempotency_key = ?
+         LIMIT 1`,
+      )
+      .bind(input.orgId, idempotencyKey)
+      .first<AuditLogRow>();
+    return existing ? receiptForExisting(existing) : null;
+  };
+
+  const existingBeforeAppend = await findExisting();
+  if (existingBeforeAppend) return existingBeforeAppend;
 
   let lastError: unknown;
   for (let attempt = 0; attempt < MAX_SEQ_RETRIES; attempt += 1) {
@@ -232,8 +277,9 @@ export async function appendImmutableAuditEvent(
         .prepare(
           `INSERT INTO org_immutable_audit_logs (
              id, org_id, seq, prev_hash, entry_hash, actor_type, actor_id,
-             category, action, target_type, target_id, metadata_json, ip_hash, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             category, action, target_type, target_id, metadata_json, ip_hash, created_at,
+             idempotency_key
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           id,
@@ -250,6 +296,7 @@ export async function appendImmutableAuditEvent(
           metadataJson,
           ipHash,
           createdAt,
+          idempotencyKey,
         )
         .run();
 
@@ -264,6 +311,10 @@ export async function appendImmutableAuditEvent(
     } catch (error) {
       lastError = error;
       const message = error instanceof Error ? error.message : String(error);
+      if (idempotencyKey !== null && message.includes("UNIQUE constraint failed")) {
+        const existingAfterRace = await findExisting();
+        if (existingAfterRace) return existingAfterRace;
+      }
       if (attempt < MAX_SEQ_RETRIES - 1 && message.includes("UNIQUE constraint failed")) {
         continue;
       }
@@ -282,7 +333,7 @@ export function escapeCsvCell(v: unknown): string {
   return `"${s.replaceAll('"', '""')}"`;
 }
 
-/** Records an immutable audit event only when W1_IMMUTABLE_AUDIT_ENABLED === "1", never throwing to break primary flows. */
+/** Records an immutable audit event only when W1_IMMUTABLE_AUDIT_ENABLED === "1"; failures are retryable. */
 export async function recordSensitiveAuditIfEnabled(
   env: Env,
   input: AppendImmutableAuditInput,
@@ -291,11 +342,8 @@ export async function recordSensitiveAuditIfEnabled(
     return;
   }
   const auditChainKey = resolveAuditChainKey(env, true);
-  try {
-    await appendImmutableAuditEvent(env.DB, input, { auditChainKey });
-  } catch {
-    // Non-blocking audit hook for cross-route callers; direct audit endpoints propagate DB errors.
-  }
+  if (!auditChainKey) throw new Error("AUDIT_CHAIN_KEY_REQUIRED");
+  await appendImmutableAuditEvent(env.DB, input, { auditChainKey });
 }
 
 /** Walks org_immutable_audit_logs for an org in seq order and verifies hash-chain integrity. */
@@ -305,6 +353,7 @@ export async function verifyImmutableAuditChain(
   options?: { auditChainKey?: string | null },
 ): Promise<{ valid: boolean; count: number; broken_seq: number | null }> {
   const auditChainKey = options?.auditChainKey ?? null;
+  if (!auditChainKey?.trim()) throw new Error("AUDIT_CHAIN_KEY_REQUIRED");
   let lastSeq = 0;
   let expectedSeq: number | null = null;
   let expectedPrevHash: string | null = null;

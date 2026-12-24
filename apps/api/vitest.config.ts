@@ -11,6 +11,8 @@ export default defineConfig(async () => {
         miniflare: {
           bindings: {
             TEST_MIGRATIONS: migrations,
+            // Never used outside Miniflare; keeps legacy fixtures keyed under fail-closed audit writes.
+            AUDIT_CHAIN_KEY: "vitest-only-audit-chain-key-not-a-secret",
             // Test-only Access application; the test signs tokens and serves its own JWKS.
             ACCESS_TEAM_DOMAIN: "https://roomagent-test.cloudflareaccess.com",
             ACCESS_AUD: "a".repeat(64),

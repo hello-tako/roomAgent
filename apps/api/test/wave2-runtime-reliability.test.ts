@@ -443,6 +443,31 @@ describe("Wave 2 core runtime reliability", () => {
     await store.assignPermission(org.id, mgrRole.id, "task.assign");
     await organizationStub(org.id).adoptRole({ ...owner, roleId: mgrRole.id });
 
+    await runInDurableObject(taskStub(org.id), (_inst, state) => {
+      state.storage.sql.exec(
+        "UPDATE tasks SET pause_reason = 'COMPENSATION_PENDING', human_review_required = 1 WHERE id = ?",
+        pid,
+      );
+    });
+    const compensationResume = await taskStub(org.id).execute({
+      ...owner,
+      idempotencyKey: "w2_compensation_resume_deny",
+      command: "resume",
+      taskId: pid,
+      assigneeId: null,
+      title: null,
+      objective: null,
+      roomId: null,
+      dependsOn: [],
+    });
+    expect(compensationResume.decision).toBe("DENY");
+    expect(compensationResume.reason).toBe("COMPENSATION_RECONCILIATION_REQUIRED");
+    expect(compensationResume.state).toBe("PAUSED");
+
+    await runInDurableObject(taskStub(org.id), (_inst, state) => {
+      state.storage.sql.exec("UPDATE tasks SET pause_reason = 'LOOP_GUARD' WHERE id = ?", pid);
+    });
+
     const humanResume = await taskStub(org.id).execute({
       ...owner,
       idempotencyKey: "w2_human_resume_ok",

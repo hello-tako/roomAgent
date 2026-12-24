@@ -331,10 +331,11 @@ async function catchUpRoomAllPages(
   employeeId: string,
   onRoomEvents: AgentStreamOptions["onRoomEvents"],
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<boolean> {
   let since = store.cursor(roomId, employeeId);
+  let completed = false;
   for (let pageIdx = 0; pageIdx < MAX_CATCHUP_PAGES; pageIdx += 1) {
-    if (signal?.aborted) break;
+    if (signal?.aborted) return false;
     const page = await client.roomWait(roomId, since, 1_000);
     if (page.truncated) {
       await client.roomContext(roomId).catch(() => {});
@@ -356,15 +357,25 @@ async function catchUpRoomAllPages(
           data: isRecord(e.data) ? e.data : {},
         }),
       );
-    const nextSeq = Math.max(since, typeof page.next_seq === "number" ? page.next_seq : since);
-    if (events.length > 0 || nextSeq > since) {
-      onRoomEvents(roomId, events, { paused: page.room_state === "paused" }, nextSeq);
+    const contiguous: typeof events = [];
+    let expected = since + 1;
+    for (const event of events) {
+      if (event.seq !== expected) break;
+      contiguous.push(event);
+      expected += 1;
     }
-    if (events.length === 0 || nextSeq <= since) {
-      break;
+    const nextSeq = contiguous.at(-1)?.seq ?? since;
+    if (contiguous.length > 0) {
+      onRoomEvents(roomId, contiguous, { paused: page.room_state === "paused" }, nextSeq);
+    }
+    if (contiguous.length < events.length) return false;
+    if (contiguous.length === 0 || nextSeq <= since) {
+      completed = (page.next_seq ?? since) <= since;
+      return completed;
     }
     since = nextSeq;
   }
+  return completed;
 }
 
 async function runPollFallbackWindow(
@@ -450,6 +461,7 @@ export async function streamAgentRooms(options: AgentStreamOptions): Promise<voi
 
       await new Promise<void>((resolve) => {
         let settled = false;
+        let expectedStreamSeq = resumeFrom;
         let pingTimer: ReturnType<typeof setInterval> | null = null;
         const catchingUp = new Set<string>(rooms);
         const bufferedFrames = new Map<
@@ -481,8 +493,8 @@ export async function streamAgentRooms(options: AgentStreamOptions): Promise<voi
           // preventing out-of-order delivery & cursor races during reconnect catch-up.
           for (const roomId of rooms) {
             void catchUpRoomAllPages(client, store, roomId, employeeId, onRoomEvents, signal)
-              .catch(() => {})
-              .finally(() => {
+              .then((caughtUp) => {
+                if (!caughtUp) return;
                 catchingUp.delete(roomId);
                 const pending = bufferedFrames.get(roomId);
                 bufferedFrames.delete(roomId);
@@ -507,6 +519,10 @@ export async function streamAgentRooms(options: AgentStreamOptions): Promise<voi
                     Math.max(latestCursor, merged.at(-1)?.seq ?? currentCursor),
                   );
                 }
+              })
+              .catch(() => {
+                // Keep the live buffer until this socket closes; a failed catch-up
+                // must never release frames out of order.
               });
           }
           pingTimer = setInterval(() => {
@@ -528,6 +544,29 @@ export async function streamAgentRooms(options: AgentStreamOptions): Promise<voi
             }
             return;
           }
+          if (parsed.streamSeq !== undefined) {
+            if (parsed.streamSeq <= resumeFrom) return;
+            if (parsed.streamSeq !== expectedStreamSeq + 1) {
+              try {
+                socket.close(4002, "stream_gap");
+              } catch {
+                /* ignore */
+              }
+              return;
+            }
+            try {
+              if (!store.acceptStreamFrame(employeeId, parsed.streamSeq, parsed)) return;
+              expectedStreamSeq = parsed.streamSeq;
+              resumeFrom = parsed.streamSeq;
+            } catch {
+              try {
+                socket.close(4002, "stream_persist_failed");
+              } catch {
+                /* ignore */
+              }
+              return;
+            }
+          }
           if (parsed.kind === "events" && parsed.roomId && roomSet.has(parsed.roomId)) {
             const nextSeq = parsed.nextSeq ?? parsed.events.at(-1)?.seq ?? 0;
             if (catchingUp.has(parsed.roomId)) {
@@ -537,10 +576,6 @@ export async function streamAgentRooms(options: AgentStreamOptions): Promise<voi
             } else {
               onRoomEvents(parsed.roomId, parsed.events, parsed.roomState ?? {}, nextSeq);
             }
-          }
-          if (parsed.streamSeq !== undefined && parsed.streamSeq > resumeFrom) {
-            resumeFrom = parsed.streamSeq;
-            store.setCursor("__agent_stream__", employeeId, resumeFrom);
           }
         });
 

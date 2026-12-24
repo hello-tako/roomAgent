@@ -2561,6 +2561,372 @@ class M3Migration0134Tests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_0137_delivery_outbox_and_v14_composite_isolation(self) -> None:
+        """V14 rows must not cross an org/room/employee boundary, including delivery state."""
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) > 10])
+            for column in ("delivery_status", "delivery_attempts", "delivery_lease_until_ms", "delivery_next_attempt_at_ms"):
+                self.assertIsNotNone(
+                    db.execute("SELECT 1 FROM pragma_table_info('v14_ambient_eval_log') WHERE name = ?", (column,)).fetchone()
+                )
+            self.assertIsNotNone(
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'v14_ambient_delivery_due_idx'"
+                ).fetchone()
+            )
+
+            # The existing employee belongs to org_existing/room_existing. Every V14
+            # write below must reject a mismatched composite tenant boundary.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v14_agent_turn_runs "
+                    "(id,org_id,room_id,employee_id,trigger_seq,trigger_event_id,status,autopilot_mode,max_steps,created_at,updated_at) "
+                    "VALUES ('aturn_cross','org_other','room_existing','emp_existing',1,'evt_cross','running','L2',10,'now','now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v14_ambient_eval_log "
+                    "(org_id,room_id,employee_id,message_seq,score,threshold,decision,reason,model,latency_ms,created_at) "
+                    "VALUES ('org_other','room_existing','emp_existing',1,90,70,'wake','cross','model',1,'now')"
+                )
+            db.execute(
+                "INSERT INTO v14_ambient_eval_log "
+                "(org_id,room_id,employee_id,message_seq,score,threshold,decision,reason,model,latency_ms,created_at) "
+                "VALUES ('org_existing','room_existing','emp_existing',1,90,70,'wake','ok','model',1,'now')"
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT delivery_status,delivery_attempts,delivery_lease_until_ms,delivery_next_attempt_at_ms "
+                    "FROM v14_ambient_eval_log WHERE message_seq=1"
+                ).fetchone(),
+                ("pending", 0, 0, 0),
+            )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+        finally:
+            db.close()
+
+    def test_0142_ambient_lead_claims_are_unique_and_preserve_legacy_logs(self) -> None:
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in MIGRATIONS if 10 < int(m.name[:4]) < 142])
+
+            # Historical evaluation evidence is kept as-is; the new claim table has no backfill.
+            db.execute(
+                "INSERT INTO v14_ambient_eval_log "
+                "(org_id,room_id,employee_id,message_seq,score,threshold,decision,reason,model,latency_ms,created_at) "
+                "VALUES ('org_existing','room_existing','emp_existing',77,91,75,'wake','legacy','model',1,'now')"
+            )
+            apply(db, [m for m in MIGRATIONS if m.name.startswith("0142")])
+            self.assertEqual(
+                db.execute(
+                    "SELECT decision,reason FROM v14_ambient_eval_log WHERE message_seq=77"
+                ).fetchone(),
+                ("wake", "legacy"),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM v14_ambient_lead_claims WHERE message_seq=77"
+                ).fetchone()[0],
+                0,
+            )
+
+            db.execute(
+                "INSERT INTO v14_ambient_lead_claims "
+                "(org_id,room_id,message_seq,event_id,decision,lead_employee_id,score,threshold,reason,model,latency_ms,created_at) "
+                "VALUES ('org_existing','room_existing',78,'evt_78','wake','emp_existing',91,75,'lead','model',1,'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v14_ambient_lead_claims "
+                    "(org_id,room_id,message_seq,event_id,decision,lead_employee_id,score,threshold,reason,model,latency_ms,created_at) "
+                    "VALUES ('org_existing','room_existing',78,'evt_other','wake','emp_existing',99,75,'second','model',1,'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v14_ambient_lead_claims "
+                    "(org_id,room_id,message_seq,event_id,decision,lead_employee_id,score,threshold,reason,model,latency_ms,created_at) "
+                    "VALUES ('org_other','room_existing',79,'evt_cross','wake','emp_existing',91,75,'cross','model',1,'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v14_ambient_lead_claims "
+                    "(org_id,room_id,message_seq,event_id,decision,lead_employee_id,score,threshold,reason,model,latency_ms,created_at) "
+                    "VALUES ('org_existing','room_existing',80,'evt_bad','wake',NULL,91,75,'bad','model',1,'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+        finally:
+            db.close()
+
+    def test_0138_connector_delivery_claims_are_idempotent_and_tenant_scoped(self) -> None:
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) > 10])
+            apply(db, [m for m in MIGRATIONS if m.name.startswith("0138")])
+
+            db.execute(
+                "INSERT INTO w5_tool_connectors "
+                "(id, org_id, room_id, provider, mode, target_ref, secret_enc, secret_hint, "
+                " config_json, status, created_by, created_at, updated_at) "
+                "VALUES ('tc_claim_1', 'org_existing', 'room_existing', 'webhook', 'webhook_only', "
+                " 'https://hooks.example.test/1', 'enc:v1:mock', '****', '{}', 'active', "
+                " 'usr_existing', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO w5_tool_sync_delivery_claims "
+                "(org_id, connector_id, direction, external_delivery_id, state, owner_token, lease_until_ms, updated_at) "
+                "VALUES ('org_existing', 'tc_claim_1', 'outbound', 'delivery_1', 'processing', 'owner_1', 1000, 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w5_tool_sync_delivery_claims "
+                    "(org_id, connector_id, direction, external_delivery_id, state, owner_token, lease_until_ms, updated_at) "
+                    "VALUES ('org_existing', 'tc_claim_1', 'outbound', 'delivery_1', 'processing', 'owner_2', 2000, 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w5_tool_sync_delivery_claims "
+                    "(org_id, connector_id, direction, external_delivery_id, state, owner_token, lease_until_ms, updated_at) "
+                    "VALUES ('org_other', 'tc_claim_1', 'outbound', 'delivery_cross', 'processing', 'owner_3', 2000, 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w5_tool_sync_delivery_claims "
+                    "(org_id, connector_id, direction, external_delivery_id, state, owner_token, lease_until_ms, updated_at) "
+                    "VALUES ('org_existing', 'tc_claim_1', 'outbound', 'delivery_bad', 'retryable', 'owner_4', 2000, 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            db.close()
+
+
+class Migration0145TenantScopeTests(unittest.TestCase):
+    def test_0145_additive_guards_preserve_rows_and_reject_cross_tenant_writes(self):
+        with database() as db:
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            prior = [m for m in MIGRATIONS if 10 < int(m.name[:4]) < 145]
+            apply(db, prior)
+
+            db.execute(
+                "INSERT INTO organizations (id,name,status,created_by_user_id,created_at,updated_at) "
+                "VALUES ('org_other','Other organization','active','usr_existing','now','now')"
+            )
+            db.execute(
+                "INSERT INTO rooms (id,org_id,name,status,created_at) "
+                "VALUES ('room_other','org_other','Other room','active','now')"
+            )
+            db.execute(
+                "INSERT INTO employees (id,org_id,display_name,status,created_at,updated_at) "
+                "VALUES ('emp_other','org_other','Other employee','active','now','now')"
+            )
+            db.execute(
+                "INSERT INTO agent_operating_profiles (employee_id,org_id,updated_by,updated_at) "
+                "VALUES ('emp_existing','org_existing','usr_existing','now')"
+            )
+            db.execute(
+                "INSERT INTO room_autopilot_configs (org_id,room_id,updated_by,updated_at) "
+                "VALUES ('org_existing','room_existing','usr_existing','now')"
+            )
+            db.execute(
+                "INSERT INTO agent_memories "
+                "(id,org_id,employee_id,room_id,title,content_md,created_at,updated_at) "
+                "VALUES ('amem_0145','org_existing','emp_existing','room_existing','Tenant memory','Keep it','now','now')"
+            )
+            db.execute(
+                "INSERT INTO agent_working_state (org_id,room_id,employee_id,updated_at) "
+                "VALUES ('org_existing','room_existing','emp_existing','now')"
+            )
+            db.execute(
+                "INSERT INTO mission_runs "
+                "(id,org_id,room_id,title,goal_md,lead_employee_id,created_by,created_at,updated_at) "
+                "VALUES ('mis_0145','org_existing','room_existing','Goal','Keep scope','emp_existing','usr_existing','now','now')"
+            )
+            db.execute(
+                "INSERT INTO v14_ambient_eval_log "
+                "(org_id,room_id,employee_id,message_seq,score,threshold,decision,created_at) "
+                "VALUES ('org_existing','room_existing','emp_existing',145,90,75,'wake','now')"
+            )
+
+            migration = [m for m in MIGRATIONS if m.name.startswith('0145_')]
+            self.assertEqual(len(migration), 1)
+            before = {
+                table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in (
+                    'agent_operating_profiles','room_autopilot_configs','agent_memories',
+                    'agent_working_state','mission_runs','v14_ambient_eval_log',
+                )
+            }
+            apply(db, migration)
+            self.assertEqual(
+                {
+                    table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    for table in before
+                },
+                before,
+            )
+            self.assertEqual(
+                len(db.execute(
+                    "SELECT rowid FROM agent_memories_fts WHERE agent_memories_fts MATCH 'Tenant memory'"
+                ).fetchall()),
+                1,
+            )
+
+            cross_tenant_writes = (
+                "INSERT INTO agent_operating_profiles (employee_id,org_id,updated_by,updated_at) "
+                "VALUES ('emp_existing','org_other','usr_existing','now')",
+                "INSERT INTO room_autopilot_configs (org_id,room_id,updated_by,updated_at) "
+                "VALUES ('org_other','room_existing','usr_existing','now')",
+                "INSERT INTO agent_memories (id,org_id,employee_id,title,content_md,created_at,updated_at) "
+                "VALUES ('amem_cross','org_other','emp_existing','Cross','Bad','now','now')",
+                "INSERT INTO agent_working_state (org_id,room_id,employee_id,updated_at) "
+                "VALUES ('org_other','room_other','emp_existing','now')",
+                "INSERT INTO mission_runs (id,org_id,room_id,title,goal_md,created_by,created_at,updated_at) "
+                "VALUES ('mis_cross','org_other','room_existing','Cross','Bad','usr_existing','now','now')",
+                "INSERT INTO v14_ambient_eval_log "
+                "(org_id,room_id,employee_id,message_seq,score,threshold,decision,created_at) "
+                "VALUES ('org_other','room_existing','emp_existing',146,90,75,'wake','now')",
+            )
+            for statement in cross_tenant_writes:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, 'TENANT_SCOPE'):
+                    db.execute(statement)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'TENANT_SCOPE'):
+                db.execute("UPDATE agent_memories SET room_id='room_other' WHERE id='amem_0145'")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'TENANT_SCOPE_PARENT'):
+                db.execute("UPDATE employees SET org_id='org_other' WHERE id='emp_existing'")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'TENANT_SCOPE_PARENT'):
+                db.execute("UPDATE rooms SET org_id='org_other' WHERE id='room_existing'")
+            for index in (
+                'rooms_org_id_id_uq','employees_org_id_id_uq',
+                'idx_v11_email_in_chan_status','idx_v11_email_out_chan_status',
+            ):
+                self.assertIsNotNone(
+                    db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (index,)).fetchone()
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [('ok',)])
+
+
+class W7MonetaryMigrationTests(unittest.TestCase):
+    def test_0144_separates_money_from_quota_and_preserves_legacy_rows(self):
+        with database() as db:
+            prior = [m for m in MIGRATIONS if int(m.name[:4]) <= 143]
+            migration = [m for m in MIGRATIONS if int(m.name[:4]) == 144]
+            self.assertEqual(len(migration), 1)
+            apply(db, [m for m in prior if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in prior if int(m.name[:4]) > 10])
+
+            db.execute("""INSERT INTO v14_budget_reservations
+                (id, org_id, room_id, employee_id, source_kind, source_ref_id, period_key,
+                 provider, model, reserved_cents, created_at, updated_at)
+                VALUES ('legacy_res_1', 'org_existing', 'room_existing', 'emp_existing',
+                        'agent_turn', 'step_legacy', '2026-12', 'provider', 'model', 125,
+                        'before', 'before')""")
+
+            db.execute("""INSERT INTO task_cost_ledger
+                (id, org_id, room_id, task_id, employee_id, provider, model,
+                 estimated_cents, actual_cents, input_tokens, output_tokens, created_at)
+                VALUES ('legacy_task_cost', 'org_existing', 'room_existing', NULL, 'emp_existing',
+                        'provider', 'model', 20, 25, 10, 5, 'before')""")
+
+            def add_usage(event_id, timestamp, amount):
+                payload = ('{"agent_messages":' + str(amount)
+                    + ',"tasks_completed":0,"runner_minutes":0,"storage_bytes":0,'
+                    + '"packs_installed":0,"integrations_active":0}')
+                db.execute("""INSERT INTO w7_usage_events
+                    (event_id, org_id, period_ym, created_at, payload_json, live_snapshot_json,
+                     quota_snapshot_json, rate_snapshot_json, overage_enabled)
+                    VALUES (?, 'org_existing', '2026-12', ?, ?, '{}', '{}', '{}', 0)""",
+                    (event_id, timestamp, payload))
+
+            add_usage('usage_before_0144', 'before', 1)
+            apply(db, migration)
+            self.assertEqual(db.execute(
+                "SELECT event_kind, status FROM w7_usage_events WHERE event_id = 'usage_before_0144'"
+            ).fetchone(), ('usage', 'metered'))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM w7_usage_events").fetchone(), (1,))
+            self.assertEqual(db.execute(
+                "SELECT id, reserved_cents, status FROM v14_budget_reservations"
+            ).fetchone(), ('legacy_res_1', 125, 'reserved'))
+            self.assertEqual(db.execute(
+                "SELECT id, reserved_cents FROM w7_budget_reservations_compat WHERE source_ref_id = 'step_legacy'"
+            ).fetchone(), ('legacy_res_1', 125))
+            self.assertEqual(db.execute(
+                "SELECT id, idempotency_key FROM w7_task_cost_ledger_compat WHERE id = 'legacy_task_cost'"
+            ).fetchone(), ('legacy_task_cost', None))
+
+            db.execute("""INSERT INTO task_cost_ledger
+                (id, org_id, room_id, task_id, employee_id, provider, model,
+                 estimated_cents, actual_cents, input_tokens, output_tokens, created_at, idempotency_key)
+                VALUES ('shadow_task_cost', 'org_existing', 'room_existing', NULL, 'emp_existing',
+                        'provider', 'model', 80, 88, 100, 50, 'now', 'w2_charge_1')""")
+            db.execute("""INSERT INTO w7_usage_events
+                (event_id, org_id, period_ym, created_at, payload_json, live_snapshot_json,
+                 quota_snapshot_json, rate_snapshot_json, overage_enabled, event_kind, currency,
+                 source_kind, source_ref_id, money_status, room_id, employee_id, task_id,
+                 provider, model, estimated_cents, reserved_cents, requested_cents,
+                 accepted_cents, overage_cents, prompt_tokens, completion_tokens,
+                 pricing_unknown, money_updated_at)
+                VALUES ('money_task_cost', 'org_existing', '2026-12', 'now', '{}', '{}', '{}', '{}', 0,
+                        'monetary', 'USD', 'task_cost', 'w2_charge_1', 'settled', 'room_existing',
+                        'emp_existing', NULL, 'provider', 'model', 12, 0, 12, 12, 0, 10, 5, 0, 'now')""")
+            self.assertEqual(db.execute(
+                "SELECT id, actual_cents, idempotency_key FROM w7_task_cost_ledger_compat "
+                "WHERE org_id = 'org_existing' AND idempotency_key = 'w2_charge_1'"
+            ).fetchall(), [('money_task_cost', 12, 'w2_charge_1')])
+            self.assertEqual(db.execute(
+                "SELECT idempotency_key FROM task_cost_ledger WHERE id = 'legacy_task_cost'"
+            ).fetchone(), (None,))
+
+            add_usage('usage_after_0144', 'after', 2)
+            self.assertEqual(db.execute(
+                "SELECT agent_messages FROM w7_usage_meters WHERE org_id = 'org_existing' AND period_ym = '2026-12'"
+            ).fetchone(), (3,))
+
+            money_sql = """INSERT INTO w7_usage_events
+                (event_id, org_id, period_ym, created_at, payload_json, live_snapshot_json,
+                 quota_snapshot_json, rate_snapshot_json, overage_enabled, event_kind, currency,
+                 source_kind, source_ref_id, money_status, room_id, employee_id, task_id,
+                 provider, model, estimated_cents, reserved_cents, pricing_unknown, money_updated_at)
+                VALUES (?, 'org_existing', '2026-12', 'money-now', '{}', '{}', '{}', '{}', 0,
+                        'monetary', ?, 'agent_turn', ?, 'reserved', 'room_existing',
+                        'emp_existing', ?, 'provider', 'model', 100, 100, 0, 'money-now')"""
+            db.execute(money_sql, ('money_1', 'USD', 'step_legacy', TASK_ID))
+            self.assertEqual(db.execute(
+                "SELECT agent_messages FROM w7_usage_meters WHERE org_id = 'org_existing' AND period_ym = '2026-12'"
+            ).fetchone(), (3,))
+            self.assertEqual(db.execute(
+                "SELECT id, reserved_cents FROM w7_budget_reservations_compat WHERE source_ref_id = 'step_legacy'"
+            ).fetchone(), ('money_1', 100))
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(money_sql, ('money_duplicate', 'USD', 'step_legacy', TASK_ID))
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'W7_MONEY_EVENT_INVALID'):
+                db.execute(money_sql, ('money_no_currency', None, 'step_2', TASK_ID))
+
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'W7_MONEY_SETTLEMENT_INVALID'):
+                db.execute("UPDATE w7_usage_events SET money_status = 'settled' WHERE event_id = 'money_1'")
+            db.execute("""UPDATE w7_usage_events SET money_status = 'settlement_review_required', requested_cents = 150,
+                accepted_cents = 100, overage_cents = 50, prompt_tokens = 10, completion_tokens = 5
+                WHERE event_id = 'money_1'""")
+            self.assertEqual(db.execute(
+                "SELECT status, settled_cents FROM w7_budget_reservations_compat WHERE source_ref_id = 'step_legacy'"
+            ).fetchone(), ('settled', 100))
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'W7_MONEY_TERMINAL_STATE'):
+                db.execute("UPDATE w7_usage_events SET money_status = 'refunded' WHERE event_id = 'money_1'")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

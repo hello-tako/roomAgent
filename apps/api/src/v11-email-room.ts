@@ -40,6 +40,7 @@ export const MAX_EMAIL_LOOP_DEPTH = 3;
 const VERIFICATION_TTL_MS = 24 * 60 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const ROUTE_LOCAL_RE = /^r_([a-z0-9_-]{4,24})\.([0-9a-f]{16})$/;
+const EMAIL_SEND_LEASE_MS = 60_000;
 
 export type EmailChannelDirection = "inbound" | "outbound" | "bidirectional";
 export type EmailChannelModeration = "post_directly" | "approve_before_post" | "read_only";
@@ -115,7 +116,7 @@ export interface InboundEmailResult {
 }
 
 export interface OutboundEmailWakeResult {
-  outcome: "sent" | "skipped" | "suppressed" | "duplicate" | "failed";
+  outcome: "sent" | "skipped" | "suppressed" | "duplicate" | "failed" | "stale";
   retryable?: boolean;
   reason?: string;
   messageId?: string;
@@ -799,20 +800,6 @@ export async function handleInboundRoomEmail(
       : { action: "dropped_duplicate" };
   }
 
-  // Per-channel rolling 1-hour rate cap
-  const oneHourAgoIso = new Date(Date.now() - 3_600_000).toISOString();
-  const recentCount = await emailEnv.DB.prepare(
-    `SELECT COUNT(*) AS cnt
-     FROM v11_email_inbound_dedupe
-     WHERE channel_id = ? AND received_at >= ?`,
-  )
-    .bind(channel.id, oneHourAgoIso)
-    .first<{ cnt: number }>();
-  if (Number(recentCount?.cnt ?? 0) >= channel.max_emails_per_hour) {
-    message.setReject("451 4.7.1 Hourly email rate limit exceeded for room channel.");
-    return { action: "rejected_rate_limit" };
-  }
-
   // Bound inner text accounting for worst-case HTML entity escaping (& -> &amp; = 5x)
   // so formattedRoomBody stays <= RoomDO's MAX_MESSAGE_CHARS (2000) and NEVER truncates the closing fence tag.
   const boundForHtmlEscape = (raw: string, maxEscapedChars: number): string => {
@@ -843,10 +830,16 @@ export async function handleInboundRoomEmail(
     `${envelopeFromNorm}|${parsed.date ?? ""}|${subjectClean}|${bodyCore.slice(0, 512)}`;
   const messageIdHash = await sha256Hex(`${channel.id}:${rawMessageId}`);
 
+  // Reserve the Message-ID and consume the hourly budget in one SQLite write. A failed RoomDO
+  // call releases the reservation below; the stable idempotency key makes retries safe.
+  const oneHourAgoIso = new Date(Date.now() - 3_600_000).toISOString();
   const dedupeInsert = await emailEnv.DB.prepare(
     `INSERT OR IGNORE INTO v11_email_inbound_dedupe (
        org_id, room_id, channel_id, message_id_hash, from_email_lower, subject_preview, status, received_at
-     ) VALUES (?, ?, ?, ?, ?, ?, 'accepted', ?)`,
+     )
+     SELECT ?, ?, ?, ?, ?, ?, 'accepted', ?
+     WHERE (SELECT COUNT(*) FROM v11_email_inbound_dedupe
+            WHERE channel_id = ? AND received_at >= ?) < ?`,
   )
     .bind(
       channel.org_id,
@@ -856,9 +849,22 @@ export async function handleInboundRoomEmail(
       envelopeFromNorm,
       subjectClean.slice(0, 120),
       nowIso,
+      channel.id,
+      oneHourAgoIso,
+      channel.max_emails_per_hour,
     )
     .run();
   if (!dedupeInsert.meta.changes) {
+    const recentCount = await emailEnv.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM v11_email_inbound_dedupe
+       WHERE channel_id = ? AND received_at >= ?`,
+    )
+      .bind(channel.id, oneHourAgoIso)
+      .first<{ cnt: number }>();
+    if (Number(recentCount?.cnt ?? 0) >= channel.max_emails_per_hour) {
+      message.setReject("451 4.7.1 Hourly email rate limit exceeded for room channel.");
+      return { action: "rejected_rate_limit" };
+    }
     return { action: "dropped_duplicate" };
   }
 
@@ -929,17 +935,34 @@ export async function handleInboundRoomEmail(
   }
 
   const roomStub = emailEnv.ROOM.getByName(`room:${channel.org_id}:${channel.room_id}`);
-  const posted = await roomStub.postMessage({
-    orgId: channel.org_id,
-    roomId: channel.room_id,
-    actorType: "employee",
-    actorId: channel.employee_id,
-    body: formattedRoomBody,
-    idempotencyKey,
-    emailLoopDepth: nextEmailLoopDepth,
-  });
+  let posted: Awaited<ReturnType<typeof roomStub.postMessage>>;
+  try {
+    posted = await roomStub.postMessage({
+      orgId: channel.org_id,
+      roomId: channel.room_id,
+      actorType: "employee",
+      actorId: channel.employee_id,
+      body: formattedRoomBody,
+      idempotencyKey,
+      emailLoopDepth: nextEmailLoopDepth,
+    });
+  } catch {
+    await emailEnv.DB.prepare(
+      `DELETE FROM v11_email_inbound_dedupe
+       WHERE org_id = ? AND room_id = ? AND message_id_hash = ? AND status = 'accepted'`,
+    )
+      .bind(channel.org_id, channel.room_id, messageIdHash)
+      .run();
+    return { action: "dropped_readonly", reason: "ROOM_POST_FAILED" };
+  }
 
   if (posted.decision !== "ALLOW" || !posted.event) {
+    await emailEnv.DB.prepare(
+      `DELETE FROM v11_email_inbound_dedupe
+       WHERE org_id = ? AND room_id = ? AND message_id_hash = ? AND status = 'accepted'`,
+    )
+      .bind(channel.org_id, channel.room_id, messageIdHash)
+      .run();
     return { action: "dropped_readonly", reason: posted.reason };
   }
 
@@ -988,18 +1011,6 @@ export async function executeEmailRoomWakeJob(
     return { outcome: "skipped", reason: "CHANNEL_INACTIVE" };
   }
 
-  const oneHourAgoIso = new Date(Date.now() - 3_600_000).toISOString();
-  const sentRecent = await emailEnv.DB.prepare(
-    `SELECT COUNT(*) AS cnt
-     FROM v11_email_outbound_log
-     WHERE channel_id = ? AND status = 'sent' AND created_at >= ?`,
-  )
-    .bind(channel.id, oneHourAgoIso)
-    .first<{ cnt: number }>();
-  if (Number(sentRecent?.cnt ?? 0) >= channel.max_emails_per_hour) {
-    return { outcome: "suppressed", reason: "RATE_LIMITED" };
-  }
-
   const resolved = await resolveEmailTransport(emailEnv, { skipDns: false });
   if (!resolved.ok) {
     return { outcome: "failed", retryable: false, reason: resolved.code };
@@ -1037,11 +1048,15 @@ export async function executeEmailRoomWakeJob(
     contextLines = [];
   }
 
+  const oneHourAgoIso = new Date(Date.now() - 3_600_000).toISOString();
   const inserted = await emailEnv.DB.prepare(
     `INSERT OR IGNORE INTO v11_email_outbound_log (
        id, org_id, room_id, channel_id, employee_id, trigger_seq, event_id,
        to_email, subject, provider, loop_depth, status, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)`,
+     )
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?
+     WHERE (SELECT COUNT(*) FROM v11_email_outbound_log
+            WHERE channel_id = ? AND created_at >= ? AND status IN ('queued', 'sent')) < ?`,
   )
     .bind(
       logId,
@@ -1056,10 +1071,26 @@ export async function executeEmailRoomWakeJob(
       resolved.mode,
       nextLoopDepth,
       nowIso,
+      channel.id,
+      oneHourAgoIso,
+      channel.max_emails_per_hour,
     )
     .run();
+  let deliveryLogId = logId;
   if (!inserted.meta.changes) {
-    return { outcome: "duplicate" };
+    const existing = await emailEnv.DB.prepare(
+      `SELECT id, status FROM v11_email_outbound_log
+       WHERE org_id = ? AND channel_id = ? AND event_id = ? LIMIT 1`,
+    )
+      .bind(job.org_id, channel.id, job.event_id)
+      .first<{ id: string; status: string }>();
+    if (existing?.status === "queued") {
+      deliveryLogId = existing.id;
+    } else if (existing) {
+      return { outcome: "duplicate" };
+    } else {
+      return { outcome: "suppressed", reason: "RATE_LIMITED" };
+    }
   }
 
   const headers: Record<string, string> = {
@@ -1094,7 +1125,25 @@ export async function executeEmailRoomWakeJob(
 ${contextHtmlBlock}
 <p style="font-size:13px;opacity:0.75">Reply directly to this email to post your response back into the Kumiro room.</p>
 </div>`;
-
+  const leaseOwner = makeG2Id("email-worker");
+  const leaseNow = new Date().toISOString();
+  const leaseExpiry = new Date(Date.now() + EMAIL_SEND_LEASE_MS).toISOString();
+  const claim = await emailEnv.DB.prepare(
+    `UPDATE v11_email_outbound_log
+     SET status = 'sending', lease_owner = ?, lease_expires_at = ?,
+         attempt_count = COALESCE(attempt_count, 0) + 1,
+         provider_idempotency_key = ?
+     WHERE id = ? AND (status = 'queued' OR (status = 'sending' AND lease_expires_at <= ?))`,
+  )
+    .bind(
+      leaseOwner,
+      leaseExpiry,
+      `emw_${job.org_id}_${job.channel_id}_${job.event_id}`.slice(0, 120),
+      deliveryLogId,
+      leaseNow,
+    )
+    .run();
+  if ((claim.meta.changes ?? 0) !== 1) return { outcome: "duplicate", reason: "CLAIMED" };
   const outcome = await resolved.transport.send({
     to: channel.external_email,
     replyTo: replyToAddress,
@@ -1102,29 +1151,52 @@ ${contextHtmlBlock}
     text: textBody,
     html: htmlBody,
     headers,
-    idempotencyKey: `emw_${job.channel_id}_${job.event_id}`.slice(0, 64),
+    idempotencyKey: `emw_${job.org_id}_${job.channel_id}_${job.event_id}`.slice(0, 64),
   });
+  const reconcileLostLease = async (): Promise<OutboundEmailWakeResult> => {
+    const current = await emailEnv.DB.prepare(
+      `SELECT status FROM v11_email_outbound_log WHERE org_id = ? AND id = ? LIMIT 1`,
+    )
+      .bind(job.org_id, deliveryLogId)
+      .first<{ status: string }>();
+    if (current?.status === "sent" || current?.status === "failed") {
+      return { outcome: "duplicate", reason: `LEASE_LOST_${current.status.toUpperCase()}` };
+    }
+    return { outcome: "stale", retryable: true, reason: "EMAIL_WAKE_LEASE_LOST" };
+  };
 
   if (outcome.ok) {
-    await emailEnv.DB.prepare(
+    const finalized = await emailEnv.DB.prepare(
       `UPDATE v11_email_outbound_log
-       SET status = 'sent', provider = ?, provider_message_id = ?, sent_at = ?
-       WHERE id = ?`,
+       SET status = 'sent', provider = ?, provider_message_id = ?, sent_at = ?,
+           lease_owner = NULL, lease_expires_at = NULL
+      WHERE id = ? AND status = 'sending' AND lease_owner = ?`,
     )
-      .bind(outcome.provider, outcome.messageId, new Date().toISOString(), logId)
+      .bind(
+        outcome.provider,
+        outcome.messageId,
+        new Date().toISOString(),
+        deliveryLogId,
+        leaseOwner,
+      )
       .run();
+    if ((finalized.meta.changes ?? 0) !== 1) return reconcileLostLease();
     return { outcome: "sent", messageId: outcome.messageId };
   }
 
-  await emailEnv.DB.prepare(
-    `UPDATE v11_email_outbound_log SET status = 'failed', error_code = ? WHERE id = ?`,
+  const finalized = await emailEnv.DB.prepare(
+    `UPDATE v11_email_outbound_log SET status = ?, error_code = ?,
+        lease_owner = NULL, lease_expires_at = NULL
+     WHERE id = ? AND status = 'sending' AND lease_owner = ?`,
   )
-    .bind(outcome.code.slice(0, 80), logId)
+    .bind(
+      outcome.retryable ? "queued" : "failed",
+      outcome.code.slice(0, 80),
+      deliveryLogId,
+      leaseOwner,
+    )
     .run();
-  if (outcome.retryable) {
-    // Delete failed row on retryable errors so queue retry can re-attempt cleanly.
-    await emailEnv.DB.prepare(`DELETE FROM v11_email_outbound_log WHERE id = ?`).bind(logId).run();
-  }
+  if ((finalized.meta.changes ?? 0) !== 1) return reconcileLostLease();
   return { outcome: "failed", retryable: outcome.retryable, reason: outcome.code };
 }
 

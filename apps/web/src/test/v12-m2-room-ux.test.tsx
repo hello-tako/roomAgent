@@ -491,14 +491,15 @@ describe("M2 Room UX: layout, tabs, timer, header, composer, chat & governance",
     expect(byTestId(host.container, "stage-tab-members").attributes["aria-selected"]).toBe("true");
   });
 
-  it("renders at most 4 stage tabs and never mixes Code & Leases with Script & Media", async () => {
+  it("shows Autonomy and never mixes Code & Leases with Script & Media", async () => {
     setupGlobals(1440);
     vi.stubGlobal("fetch", createFetchMock().fn);
     await renderRoom();
     const tabsBase = byTestId(host.container, "room-stage-tablist")
       .all()
       .filter((n) => n.attributes.role === "tab");
-    expect(tabsBase.length).toBe(3);
+    expect(tabsBase.length).toBe(4);
+    expect(maybeTestId(host.container, "stage-tab-autonomy")).toBeDefined();
 
     await act(async () => host.root.unmount());
     host = mountHost();
@@ -520,7 +521,8 @@ describe("M2 Room UX: layout, tabs, timer, header, composer, chat & governance",
     const tabsDev = byTestId(host.container, "room-stage-tablist")
       .all()
       .filter((n) => n.attributes.role === "tab");
-    expect(tabsDev.length).toBe(4);
+    expect(tabsDev.length).toBe(5);
+    expect(maybeTestId(host.container, "stage-tab-autonomy")).toBeDefined();
     expect(maybeTestId(host.container, "stage-tab-code")).toBeDefined();
     expect(maybeTestId(host.container, "stage-tab-media")).toBeUndefined();
 
@@ -532,7 +534,8 @@ describe("M2 Room UX: layout, tabs, timer, header, composer, chat & governance",
     const tabsCreator = byTestId(host.container, "room-stage-tablist")
       .all()
       .filter((n) => n.attributes.role === "tab");
-    expect(tabsCreator.length).toBe(4);
+    expect(tabsCreator.length).toBe(5);
+    expect(maybeTestId(host.container, "stage-tab-autonomy")).toBeDefined();
     expect(maybeTestId(host.container, "stage-tab-media")).toBeDefined();
     expect(maybeTestId(host.container, "stage-tab-code")).toBeUndefined();
     const tabText = byTestId(host.container, "room-stage-tablist").text();
@@ -1028,6 +1031,8 @@ describe("M2 Room UX: layout, tabs, timer, header, composer, chat & governance",
       presenceMap: new Map(),
       memberNames: new Map(),
       currentUser: { id: "u1", displayName: "Casey" },
+      canManageAgentProfiles: true,
+      canManageRoomConfig: true,
       artifactsVersion: 0,
       onSelectTab: () => {},
       onClose: () => {},

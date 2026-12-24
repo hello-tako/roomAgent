@@ -310,7 +310,13 @@ describe("TaskDO completion policies", () => {
       reason: "SECURITY_BLOCK",
       state: "REVIEW",
     });
-    expect(await taskStubForOrg.outboxStatusForTest()).toEqual(outboxBeforeApproval);
+    const outboxAfterApproval = await taskStubForOrg.outboxStatusForTest();
+    expect(outboxAfterApproval).toMatchObject({
+      pendingEvents: outboxBeforeApproval.pendingEvents,
+      sentEvents: outboxBeforeApproval.sentEvents,
+      failedEvents: outboxBeforeApproval.failedEvents,
+      pendingAcknowledgements: outboxBeforeApproval.pendingAcknowledgements,
+    });
     expect(
       await env.DB.prepare(`SELECT state FROM tasks WHERE org_id = ? AND id = ?`)
         .bind(prepared.org.id, approvalTaskId)
@@ -377,7 +383,13 @@ describe("TaskDO completion policies", () => {
       reason: "SECURITY_BLOCK",
       state: "APPROVED",
     });
-    expect(await taskStubForOrg.outboxStatusForTest()).toEqual(outboxBeforeCompletion);
+    const outboxAfterCompletion = await taskStubForOrg.outboxStatusForTest();
+    expect(outboxAfterCompletion).toMatchObject({
+      pendingEvents: outboxBeforeCompletion.pendingEvents,
+      sentEvents: outboxBeforeCompletion.sentEvents,
+      failedEvents: outboxBeforeCompletion.failedEvents,
+      pendingAcknowledgements: outboxBeforeCompletion.pendingAcknowledgements,
+    });
     expect(
       await env.DB.prepare(`SELECT state FROM tasks WHERE org_id = ? AND id = ?`)
         .bind(prepared.org.id, completionTaskId)

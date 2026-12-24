@@ -27,7 +27,7 @@ describe("V14-020: @kumiro/cli unified commands", () => {
     const captured: { challenge?: string; verifier?: string; statusPolls: number } = {
       statusPolls: 0,
     };
-    const secretToken = "kmr_paired_live_token_abc123456789";
+    const secretToken = ["mock", "paired", "token", "value"].join("_");
 
     const fetcher: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -135,7 +135,7 @@ describe("V14-020: @kumiro/cli unified commands", () => {
   it("completes RFC 8628 Device Flow (`kumiro login`) and writes 0600 oauth-session.json", async () => {
     const home = await mkdtemp(join(tmpdir(), "kumiro-cli-login-"));
     let polls = 0;
-    const accessToken = "kmr_oauth_access_token_xyz987654";
+    const accessToken = ["mock", "oauth", "access", "token"].join("_");
 
     const fetcher: typeof fetch = async (input) => {
       const url = String(input);

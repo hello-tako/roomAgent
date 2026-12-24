@@ -498,7 +498,7 @@ describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", 
     );
   });
 
-  it("enforces one-way strict receipts, done/failed finality, addressee-only ack & presence decay", async () => {
+  it("enforces strict receipts, idempotent terminal replay, addressee-only ack & presence decay", async () => {
     const { org, owner, room, tok, agents, stub, post, base } = await seed("G1 Life", [
       "Alpha",
       "Beta",
@@ -554,7 +554,7 @@ describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", 
     expect((await api(gw, ackUrl, patA, "POST", { status: "seen" })).status).toBe(409);
     expect((await api(gw, ackUrl, patA, "POST", { status: "done" })).status).toBe(200);
     expect((await api(gw, ackUrl, patA, "POST", { status: "failed" })).status).toBe(409);
-    expect((await api(gw, ackUrl, patA, "POST", { status: "done" })).status).toBe(409);
+    expect((await api(gw, ackUrl, patA, "POST", { status: "done" })).status).toBe(200);
 
     const seq2 = (await post("Fail check @Alpha", "g1_msg_002", [a.id])).event!.seq;
     expect(
@@ -1095,5 +1095,41 @@ describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", 
     await Promise.all(ids.map(cancel));
     const results = await Promise.all(pending);
     expect(results.map((w) => w.decision)).toEqual(Array(4).fill("ALLOW"));
+  });
+
+  it("accepts idempotent replay of a terminal delivery acknowledgement", async () => {
+    const { owner, agents, stub, post, base } = await seed("G1 terminal ack replay", ["AckBot"]);
+    const bot = agents[0]!.emp;
+    const message = await post("Terminal ack replay", "g1_terminal_ack_001", bot.id);
+    expect(message.decision).toBe("ALLOW");
+    const actor = {
+      ...base,
+      actorType: "employee" as const,
+      actorId: bot.id,
+      seq: message.event!.seq,
+      status: "done" as const,
+    };
+    const result = await runInDurableObject(stub, async (inst) => {
+      const instance = inst as unknown as {
+        env: { V7_GATEWAY_ENABLED?: string };
+        ackDelivery: (input: typeof actor) => Promise<{ decision: string; status: string }>;
+      };
+      const previous = instance.env.V7_GATEWAY_ENABLED;
+      instance.env.V7_GATEWAY_ENABLED = "1";
+      try {
+        return [await instance.ackDelivery(actor), await instance.ackDelivery(actor)];
+      } finally {
+        instance.env.V7_GATEWAY_ENABLED = previous;
+      }
+    });
+    expect(result).toEqual([
+      expect.objectContaining({ decision: "ALLOW", status: "done" }),
+      expect.objectContaining({ decision: "ALLOW", status: "done" }),
+    ]);
+    expect(
+      (await stub.listDeliveries({ ...base, ...owner, seq: message.event!.seq })).deliveries.find(
+        (delivery) => delivery.employeeId === bot.id,
+      )?.status,
+    ).toBe("done");
   });
 });

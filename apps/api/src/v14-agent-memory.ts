@@ -28,6 +28,19 @@ const MAX_CONTENT_CHARS = 4_000;
 const MAX_SCRATCHPAD_CHARS = 8_000;
 const DEFAULT_COMPACT_MAX_ACTIVE = 40;
 
+function stableMemoryId(prefix: string, parts: readonly string[]): string {
+  let hash = 2166136261;
+  for (const part of parts) {
+    for (const byte of new TextEncoder().encode(part)) {
+      hash ^= byte;
+      hash = Math.imul(hash, 16777619);
+    }
+    hash ^= 0;
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${prefix}_${(hash >>> 0).toString(16).padStart(8, "0")}`;
+}
+
 export interface AgentMemoryRecord {
   id: string;
   org_id: string;
@@ -325,7 +338,9 @@ export async function compactAgentMemories(
   for (const [bucketKey, bucketRows] of byRoom.entries()) {
     if (bucketRows.length <= cap) continue;
     const desiredCount = bucketRows.length - cap + 1;
-    const candidates = bucketRows.slice(0, desiredCount);
+    // One checkpoint insert plus at most 79 conditional archive updates stays below D1's
+    // 100-statement batch limit; a subsequent invocation continues the same idempotent pass.
+    const candidates = bucketRows.slice(0, Math.min(desiredCount, 79));
     const acceptedLines: string[] = [];
     const acceptedRows: typeof rows = [];
     let usedLen = 0;
@@ -352,40 +367,61 @@ export async function compactAgentMemories(
       null,
     );
     const roomIdForBucket = bucketKey === "__ORG__" ? null : bucketKey;
-    const summary = await createAgentMemory(db, {
+    const summaryId = stableMemoryId("mem_compact", [
       orgId,
       employeeId,
-      roomId: roomIdForBucket,
-      kind: "episodic",
-      title: `Compacted checkpoint (${acceptedRows.length} lessons)`,
-      contentMd: summaryBody,
-      sourceSeq: maxSourceSeq,
-      confidence: 0.85,
-    });
-    createdSummaryId = createdSummaryId ?? summary.id;
-    totalCompacted += acceptedRows.length;
-    toArchive.push(...acceptedRows);
-  }
-
-  if (toArchive.length === 0) {
-    return { compacted: 0, summaryId: null };
-  }
-
-  const nowIso = new Date().toISOString();
-  // Archive in D1-safe batches (<= 80 statements per batch).
-  for (let i = 0; i < toArchive.length; i += 80) {
-    const chunk = toArchive.slice(i, i + 80);
-    await db.batch(
-      chunk.map((r) =>
+      roomIdForBucket ?? "__ORG__",
+      ...acceptedRows.map((row) => row.id),
+    ]);
+    const nowIso = new Date().toISOString();
+    const statements = [
+      db
+        .prepare(
+          `INSERT INTO agent_memories (
+             id, org_id, employee_id, room_id, kind, title, content_md,
+             source_seq, source_task_id, confidence, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'episodic', ?, ?, ?, NULL, 0.85, 'active', ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             title = excluded.title,
+             content_md = excluded.content_md,
+             source_seq = excluded.source_seq,
+             confidence = excluded.confidence,
+             status = 'active',
+             updated_at = excluded.updated_at`,
+        )
+        .bind(
+          summaryId,
+          orgId,
+          employeeId,
+          roomIdForBucket,
+          `Compacted checkpoint (${acceptedRows.length} lessons)`,
+          summaryBody,
+          maxSourceSeq,
+          nowIso,
+          nowIso,
+        ),
+      ...acceptedRows.map((row) =>
         db
           .prepare(
             `UPDATE agent_memories
              SET status = 'archived', updated_at = ?
-             WHERE org_id = ? AND employee_id = ? AND id = ?`,
+             WHERE org_id = ? AND employee_id = ? AND id = ? AND status = 'active'`,
           )
-          .bind(nowIso, orgId, employeeId, r.id),
+          .bind(nowIso, orgId, employeeId, row.id),
       ),
-    );
+    ];
+    // D1 batches are atomic: the checkpoint and its conditional claims commit together.
+    const results = await db.batch(statements);
+    const claimed = results.slice(1).reduce((sum, result) => sum + (result.meta.changes ?? 0), 0);
+    if (claimed > 0) {
+      createdSummaryId = createdSummaryId ?? summaryId;
+      totalCompacted += claimed;
+      toArchive.push(...acceptedRows.slice(0, claimed));
+    }
+  }
+
+  if (toArchive.length === 0) {
+    return { compacted: 0, summaryId: null };
   }
 
   return { compacted: totalCompacted, summaryId: createdSummaryId };
@@ -556,7 +592,7 @@ export async function autoExtractLessonFromEvent(
       confidence: 0.85,
     });
 
-    await compactAgentMemories(env.DB, event.org_id, task.assignee_id).catch(() => {});
+    await compactAgentMemories(env.DB, event.org_id, task.assignee_id);
     return { extracted: true, memoryId: memory.id };
   }
 
@@ -612,7 +648,7 @@ export async function autoExtractLessonFromEvent(
     confidence: isRevision ? 0.92 : 0.82,
   });
 
-  await compactAgentMemories(env.DB, event.org_id, artTask.assignee_id).catch(() => {});
+  await compactAgentMemories(env.DB, event.org_id, artTask.assignee_id);
   return { extracted: true, memoryId: memory.id };
 }
 
@@ -725,6 +761,21 @@ export function registerV14AgentMemoryRoutes(app: ApiApp): void {
     }
     const limit = Math.max(1, Math.min(50, Number(c.req.query("limit") ?? 20) || 20));
     const includeArchived = c.req.query("include_archived") === "1";
+    if (rawRoomId) {
+      const member = await c.env.DB.prepare(
+        `SELECT 1 AS ok
+         FROM rooms r
+         JOIN room_memberships rm
+           ON rm.org_id = r.org_id AND rm.room_id = r.id AND rm.employee_id = ?
+         WHERE r.org_id = ? AND r.id = ? AND r.status = 'active' AND rm.status = 'active'
+         LIMIT 1`,
+      )
+        .bind(auth.employeeId, auth.orgId, rawRoomId)
+        .first<{ ok: number }>();
+      if (!member?.ok) {
+        return err(c, 403, "FORBIDDEN", "The agent is not an active member of this room.");
+      }
+    }
     if (rawRoomId && auth.actorType === "human") {
       const roomPerm = await c.env.ORGANIZATION.getByName(`org:${auth.orgId}`).authorize({
         orgId: auth.orgId,

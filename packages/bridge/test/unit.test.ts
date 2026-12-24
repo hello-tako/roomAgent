@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { filterBridgeEvents } from "../src/bridge.js";
+import { filterBridgeEvents, makeIdempotencyKey } from "../src/bridge.js";
 import { loadConfig } from "../src/config.js";
 import {
   checkDiffAgainstLease,
@@ -332,7 +332,7 @@ describe("shell-injection-safe spawn argv builder", () => {
 });
 
 describe("child agent env sanitization (F1)", () => {
-  it("strips bridge/github/access vars while keeping PATH and GEMINI_API_KEY in spawn env", async () => {
+  it("keeps only approved startup variables and strips provider credentials from spawn env", async () => {
     const dir = makeTempDir("bridge-env-");
     const logPath = join(dir, "agent.log");
     const outPath = join(dir, "env-dump.json");
@@ -367,7 +367,7 @@ describe("child agent env sanitization (F1)", () => {
     // Direct unit check on buildAgentEnv
     const sanitized = buildAgentEnv(sourceEnv, { denylist: ["AWS_*"] });
     expect(sanitized.PATH).toBe(sourceEnv.PATH);
-    expect(sanitized.GEMINI_API_KEY).toBe(fakeGem);
+    expect(sanitized.GEMINI_API_KEY).toBeUndefined();
     expect(sanitized.GITHUB_TOKEN).toBeUndefined();
     expect(sanitized.GH_TOKEN).toBeUndefined();
     expect(sanitized.CF_ACCESS_CLIENT_ID).toBeUndefined();
@@ -380,7 +380,7 @@ describe("child agent env sanitization (F1)", () => {
     const allowlisted = buildAgentEnv(sourceEnv, {
       allowlist: ["PATH", "GEMINI_API_KEY", "GITHUB_TOKEN"],
     });
-    expect(Object.keys(allowlisted).sort()).toEqual(["GEMINI_API_KEY", "PATH"]);
+    expect(Object.keys(allowlisted).sort()).toEqual(["PATH"]);
 
     // End-to-end spawn check with process.env temporarily populated
     const savedKeys = [
@@ -420,7 +420,7 @@ describe("child agent env sanitization (F1)", () => {
 
     const childEnv = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, string>;
     expect(childEnv.PATH).toBeTruthy();
-    expect(childEnv.GEMINI_API_KEY).toBe(fakeGem);
+    expect(childEnv.GEMINI_API_KEY).toBeUndefined();
     expect(childEnv.GITHUB_TOKEN).toBeUndefined();
     expect(childEnv.GH_TOKEN).toBeUndefined();
     expect(childEnv.CF_ACCESS_CLIENT_ID).toBeUndefined();
@@ -480,5 +480,16 @@ describe("rename diff detection (F2) and lease inference source (F3)", () => {
       objective: "Update env handling",
     });
     expect(inferred).toEqual({ paths: ["packages/bridge/src/runner.ts"], inferred: true });
+  });
+});
+
+describe("stable bridge idempotency", () => {
+  it("reuses the same identity on retry while separating side effects", () => {
+    expect(makeIdempotencyKey("artifact_submit_task_123")).toBe(
+      makeIdempotencyKey("artifact_submit_task_123"),
+    );
+    expect(makeIdempotencyKey("artifact_submit_task_123")).not.toBe(
+      makeIdempotencyKey("lease_acquire_task_123"),
+    );
   });
 });

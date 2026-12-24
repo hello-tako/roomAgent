@@ -544,6 +544,42 @@
     {
       "name": "0136_agent_os_profiles_memory_and_missions.sql",
       "sha256": "bf4ad11bb0b8124a9e582658dc05db13dcb1701a63d13f94fa96aa1fe3d11801"
+    },
+    {
+      "name": "0137_v14_delivery_outboxes.sql",
+      "sha256": "2702f58c2a5b8547dad6ff6489ac39b7889e217b50e0732e756ab395fb490e9d"
+    },
+    {
+      "name": "0138_w5_connector_delivery_claims.sql",
+      "sha256": "a3813e12b27bde082ce8cf36a986e871f48e9e49f05ff135f1b8074d35bb41fd"
+    },
+    {
+      "name": "0139_privacy_auth_recovery.sql",
+      "sha256": "49e0e3c33f464d5c2143dcd5b652d8cf3ed2141b6e00c3ef629c19f0034aec4c"
+    },
+    {
+      "name": "0140_billing_email_scim_recovery.sql",
+      "sha256": "f2cf93610f77161e4faca7af801f4bd195f26c99c11ddeec7000db2eaaa88719"
+    },
+    {
+      "name": "0141_scim_recovery_operator.sql",
+      "sha256": "7ade014245e21304c1953fc6bd1531913c163acb38cd67c82b26a65e2b13612a"
+    },
+    {
+      "name": "0142_v14_ambient_lead_claims.sql",
+      "sha256": "71bee885cb28d3f3315159b73ee9f9d4879642e1ce69a3693ad759a9b461d101"
+    },
+    {
+      "name": "0143_immutable_audit_idempotency.sql",
+      "sha256": "bf0397f37823d0bcdb27ebe646fda337bdf6d81bdc105577e2e8274986402b38"
+    },
+    {
+      "name": "0144_w7_monetary_event_contract.sql",
+      "sha256": "3936633f201a32556a45db5f03187ae7344e2c6df2861ad43b45ed68e566dbaf"
+    },
+    {
+      "name": "0145_tenant_scoped_agent_integrity.sql",
+      "sha256": "fc3cdcdd60d85b50c3b9b7094766868d809c071b0adb727ee7ca82519866ed3a"
     }
   ]
 }

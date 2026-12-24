@@ -507,16 +507,20 @@ describe("Wave V11-1 protocol security hardening", () => {
 
     // 8. Both direct dispatchA2APushNotifications and queued executePushDeliveryJob deliver decrypted token
     const capturedDirect: Headers[] = [];
+    const directFetch: typeof fetch = async (_input, init) => {
+      capturedDirect.push(new Headers(init?.headers));
+      return new Response("ok", { status: 200 });
+    };
     const directRes = await dispatchA2APushNotifications(
       encEnv,
       ws.org.id,
       linkedTaskId,
       "task.updated",
       { room_id: ws.roomA.id, event_id: "evt_direct_1" },
-      async (_input, init) => {
-        capturedDirect.push(new Headers(init?.headers));
-        return new Response("ok", { status: 200 });
-      },
+      directFetch,
+      5000,
+      undefined,
+      { kind: "test", fetcher: directFetch },
     );
     expect(directRes).toEqual({ attempted: 1, delivered: 1 });
     expect(capturedDirect[0]?.get("x-a2a-notification-token")).toBe(pushTokenValue);
@@ -534,19 +538,21 @@ describe("Wave V11-1 protocol security hardening", () => {
       payload: { subject_id: linkedTaskId },
       attempt: 1,
     };
+    const queuedFetch: typeof fetch = async (_input, init) => {
+      capturedQueued.push(new Headers(init?.headers));
+      return new Response("ok", { status: 200 });
+    };
     const queuedRes = await executePushDeliveryJob(
       encEnv,
       job,
-      async (_input, init) => {
-        capturedQueued.push(new Headers(init?.headers));
-        return new Response("ok", { status: 200 });
-      },
+      queuedFetch,
       5000,
       async () =>
         Response.json(
           { Answer: [{ type: 1, data: "93.184.216.34" }] },
           { headers: { "content-type": "application/dns-json" } },
         ),
+      { kind: "test", fetcher: queuedFetch },
     );
     expect(queuedRes.outcome).toBe("delivered");
     expect(capturedQueued[0]?.get("x-a2a-notification-token")).toBe(pushTokenValue);
@@ -1409,6 +1415,7 @@ describe("Wave V11-1 protocol security hardening", () => {
         outboundFetch,
         2000,
         badDns,
+        { kind: "test", fetcher: outboundFetch },
       );
       expect(dispatched).toEqual({ attempted: 0, delivered: 0 });
       const queued = await executePushDeliveryJob(
@@ -1428,6 +1435,7 @@ describe("Wave V11-1 protocol security hardening", () => {
         outboundFetch,
         2000,
         badDns,
+        { kind: "test", fetcher: outboundFetch },
       );
       expect(queued.outcome).toBe("dead_letter");
     }

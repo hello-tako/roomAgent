@@ -597,4 +597,38 @@ describe("roomagent-bridge integration", () => {
       await bridge.stop();
     }
   });
+
+  it("does not silently ignore review.requested for a normal REVIEW task", async () => {
+    const fixture = await createTempGitRepoFixture();
+    tempRoots.push(fixture.rootDir);
+    const mock = new MockMcpServerClient();
+    const taskId = "tsk_" + "r".repeat(32);
+    mock.addAssignedTask({ taskId, title: "Human review task", objective: "paths: src/alpha/**" });
+    mock.tasks.get(taskId)!.state = "REVIEW";
+
+    const bridge = new RoomAgentBridge({
+      config: makeConfig(fixture, "ok", { pollFloorMs: 10 }),
+      session: makeSession(mock),
+      client: mock,
+      enableStream: false,
+      logger: silentLogger,
+    });
+    await bridge.start();
+    try {
+      mock.pushEvent("review.requested", {
+        task_id: taskId,
+        room_id: mock.roomId,
+        assignee_id: mock.employeeId,
+        state: "REVIEW",
+      });
+      await waitFor(() => mock.messages.some((m) => m.taskId === taskId));
+      expect(mock.messages.find((m) => m.taskId === taskId)?.text).toContain(
+        "does not support human-review actions",
+      );
+      expect(mock.tasks.get(taskId)?.state).toBe("REVIEW");
+      expect(mock.leases.size).toBe(0);
+    } finally {
+      await bridge.stop();
+    }
+  });
 });

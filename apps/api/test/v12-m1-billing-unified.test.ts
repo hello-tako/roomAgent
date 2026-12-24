@@ -144,6 +144,12 @@ async function apiReq(
     authorization: `Bearer ${bearer}`,
     ...extraHeaders,
   };
+  const hasIdempotencyKey = Object.keys(headers).some(
+    (header) => header.toLowerCase() === "idempotency-key",
+  );
+  if (method.toUpperCase() !== "GET" && !hasIdempotencyKey) {
+    headers["Idempotency-Key"] = `test-v12-${crypto.randomUUID()}`;
+  }
   let bodyStr: string | undefined;
   if (body !== undefined) {
     headers["content-type"] = "application/json";
@@ -1154,7 +1160,14 @@ describe("v12 M1 T014-T016: unified billing checkout, 15 webhooks, lifecycle, an
     // Refund 14d partial failure: POST /refunds succeeds, PATCH cancel returns 500 ->
     // status MUST be 'refunded' (NOT 'active'), entitlement revoked, dodo_cancel_pending = 1, retry enqueued!
     failCancelPatch = true;
-    const refundRes = await apiReq(testEnv, "POST", `/orgs/${org.id}/billing/refund`, bearer, {});
+    const refundRes = await apiReq(
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/billing/refund`,
+      bearer,
+      {},
+      { "idempotency-key": `refund:${org.id}:pay_v12_life_1` },
+    );
     expect(refundRes.status).toBe(200);
     expect(refundRes.body).toMatchObject({
       refunded: true,

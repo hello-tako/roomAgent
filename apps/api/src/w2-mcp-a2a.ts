@@ -1692,6 +1692,11 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
       if (!row) {
         return rpcErr(rpcId, -32004, "A2A task was not found.", 404);
       }
+      if (principal.actorType === "employee" && row.employee_id !== principal.actorId) {
+        return rpcErr(rpcId, -32001, "Task is not assigned to this employee.", 403, {
+          code: "TASK_NOT_ASSIGNED",
+        });
+      }
       return rpcOk(rpcId, {
         id: row.id,
         room_id: row.room_id,
@@ -1708,12 +1713,17 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
         return rpcErr(rpcId, -32602, "params.id is required.", 400);
       }
       const row = await c.env.DB.prepare(
-        `SELECT id, task_id, state FROM a2a_tasks WHERE org_id = ? AND room_id = ? AND id = ?`,
+        `SELECT id, task_id, employee_id, state FROM a2a_tasks WHERE org_id = ? AND room_id = ? AND id = ?`,
       )
         .bind(principal.orgId, roomId, a2aTaskId)
-        .first<{ id: string; task_id: string | null; state: string }>();
+        .first<{ id: string; task_id: string | null; employee_id: string; state: string }>();
       if (!row) {
         return rpcErr(rpcId, -32004, "A2A task was not found.", 404);
+      }
+      if (principal.actorType === "employee" && row.employee_id !== principal.actorId) {
+        return rpcErr(rpcId, -32001, "Task is not assigned to this employee.", 403, {
+          code: "TASK_NOT_ASSIGNED",
+        });
       }
 
       if (row.task_id) {
@@ -1783,6 +1793,17 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
 
       if (!a2aTaskId || !pushUrl) {
         return rpcErr(rpcId, -32602, "id and push notification url are required.", 400);
+      }
+      const pushTask = await c.env.DB.prepare(
+        `SELECT employee_id FROM a2a_tasks WHERE org_id = ? AND room_id = ? AND id = ?`,
+      )
+        .bind(principal.orgId, roomId, a2aTaskId)
+        .first<{ employee_id: string }>();
+      if (!pushTask) return rpcErr(rpcId, -32004, "A2A task was not found.", 404);
+      if (principal.actorType === "employee" && pushTask.employee_id !== principal.actorId) {
+        return rpcErr(rpcId, -32001, "Task is not assigned to this employee.", 403, {
+          code: "TASK_NOT_ASSIGNED",
+        });
       }
 
       const encKey =

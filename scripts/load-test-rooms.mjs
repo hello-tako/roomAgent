@@ -117,7 +117,8 @@ function createSimulatorDb(dbPath) {
         room_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         status TEXT NOT NULL,
-        delivered_at TEXT NOT NULL
+        delivered_at TEXT NOT NULL,
+        UNIQUE(event_id, agent_id)
       );
       CREATE TABLE system_load_benchmarks (
         id TEXT PRIMARY KEY,
@@ -174,13 +175,21 @@ function createSimulatorDb(dbPath) {
         }
       },
       recordDelivery(eventId, roomId, agentId) {
-        insertDelivery.run(
-          `dlv_${randomUUID().replaceAll("-", "")}`,
-          eventId,
-          roomId,
-          agentId,
-          new Date().toISOString(),
-        );
+        try {
+          insertDelivery.run(
+            `dlv_${randomUUID().replaceAll("-", "")}`,
+            eventId,
+            roomId,
+            agentId,
+            new Date().toISOString(),
+          );
+          return { confirmed: true, duplicate: false };
+        } catch (err) {
+          if (String(err?.message ?? err).includes("UNIQUE constraint failed")) {
+            return { confirmed: true, duplicate: true };
+          }
+          throw err;
+        }
       },
       recordBenchmark(row) {
         insertBenchmark.run(
@@ -216,7 +225,9 @@ function createSimulatorDb(dbPath) {
   const state = {
     rooms: new Map(),
     events: [],
+    eventsByIdempotency: new Map(),
     deliveries: [],
+    deliveryKeys: new Set(),
   };
   execFileSync(
     "python3",
@@ -237,20 +248,27 @@ function createSimulatorDb(dbPath) {
     seedRooms(roomIds) {
       for (const id of roomIds) state.rooms.set(id, { seq: 0, idem: new Set() });
     },
-    persistMessage(roomId, actorId, _body, idempotencyKey) {
+    persistMessage(roomId, actorId, body, idempotencyKey) {
       const r = state.rooms.get(roomId);
       const idemKey = `${actorId}:${idempotencyKey}`;
-      if (r.idem.has(idemKey)) {
-        return { seq: r.seq, eventId: `evt_${randomUUID().replaceAll("-", "")}`, duplicate: true };
+      const existing = state.eventsByIdempotency.get(`${roomId}:${idemKey}`);
+      if (existing) {
+        return { seq: existing.seq, eventId: existing.eventId, duplicate: true };
       }
       r.idem.add(idemKey);
       r.seq += 1;
       const eventId = `evt_${randomUUID().replaceAll("-", "")}`;
-      state.events.push({ eventId, roomId, seq: r.seq });
+      const event = { eventId, roomId, seq: r.seq, actorId, body, idempotencyKey };
+      state.events.push(event);
+      state.eventsByIdempotency.set(`${roomId}:${idemKey}`, event);
       return { seq: r.seq, eventId, duplicate: false };
     },
     recordDelivery(eventId, roomId, agentId) {
+      const key = `${eventId}:${agentId}`;
+      if (state.deliveryKeys.has(key)) return { confirmed: true, duplicate: true };
+      state.deliveryKeys.add(key);
       state.deliveries.push({ eventId, roomId, agentId });
+      return { confirmed: true, duplicate: false };
     },
     recordBenchmark() {},
     verifyCounts() {
@@ -328,12 +346,19 @@ class AsyncRoomDoSimulator {
       return res;
     });
 
-    await this.enqueueAgentDelivery(agentId, async () => {
+    const delivery = await this.enqueueAgentDelivery(agentId, async () => {
       await yieldTurn();
-      this.db.recordDelivery(persisted.eventId, roomId, agentId);
+      return this.db.recordDelivery(persisted.eventId, roomId, agentId);
     });
 
-    return performance.now() - started;
+    return {
+      latencyMs: performance.now() - started,
+      accepted: true,
+      persisted: true,
+      delivered: delivery.confirmed === true,
+      duplicate: persisted.duplicate === true || delivery.duplicate === true,
+      sequence: persisted.seq,
+    };
   }
 }
 
@@ -349,13 +374,14 @@ async function runHttpDispatch({
 }) {
   const roomId = roomIds[index % roomIds.length];
   const agentId = agentIds[index % agentIds.length];
+  const idempotencyKey = `load_${index}_${roomId}`;
+  const correlationId = `load-correlation-${index}-${roomId}`;
   const headers = {
     "content-type": "application/json",
-    "x-idempotency-key": `load_${index}_${randomUUID().slice(0, 8)}`,
+    "x-idempotency-key": idempotencyKey,
+    "x-correlation-id": correlationId,
   };
-  if (bearerToken) {
-    headers.authorization = `Bearer ${bearerToken}`;
-  }
+  if (bearerToken) headers.authorization = `Bearer ${bearerToken}`;
   if (cfAccessId && cfAccessSecret) {
     headers["cf-access-client-id"] = cfAccessId;
     headers["cf-access-client-secret"] = cfAccessSecret;
@@ -365,17 +391,31 @@ async function runHttpDispatch({
   const res = await fetch(`${baseUrl}/v1/rooms/${encodeURIComponent(roomId)}/messages`, {
     method: "POST",
     headers,
-    body: JSON.stringify({
-      text: `w1 load test #${index} from ${agentId}`,
-    }),
+    body: JSON.stringify({ text: `w1 load test #${index} from ${agentId}` }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  await res.arrayBuffer();
-  const latencyMs = performance.now() - started;
-  if (!res.ok) {
-    throw new Error(`HTTP_${res.status}`);
+  const text = await res.text();
+  let body = {};
+  try {
+    body = text ? JSON.parse(text) : {};
+  } catch {
+    body = {};
   }
-  return latencyMs;
+  const accepted = res.ok;
+  const persisted = accepted && (body.persisted === true || body.receipt?.persisted === true);
+  const confirmation = body.delivery_confirmation ?? body.read_after_write;
+  const sequence = confirmation?.sequence;
+  const delivered =
+    persisted && confirmation?.confirmed === true && Number.isInteger(sequence) && sequence > 0;
+  return {
+    latencyMs: performance.now() - started,
+    accepted,
+    persisted,
+    delivered,
+    duplicate: body.duplicate === true,
+    sequence: delivered ? sequence : null,
+    error: accepted ? null : `HTTP_${res.status}`,
+  };
 }
 
 function summarizeRun({
@@ -388,7 +428,11 @@ function summarizeRun({
   ratePerMin,
   burst,
   sent,
+  accepted,
+  persisted,
   delivered,
+  duplicate,
+  missing,
   failed,
   latenciesMs,
   elapsedMs,
@@ -441,7 +485,11 @@ function summarizeRun({
     rate_per_min: ratePerMin,
     burst,
     sent,
+    accepted,
+    persisted,
     delivered,
+    duplicate,
+    missing,
     failed,
     error_rate: errorRate,
     elapsed_ms: Number(elapsedMs.toFixed(2)),
@@ -472,13 +520,17 @@ export function renderMarkdownReport(summary) {
     "",
     `- **Recorded at:** ${summary.recorded_at}`,
     `- **Mode / Engine:** \`${summary.mode}\` (\`${summary.engine}\`)`,
-    `- **Target:** ${summary.target_url ? `\`${summary.target_url}\`` : "Local SQLite + Async RoomDO/50-Agent Simulator"}`,
+    `- **Target:** ${summary.target_url ? `\`${summary.target_url}\`` : `Local SQLite + Async RoomDO/${summary.agents}-Agent Simulator`}`,
     `- **Topology:** ${summary.rooms} rooms, ${summary.agents} concurrent agents, target rate ${summary.rate_per_min} msgs/min (${summary.burst ? "unthrottled burst" : "paced"})`,
     "",
     "| Metric | Value |",
     "| --- | ---: |",
     `| Sent | ${summary.sent} |`,
-    `| Delivered | ${summary.delivered} |`,
+    `| Accepted | ${summary.accepted} |`,
+    `| Persisted | ${summary.persisted} |`,
+    `| Delivered (confirmed) | ${summary.delivered} |`,
+    `| Duplicate | ${summary.duplicate} |`,
+    `| Missing | ${summary.missing} |`,
     `| Failed | ${summary.failed} |`,
     `| Error rate | ${(summary.error_rate * 100).toFixed(2)}% |`,
     `| Elapsed (ms) | ${summary.elapsed_ms} |`,
@@ -553,7 +605,10 @@ export async function runRoomLoadTest(options = {}) {
   const latenciesMs = [];
   const failureSamples = [];
   let sent = 0;
+  let accepted = 0;
+  let persisted = 0;
   let delivered = 0;
+  let duplicate = 0;
   let failed = 0;
 
   const runStart = performance.now();
@@ -586,7 +641,7 @@ export async function runRoomLoadTest(options = {}) {
         sent += 1;
         inFlight += 1;
         try {
-          const latencyMs = targetUrl
+          const outcome = targetUrl
             ? await runHttpDispatch({
                 baseUrl: targetUrl,
                 roomIds,
@@ -598,8 +653,12 @@ export async function runRoomLoadTest(options = {}) {
                 timeoutMs,
               })
             : await sim.dispatch(idx);
-          delivered += 1;
-          latenciesMs.push(latencyMs);
+          accepted += outcome.accepted ? 1 : 0;
+          persisted += outcome.persisted ? 1 : 0;
+          delivered += outcome.delivered ? 1 : 0;
+          duplicate += outcome.duplicate ? 1 : 0;
+          if (outcome.latencyMs !== undefined) latenciesMs.push(outcome.latencyMs);
+          if (outcome.error) throw new Error(outcome.error);
         } catch (err) {
           failed += 1;
           if (failureSamples.length < 10) {
@@ -617,13 +676,13 @@ export async function runRoomLoadTest(options = {}) {
     if (db) {
       const counts = db.verifyCounts();
       if (
-        counts.events !== delivered ||
+        counts.events !== persisted ||
         counts.deliveries !== delivered ||
-        counts.totalSeq !== delivered
+        counts.totalSeq !== persisted
       ) {
         failed += 1;
         failureSamples.push(
-          `SIMULATOR_INTEGRITY_MISMATCH events=${counts.events} deliveries=${counts.deliveries} seq=${counts.totalSeq} delivered=${delivered}`,
+          `SIMULATOR_INTEGRITY_MISMATCH events=${counts.events} deliveries=${counts.deliveries} seq=${counts.totalSeq} persisted=${persisted} delivered=${delivered}`,
         );
       }
     }
@@ -638,7 +697,11 @@ export async function runRoomLoadTest(options = {}) {
       ratePerMin,
       burst,
       sent,
+      accepted,
+      persisted,
       delivered,
+      duplicate,
+      missing: Math.max(0, sent - delivered),
       failed,
       latenciesMs,
       elapsedMs,

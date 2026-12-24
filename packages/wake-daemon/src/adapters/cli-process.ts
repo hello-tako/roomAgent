@@ -1,13 +1,46 @@
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdir, writeFile, mkdtemp, rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, join, parse } from "node:path";
 import type { AgentRunnerInput } from "../dispatcher.js";
 import { CliGlassBoxStreamer, type GlassBoxCliFormat } from "../glassbox.js";
 
 const exec = promisify(execFile);
+const gitLocks = new Map<string, Promise<void>>();
+
+async function serializeGit<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = gitLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  gitLocks.set(key, current);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (gitLocks.get(key) === current) gitLocks.delete(key);
+  }
+}
+
+function assertNoAncestorSymlink(path: string): void {
+  const absolute = resolve(path);
+  const root = parse(absolute).root;
+  let current = root;
+  for (const part of absolute.slice(root.length).split(/[\\/]/).filter(Boolean)) {
+    current = join(current, part);
+    try {
+      const st = lstatSync(current);
+      if (st.isSymbolicLink()) throw new Error("UNSAFE_WORKSPACE_PATH");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") break;
+      throw err;
+    }
+  }
+}
 
 export type CliWorkspaceMode = "git_worktree" | "workspace_dir" | "mcp_only";
 
@@ -54,13 +87,23 @@ export class CliProcessAdapter {
     const task = taskId ?? batch.room_id;
     const mode = inferWorkspaceMode(o);
 
-    const env: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH,
-      HOME: process.env.HOME,
-      LANG: process.env.LANG,
-    };
-
     const dir = await mkdtemp(resolve(tmpdir(), "kumiro-wake-"));
+    const childHome = resolve(dir, "home");
+    await mkdir(childHome, { recursive: true, mode: 0o700 });
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      ...(process.env.LANG ? { LANG: process.env.LANG } : {}),
+      ...(process.env.LC_ALL ? { LC_ALL: process.env.LC_ALL } : {}),
+      ...(process.env.TERM ? { TERM: process.env.TERM } : {}),
+      HOME: childHome,
+      XDG_CONFIG_HOME: resolve(childHome, ".config"),
+      XDG_DATA_HOME: resolve(childHome, ".local", "share"),
+      XDG_CACHE_HOME: resolve(childHome, ".cache"),
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    await mkdir(env.XDG_CONFIG_HOME!, { recursive: true, mode: 0o700 });
+    await mkdir(env.XDG_DATA_HOME!, { recursive: true, mode: 0o700 });
+    await mkdir(env.XDG_CACHE_HOME!, { recursive: true, mode: 0o700 });
     try {
       let cwd: string;
       if (mode === "git_worktree") {
@@ -74,16 +117,23 @@ export class CliProcessAdapter {
         cwd = resolve(o.worktreeDir, batch.employee_id, task);
         const git = async (workDir: string, ...gitArgs: string[]) =>
           (await exec("git", ["-C", workDir, ...gitArgs], { env })).stdout.trim();
-        if (!existsSync(cwd)) {
-          await mkdir(dirname(cwd), { recursive: true });
-          const reuse = await git(o.repoRoot, "branch", "--list", branch);
-          await git(
-            o.repoRoot,
-            "worktree",
-            "add",
-            ...(reuse ? [cwd, branch] : ["-b", branch, cwd, "HEAD"]),
-          );
-        }
+        assertNoAncestorSymlink(o.repoRoot);
+        assertNoAncestorSymlink(o.worktreeDir);
+        await serializeGit(
+          `${resolve(o.repoRoot)}\0${resolve(o.worktreeDir)}\0${cwd}`,
+          async () => {
+            if (!existsSync(cwd)) {
+              await mkdir(dirname(cwd), { recursive: true });
+              const reuse = await git(o.repoRoot!, "branch", "--list", branch);
+              await git(
+                o.repoRoot!,
+                "worktree",
+                "add",
+                ...(reuse ? [cwd, branch] : ["-b", branch, cwd, "HEAD"]),
+              );
+            }
+          },
+        );
         if (
           (await git(cwd, "branch", "--show-current")) !== branch ||
           (await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")) !==
@@ -95,8 +145,11 @@ export class CliProcessAdapter {
         if (!o.workspaceDir) {
           throw new Error("WORKSPACE_DIR_REQUIRED");
         }
-        cwd = resolve(o.workspaceDir);
-        await mkdir(cwd, { recursive: true });
+        const base = resolve(o.workspaceDir);
+        assertNoAncestorSymlink(base);
+        cwd = resolve(base, batch.employee_id, task);
+        assertNoAncestorSymlink(cwd);
+        await mkdir(cwd, { recursive: true, mode: 0o700 });
       } else {
         cwd = resolve(dir, "workspace");
         await mkdir(cwd, { recursive: true, mode: 0o700 });

@@ -59,8 +59,12 @@ const GLOBAL_PRIVATE_ARTIFACT_NAME_PATTERNS = [
   /(?:access[-_.]?attestation|attestation[-_.]?record|identity[-_.]?record|private[-_.]?(?:identity|attestation))(?:[._-]|$)/i,
   /attest[-_.].*identity/i,
 ];
-const CREDENTIAL_ASSIGNMENT_RE =
-  /(["']?)([A-Za-z_$][A-Za-z0-9_$-]*(?:token|secret|password|jwt|credential|authorization|api[_-]?key|private[_-]?key))\1\s*(?:=(?![=<>])|:)\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^\s,;}\]]+)/gi;
+const CREDENTIAL_ASSIGNMENT_KEY_RE = /(["']?)([A-Za-z_$][A-Za-z0-9_$-]{0,127})\1\s*(:|=(?![=<>]))/g;
+const CREDENTIAL_NAME_SUFFIX_RE =
+  /^[A-Za-z_$][A-Za-z0-9_$-]*(?:token|secret|password|jwt|credential|authorization|api[_-]?key|private[_-]?key)$/i;
+const SCALAR_LITERAL_RE = /^\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^\s,;}\]]+)/;
+const TYPED_ASSIGNMENT_RE =
+  /^\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[\w$.,\s<>\[\]|&-]{0,128}>|\s*\[\])?(?:\s*(?:\||&)\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[\w$.,\s<>\[\]|&-]{0,128}>|\s*\[\])?){0,8}\s*=\s*/;
 const AUTHORIZATION_HEADER_RE =
   /["']?\bauthorization\b["']?\s*[:=]\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^\s,;}\]]+)/gi;
 const LITERAL_JWT_RE = /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{32,}\b/g;
@@ -157,6 +161,7 @@ function isPrivateArtifactPath(path) {
 function isPlaceholderValue(value) {
   const text = String(value ?? "").trim();
   if (!text) return true;
+  if (/^(?:\?|\$\d+)["'`]?$/.test(text)) return true;
   if (/^<[^<>]+>$/.test(text) || /^\{\{[^{}]+\}\}$/.test(text)) return true;
   if (/^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(text)) return true;
   if (/^(?:placeholder|replace[_ -]?me|replace[_ -]?with|your[_ -]|insert[_ -])/i.test(text)) {
@@ -180,6 +185,7 @@ function unwrapLiteral(rawValue, path) {
 
   if (value.includes("${")) return null;
   if (!value || /^[([{]/.test(value) || isPlaceholderValue(value)) return null;
+  if (/[()[\]{}]/.test(value)) return null;
   if (SOURCE_EXTENSIONS.has(extname(path).toLowerCase())) {
     if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(value)) return null;
     if (/^(?:new\b|await\b|function\b|async\b|process\.env\b|import\.meta\.env\b)/i.test(value)) {
@@ -265,9 +271,18 @@ function inspectJson(value, path, addFinding) {
 
 function scanContent(path, content, addFinding) {
   let match;
-  CREDENTIAL_ASSIGNMENT_RE.lastIndex = 0;
-  while ((match = CREDENTIAL_ASSIGNMENT_RE.exec(content))) {
-    const [, , rawKey, rawValue] = match;
+  CREDENTIAL_ASSIGNMENT_KEY_RE.lastIndex = 0;
+  while ((match = CREDENTIAL_ASSIGNMENT_KEY_RE.exec(content))) {
+    const [, , rawKey, separator] = match;
+    if (!CREDENTIAL_NAME_SUFFIX_RE.test(rawKey)) continue;
+    let valueOffset = CREDENTIAL_ASSIGNMENT_KEY_RE.lastIndex;
+    if (separator === ":") {
+      const typed = TYPED_ASSIGNMENT_RE.exec(content.slice(valueOffset, valueOffset + 512));
+      if (typed) valueOffset += typed[0].length;
+    }
+    const valueMatch = SCALAR_LITERAL_RE.exec(content.slice(valueOffset, valueOffset + 4_096));
+    if (!valueMatch) continue;
+    const rawValue = valueMatch[1];
     const value = unwrapLiteral(rawValue, path);
     if (!value || isPlaceholderValue(value)) continue;
     if (isAllowedRunnerCanary(path, rawKey, value)) continue;
@@ -277,7 +292,7 @@ function scanContent(path, content, addFinding) {
         rawKey,
         value,
         content,
-        CREDENTIAL_ASSIGNMENT_RE.lastIndex,
+        valueOffset + valueMatch[0].length,
       )
     ) {
       continue;

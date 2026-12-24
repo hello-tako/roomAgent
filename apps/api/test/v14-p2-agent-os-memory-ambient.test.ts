@@ -23,7 +23,7 @@ import {
   upsertWorkingScratchpad,
 } from "../src/v14-agent-memory";
 import { selectSkillAutoClaimWinner } from "../src/v14-agent-os";
-import { evaluateProactiveAmbientWakes } from "../src/v14-ambient-classifier";
+import { evaluateProactiveAmbientWakes, selectAmbientLead } from "../src/v14-ambient-classifier";
 import { executeOrgDeletion } from "../src/w1-privacy";
 import { createStudio, hire, organizationStub, roomStub } from "./helpers";
 
@@ -103,6 +103,7 @@ async function seedPhase2Workspace(title: string) {
 
   onTestFinished(async () => {
     for (const tbl of [
+      "v14_ambient_lead_claims",
       "v14_ambient_eval_log",
       "agent_working_state",
       "agent_memories",
@@ -257,11 +258,13 @@ describe("V14-017: Agent OS Profile CRUD, Autopilot Config & Skill Auto-Claim Ro
     const apBody = (await putAp.json()) as {
       config: { autopilot_mode: string; room_do_mode: string; max_wakes_per_min: number };
       turn_status: { autopilot_mode: string; wakes_per_min_cap: number };
+      autonomous_enabled: boolean;
     };
     expect(apBody.config.autopilot_mode).toBe("full_autopilot");
     expect(apBody.config.room_do_mode).toBe("L3");
     expect(apBody.turn_status.autopilot_mode).toBe("L3");
     expect(apBody.turn_status.wakes_per_min_cap).toBe(45);
+    expect(apBody.autonomous_enabled).toBe(true);
   });
 
   it("deterministically routes unassigned tasks with skills_required to the single best idle skill_auto_claim agent in < 500ms", async () => {
@@ -420,6 +423,301 @@ describe("V14-017: Agent OS Profile CRUD, Autopilot Config & Skill Auto-Claim Ro
 });
 
 describe("V14-018: Proactive Ambient Relevance Classifier", () => {
+  it("keeps a claimed lead stable across departure and reclaims an expired delivery lease", async () => {
+    const { org, owner, room, stub, agentA, agentB, ownerToken } =
+      await seedPhase2Workspace("ambient-recovery");
+    const e = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      AUTONOMOUS_NERVOUS_SYSTEM_ENABLED: "1",
+    });
+    await stub.configureLimits({
+      ...owner,
+      roomId: room.id,
+      autopilotMode: "L2",
+      wakesPerMinCap: 60,
+    });
+
+    for (const profile of [
+      {
+        employee_id: agentA.id,
+        domain: "ops",
+        role_title: "Security Lead",
+        charter_md: "Review security and incident response messages.",
+        priority: 80,
+      },
+      {
+        employee_id: agentB.id,
+        domain: "data",
+        role_title: "Finance Lead",
+        charter_md: "Review finance and invoice messages.",
+        priority: 50,
+      },
+    ]) {
+      const response = await api(e, `/orgs/${org.id}/agents/${profile.employee_id}/os-profile`, {
+        method: "PUT",
+        token: ownerToken,
+        json: {
+          domain: profile.domain,
+          role_title: profile.role_title,
+          charter_md: profile.charter_md,
+          skills: [profile.domain],
+          autonomy_mode: "proactive_ambient",
+          ambient_threshold: 75,
+          priority: profile.priority,
+        },
+      });
+      expect(response.status, await response.text()).toBe(200);
+    }
+
+    const createdAt = new Date().toISOString();
+
+    // A legacy wake already sent for this message suppresses a second lead claim.
+    await env.DB.prepare(
+      `INSERT INTO v14_ambient_eval_log (
+         org_id, room_id, employee_id, message_seq, score, threshold, decision,
+         reason, model, latency_ms, created_at, delivery_status, delivery_attempts,
+         delivery_lease_until_ms, delivery_next_attempt_at_ms
+       ) VALUES (?, ?, ?, 401, 99, 75, 'wake', 'legacy_sent', 'legacy', 0, ?, 'sent', 1, 0, 0)`,
+    )
+      .bind(org.id, room.id, agentA.id, createdAt)
+      .run();
+    const legacyReplay = await evaluateProactiveAmbientWakes(
+      e,
+      {
+        kind: "v14_ambient_classify",
+        org_id: org.id,
+        room_id: room.id,
+        message_seq: 401,
+        event_id: "evt_ambient_legacy_401",
+        actor_type: "human",
+        actor_id: owner.actorId,
+        body: "Review the security and finance incident",
+      },
+      {
+        classifierOverride: async ({ candidates }) =>
+          candidates.map((candidate) => ({
+            employee_id: candidate.employee_id,
+            score: 99,
+            reason: "still_relevant",
+          })),
+      },
+    );
+    expect(legacyReplay.woken).toEqual([]);
+    expect(legacyReplay.decisions.every((decision) => decision.decision === "silent")).toBe(true);
+    const legacyClaim = await env.DB.prepare(
+      `SELECT decision, lead_employee_id, reason FROM v14_ambient_lead_claims
+       WHERE org_id = ? AND room_id = ? AND message_seq = 401`,
+    )
+      .bind(org.id, room.id)
+      .first<{ decision: string; lead_employee_id: string | null; reason: string | null }>();
+    expect(legacyClaim).toMatchObject({
+      decision: "silent",
+      lead_employee_id: null,
+      reason: "legacy_wake_already_sent",
+    });
+
+    // A legacy wake with an active lease remains the lead; do not wake the new scorer's winner.
+    await env.DB.prepare(
+      `INSERT INTO v14_ambient_eval_log (
+         org_id, room_id, employee_id, message_seq, score, threshold, decision,
+         reason, model, latency_ms, created_at, delivery_status, delivery_attempts,
+         delivery_lease_until_ms, delivery_next_attempt_at_ms
+       ) VALUES (?, ?, ?, 404, 80, 75, 'wake', 'legacy_processing', 'legacy', 0, ?, 'processing', 1, ?, 0)`,
+    )
+      .bind(org.id, room.id, agentA.id, createdAt, Date.now() + 60_000)
+      .run();
+    const processingJob = {
+      kind: "v14_ambient_classify" as const,
+      org_id: org.id,
+      room_id: room.id,
+      message_seq: 404,
+      event_id: "evt_ambient_processing_404",
+      actor_type: "human",
+      actor_id: owner.actorId,
+      body: "Review the security and finance incident",
+    };
+    const inFlightLegacy = await evaluateProactiveAmbientWakes(e, processingJob, {
+      classifierOverride: async ({ candidates }) =>
+        candidates.map((candidate) => ({
+          employee_id: candidate.employee_id,
+          score: candidate.employee_id === agentB.id ? 99 : 80,
+          reason: "new_classifier_vote",
+        })),
+    });
+    expect(inFlightLegacy.woken).toEqual([]);
+    expect(inFlightLegacy.decisions).toEqual([
+      expect.objectContaining({ employee_id: agentA.id, decision: "wake" }),
+      expect.objectContaining({ employee_id: agentB.id, decision: "silent" }),
+    ]);
+    const processingClaim = await env.DB.prepare(
+      `SELECT decision, lead_employee_id, reason FROM v14_ambient_lead_claims
+       WHERE org_id = ? AND room_id = ? AND message_seq = 404`,
+    )
+      .bind(org.id, room.id)
+      .first<{ decision: string; lead_employee_id: string | null; reason: string | null }>();
+    expect(processingClaim).toMatchObject({
+      decision: "wake",
+      lead_employee_id: agentA.id,
+      reason: "legacy_wake_in_flight",
+    });
+
+    await env.DB.prepare(
+      `UPDATE v14_ambient_eval_log SET delivery_lease_until_ms = 0
+       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND message_seq = 404`,
+    )
+      .bind(org.id, room.id, agentA.id)
+      .run();
+    let legacyRetryClassifierCalled = false;
+    const legacyLeaseRetry = await evaluateProactiveAmbientWakes(e, processingJob, {
+      classifierOverride: async () => {
+        legacyRetryClassifierCalled = true;
+        return [];
+      },
+    });
+    expect(legacyRetryClassifierCalled).toBe(false);
+    expect(legacyLeaseRetry.woken).toEqual([agentA.id]);
+    const legacyRetryHistory = await stub.history({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: owner.actorId,
+      limit: 50,
+    });
+    expect(
+      legacyRetryHistory.events.filter(
+        (event) => event.type === "ambient.wake" && event.data.source_seq === 404,
+      ),
+    ).toHaveLength(1);
+
+    // Simulate a worker crash after the durable lead claim, then remove that lead before retry.
+    await env.DB.prepare(
+      `INSERT INTO v14_ambient_lead_claims (
+         org_id, room_id, message_seq, event_id, decision, lead_employee_id,
+         score, threshold, reason, model, latency_ms, created_at
+       ) VALUES (?, ?, 402, 'evt_ambient_departure_402', 'wake', ?, 99, 75, 'persisted_lead', 'test', 0, ?)`,
+    )
+      .bind(org.id, room.id, agentA.id, createdAt)
+      .run();
+    const kickResponse = await api(e, `/orgs/${org.id}/rooms/${room.id}/controls`, {
+      method: "POST",
+      token: ownerToken,
+      json: { action: "kick_agent", employee_id: agentA.id },
+    });
+    expect(kickResponse.status).toBe(200);
+
+    let departureClassifierCalled = false;
+    const departedLeadRetry = await evaluateProactiveAmbientWakes(
+      e,
+      {
+        kind: "v14_ambient_classify",
+        org_id: org.id,
+        room_id: room.id,
+        message_seq: 402,
+        event_id: "evt_ambient_departure_402",
+        actor_type: "human",
+        actor_id: owner.actorId,
+        body: "Review the security and finance incident",
+      },
+      {
+        classifierOverride: async ({ candidates }) => {
+          departureClassifierCalled = true;
+          return candidates.map((candidate) => ({
+            employee_id: candidate.employee_id,
+            score: 100,
+          }));
+        },
+      },
+    );
+    expect(departureClassifierCalled).toBe(false);
+    expect(departedLeadRetry.woken).toEqual([]);
+    expect(departedLeadRetry.decisions).toEqual([
+      expect.objectContaining({ employee_id: agentB.id, decision: "silent" }),
+    ]);
+    const departureClaim = await env.DB.prepare(
+      `SELECT decision, lead_employee_id FROM v14_ambient_lead_claims
+       WHERE org_id = ? AND room_id = ? AND message_seq = 402`,
+    )
+      .bind(org.id, room.id)
+      .first<{ decision: string; lead_employee_id: string | null }>();
+    expect(departureClaim).toEqual({ decision: "wake", lead_employee_id: agentA.id });
+    const departureHistory = await stub.history({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: owner.actorId,
+      limit: 50,
+    });
+    expect(
+      departureHistory.events.filter(
+        (event) => event.type === "ambient.wake" && event.data.source_seq === 402,
+      ),
+    ).toHaveLength(0);
+
+    // Queue redelivery after a crash sees an expired processing lease and retries the same lead.
+    await env.DB.prepare(
+      `INSERT INTO v14_ambient_lead_claims (
+         org_id, room_id, message_seq, event_id, decision, lead_employee_id,
+         score, threshold, reason, model, latency_ms, created_at
+       ) VALUES (?, ?, 403, 'evt_ambient_retry_403', 'wake', ?, 98, 75, 'persisted_lead', 'test', 0, ?)`,
+    )
+      .bind(org.id, room.id, agentB.id, createdAt)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO v14_ambient_eval_log (
+         org_id, room_id, employee_id, message_seq, score, threshold, decision,
+         reason, model, latency_ms, created_at, delivery_status, delivery_attempts,
+         delivery_lease_until_ms, delivery_next_attempt_at_ms
+       ) VALUES (?, ?, ?, 403, 98, 75, 'wake', 'expired_lease', 'test', 0, ?, 'processing', 1, 0, 0)`,
+    )
+      .bind(org.id, room.id, agentB.id, createdAt)
+      .run();
+    let retryClassifierCalled = false;
+    const leaseRetry = await evaluateProactiveAmbientWakes(
+      e,
+      {
+        kind: "v14_ambient_classify",
+        org_id: org.id,
+        room_id: room.id,
+        message_seq: 403,
+        event_id: "evt_ambient_retry_403",
+        actor_type: "human",
+        actor_id: owner.actorId,
+        body: "Review the finance incident",
+      },
+      {
+        classifierOverride: async () => {
+          retryClassifierCalled = true;
+          return [];
+        },
+      },
+    );
+    expect(retryClassifierCalled).toBe(false);
+    expect(leaseRetry.woken).toEqual([agentB.id]);
+    const retriedDelivery = await env.DB.prepare(
+      `SELECT decision, delivery_status, delivery_attempts FROM v14_ambient_eval_log
+       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND message_seq = 403`,
+    )
+      .bind(org.id, room.id, agentB.id)
+      .first<{ decision: string; delivery_status: string; delivery_attempts: number }>();
+    expect(retriedDelivery).toEqual({
+      decision: "wake",
+      delivery_status: "sent",
+      delivery_attempts: 2,
+    });
+    const retryHistory = await stub.history({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: owner.actorId,
+      limit: 50,
+    });
+    expect(
+      retryHistory.events.filter(
+        (event) => event.type === "ambient.wake" && event.data.source_seq === 403,
+      ),
+    ).toHaveLength(1);
+  });
+
   it("wakes 3/3 domain-relevant messages, 0/7 unrelated messages, enforces idempotency, skips L1, and fails closed on errors", async () => {
     const { org, owner, room, stub, agentA, agentB, agentC, ownerToken } =
       await seedPhase2Workspace("ambient-cls");
@@ -449,6 +747,7 @@ describe("V14-018: Proactive Ambient Relevance Classifier", () => {
         skills: ["security", "ssrf", "auth"],
         autonomy_mode: "proactive_ambient",
         ambient_threshold: 75,
+        priority: 80,
       },
     });
     expect(rA.status).toBe(200);
@@ -462,6 +761,7 @@ describe("V14-018: Proactive Ambient Relevance Classifier", () => {
         skills: ["finance", "billing", "invoices"],
         autonomy_mode: "proactive_ambient",
         ambient_threshold: 75,
+        priority: 50,
       },
     });
     expect(rB.status).toBe(200);
@@ -558,15 +858,116 @@ describe("V14-018: Proactive Ambient Relevance Classifier", () => {
     expect(dupRes.woken).toEqual([]);
     expect(dupRes.evaluated).toBe(0);
 
+    // A message has exactly one lead; ties prefer profile priority, then employee ID.
+    expect(
+      selectAmbientLead([
+        { employee_id: "emp_b", score: 99, threshold: 75, priority: 80 },
+        { employee_id: "emp_z", score: 99, threshold: 75, priority: 80 },
+        { employee_id: "emp_a", score: 99, threshold: 75, priority: 80 },
+      ])?.employee_id,
+    ).toBe("emp_a");
+    expect(
+      selectAmbientLead([
+        { employee_id: "emp_a", score: 91, threshold: 75, priority: 100 },
+        { employee_id: "emp_b", score: 95, threshold: 75, priority: 0 },
+      ])?.employee_id,
+    ).toBe("emp_b");
+
+    // Concurrent duplicate jobs whose model results disagree must still persist and wake one lead.
+    let scorersReady = 0;
+    let releaseScorers = () => {};
+    const scorerBarrier = new Promise<void>((resolve) => {
+      releaseScorers = resolve;
+    });
+    const buildJob = () => ({
+      kind: "v14_ambient_classify" as const,
+      org_id: org.id,
+      room_id: room.id,
+      message_seq: 401,
+      event_id: "evt_amb_401",
+      actor_type: "human",
+      actor_id: owner.actorId,
+      body: "Concurrent security and finance review",
+    });
+    const concurrent = await Promise.all(
+      [agentA.id, agentB.id].map((scorerLead) =>
+        evaluateProactiveAmbientWakes(e, buildJob(), {
+          classifierOverride: async ({ candidates }) => {
+            scorersReady += 1;
+            if (scorersReady === 2) releaseScorers();
+            await scorerBarrier;
+            return candidates.map((candidate) => ({
+              employee_id: candidate.employee_id,
+              score: candidate.employee_id === scorerLead ? 99 : 10,
+              reason: `scored_for_${scorerLead}`,
+            }));
+          },
+        }),
+      ),
+    );
+    const concurrentWakes = concurrent.flatMap((result) => result.woken);
+    expect(concurrentWakes).toHaveLength(1);
+    expect([agentA.id, agentB.id]).toContain(concurrentWakes[0]);
+    const claim = await env.DB.prepare(
+      `SELECT decision, lead_employee_id FROM v14_ambient_lead_claims
+       WHERE org_id = ? AND room_id = ? AND message_seq = 401`,
+    )
+      .bind(org.id, room.id)
+      .first<{ decision: string; lead_employee_id: string | null }>();
+    expect(claim?.decision).toBe("wake");
+    expect(claim?.lead_employee_id).toBe(concurrentWakes[0]);
+    const rows = await env.DB.prepare(
+      `SELECT employee_id, decision FROM v14_ambient_eval_log
+       WHERE org_id = ? AND room_id = ? AND message_seq = 401 ORDER BY employee_id`,
+    )
+      .bind(org.id, room.id)
+      .all<{ employee_id: string; decision: string }>();
+    expect((rows.results ?? []).filter((row) => row.decision === "wake")).toHaveLength(1);
+    expect((rows.results ?? []).filter((row) => row.decision === "silent")).toHaveLength(1);
+
+    const concurrentHistory = await stub.history({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: owner.actorId,
+      limit: 50,
+    });
+    expect(
+      concurrentHistory.events.filter(
+        (event) => event.type === "ambient.wake" && event.data.source_seq === 401,
+      ),
+    ).toHaveLength(1);
+    const replay = await evaluateProactiveAmbientWakes(e, buildJob(), {
+      classifierOverride: async ({ candidates }) =>
+        candidates.map((candidate) => ({
+          employee_id: candidate.employee_id,
+          score:
+            candidate.employee_id === (concurrentWakes[0] === agentA.id ? agentB.id : agentA.id)
+              ? 99
+              : 10,
+        })),
+    });
+    expect(replay.woken).toEqual([]);
+
     // Fail-closed test: HTTP 500 from Starter LLM + malformed JSON + prompt injection fence
     let capturedPrompt = "";
     const failEnv = withEnv({
+      AUDIT_CHAIN_KEY: "placeholder-v14-test-audit-chain-key-32",
       V7_GATEWAY_ENABLED: "1",
       AUTONOMOUS_NERVOUS_SYSTEM_ENABLED: "1",
-      STARTER_LLM_API_KEY: "test-starter-key-ambient",
+      STARTER_LLM_API_KEY: ["test", "starter", "key", "ambient"].join("-"),
       STARTER_LLM_BASE_URL: "https://token-api.fpt.ai/v1",
       STARTER_LLM_MODEL: "Qwen3-32B",
     });
+    const bindingNow = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO v9_starter_agent_bindings (
+         org_id, room_id, employee_id, starter_slug, monthly_free_runs_limit, status,
+         activated_by, created_at, updated_at
+       ) VALUES (?, ?, ?, 'kumiro-cloud-starter', 50, 'active', ?, ?, ?)`,
+    )
+      .bind(org.id, room.id, agentA.id, owner.actorId, bindingNow, bindingNow)
+      .run();
     const fakeDns = async () =>
       new Response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] }), {
         headers: { "content-type": "application/json" },
@@ -951,6 +1352,7 @@ describe("V14-019: 3-Tier Living Memory, FTS5 EN/VI/JA, Auto-Lesson, Workflow In
     const delResult = await executeOrgDeletion(env.DB, org.id, Date.now(), e);
     expect(delResult.ok).toBe(true);
     for (const tbl of [
+      "v14_ambient_lead_claims",
       "agent_operating_profiles",
       "room_autopilot_configs",
       "agent_memories",

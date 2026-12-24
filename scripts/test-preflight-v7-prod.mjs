@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import {
@@ -138,4 +139,62 @@ test("preflight CLI handles empty --available-secrets offline and rejects --loca
     assert.match(String(err.stderr), /--local cannot query remote wrangler secrets/);
   }
   assert.equal(localFailed, true);
+});
+
+test("production workflow is fail-closed around migration apply", () => {
+  const workflow = readFileSync(resolve(".github/workflows/deploy-prod.yml"), "utf8");
+  assert.match(workflow, /Missing production D1 identity evidence/);
+  assert.match(workflow, /Missing verified pre-migration recovery bookmark/);
+  assert.match(workflow, /confirm_production must be DEPLOY_PRODUCTION/);
+  assert.match(workflow, /scripts\/capture-d1-evidence\.py/);
+  assert.match(workflow, /d1_preflight\.py verify --environment production/);
+  assert.match(workflow, /PROD_D1_EVIDENCE_DIR\/account\.json/);
+  assert.match(workflow, /PROD_D1_EVIDENCE_DIR\/ledger\.json/);
+  assert.match(workflow, /PROD_D1_EVIDENCE_DIR\/schema\.json/);
+  assert.match(workflow, /PROD_D1_EVIDENCE_DIR\/foreign_keys\.json/);
+  const applyAt = workflow.indexOf("wrangler d1 migrations apply");
+  const producerAt = workflow.indexOf("Produce production D1 target identity");
+  const captureAt = workflow.indexOf("scripts/capture-d1-evidence.py", producerAt);
+  const preflightAt = workflow.indexOf("d1_preflight.py verify", captureAt);
+  assert.ok(
+    producerAt >= 0 && producerAt < captureAt,
+    "target producer must precede remote capture",
+  );
+  assert.ok(captureAt < preflightAt, "remote evidence capture must precede preflight");
+  assert.ok(preflightAt >= 0 && preflightAt < applyAt, "preflight must precede migration apply");
+  const postCaptureAt = workflow.indexOf("Capture production D1 postflight evidence");
+  const postVerifyAt = workflow.indexOf(
+    "Verify production D1 postflight evidence before promotion",
+  );
+  const deployAt = workflow.indexOf("Deploy or dry-run production Workers");
+  assert.ok(postCaptureAt >= applyAt && postCaptureAt < postVerifyAt);
+  assert.ok(postVerifyAt < deployAt, "postflight must precede Worker promotion");
+  assert.doesNotMatch(workflow, /D1_EVIDENCE_INPUT_DIR/);
+  assert.match(workflow, /prod-d1-preflight-\$\{\{ github\.run_id \}\}/);
+  assert.match(workflow, /prod-d1-postflight-\$\{\{ github\.run_id \}\}/);
+});
+
+test("staging workflow requires explicit approval and gates migration on captured evidence", () => {
+  const workflow = readFileSync(resolve(".github/workflows/deploy-staging.yml"), "utf8");
+  assert.match(workflow, /candidate_sha/);
+  assert.match(workflow, /full 40-character commit SHA/);
+  assert.match(workflow, /confirm_staging must be DEPLOY_STAGING/);
+  assert.match(workflow, /scripts\/capture-d1-evidence\.py/);
+  const producerAt = workflow.indexOf("Produce staging D1 target identity");
+  const captureAt = workflow.indexOf("scripts/capture-d1-evidence.py", producerAt);
+  const applyAt = workflow.indexOf("wrangler d1 migrations apply");
+  const verifyAt = workflow.indexOf("d1_preflight.py verify --environment staging", captureAt);
+  assert.ok(producerAt >= 0 && producerAt < captureAt);
+  assert.ok(captureAt < verifyAt);
+  assert.ok(verifyAt >= 0 && verifyAt < applyAt);
+  const postCaptureAt = workflow.indexOf("Capture staging D1 postflight evidence");
+  const postVerifyAt = workflow.indexOf("Verify staging D1 integrity after migrations");
+  const deployAt = workflow.indexOf("Deploy or dry-run staging Workers");
+  assert.ok(postCaptureAt >= applyAt && postCaptureAt < postVerifyAt);
+  assert.ok(postVerifyAt < deployAt, "postflight must precede Worker promotion");
+  assert.match(workflow, /Missing staging D1 evidence:/);
+  assert.match(workflow, /Verify staging D1 integrity after migrations/);
+  assert.doesNotMatch(workflow, /D1_EVIDENCE_INPUT_DIR/);
+  assert.match(workflow, /staging-d1-preflight-\$\{\{ github\.run_id \}\}/);
+  assert.match(workflow, /staging-d1-postflight-\$\{\{ github\.run_id \}\}/);
 });

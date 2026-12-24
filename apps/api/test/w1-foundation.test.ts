@@ -77,6 +77,7 @@ function w1Env(overrides: Record<string, string> = {}): Env {
     ...env,
     WEBHOOK_ENCRYPTION_KEY: "placeholder-w1-test-encryption-key-32",
     TOTP_ENCRYPTION_KEY: "placeholder-w1-test-totp-encryption-key-32",
+    AUDIT_CHAIN_KEY: "placeholder-w1-test-audit-chain-key-32",
     ACCESS_TEAM_DOMAIN: ADMIN_ISSUER,
     ACCESS_AUD: CONSOLE_AUD,
     ADMIN_ACCESS_AUD: ADMIN_AUD,
@@ -321,15 +322,19 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     const onEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "0" });
 
     // Record sensitive events (including a CSV-injection payload attempt).
-    await appendImmutableAuditEvent(env.DB, {
-      orgId: org.id,
-      actorType: "human",
-      actorId: org.createdByUserId,
-      category: "auth.login",
-      action: "=CMD|'/C calc'!A0",
-      targetType: "session",
-      targetId: "cses_test",
-    });
+    await appendImmutableAuditEvent(
+      env.DB,
+      {
+        orgId: org.id,
+        actorType: "human",
+        actorId: org.createdByUserId,
+        category: "auth.login",
+        action: "=CMD|'/C calc'!A0",
+        targetType: "session",
+        targetId: "cses_test",
+      },
+      { auditChainKey: "placeholder-w1-test-audit-chain-key-32" },
+    );
 
     const emp = await hire(
       (await import("./helpers")).testStore(),
@@ -533,8 +538,34 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       onEnv,
       ctx,
     );
+    await env.DB.prepare(
+      `UPDATE organizations SET deletion_status = 'deletion_cleanup_pending' WHERE id = ?`,
+    )
+      .bind(org.id)
+      .run();
+    const cleanupStatus = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/retention`, {
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cleanupStatus.status).toBe(200);
+    expect(((await cleanupStatus.json()) as { deletion_status: string }).deletion_status).toBe(
+      "deletion_cleanup_pending",
+    );
+    const cancelAfterCleanupStarted = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/deletion-cancel`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cancelAfterCleanupStarted.status).toBe(409);
+
     const post7DaysMs = Date.now() + 8 * 86_400_000;
-    const executed = await executeOrgDeletion(env.DB, org.id, post7DaysMs);
+    const executed = await executeOrgDeletion(env.DB, org.id, post7DaysMs, onEnv);
     expect(executed.ok).toBe(true);
     const orgAfter = await env.DB.prepare(`SELECT name, status FROM organizations WHERE id = ?`)
       .bind(org.id)
@@ -675,22 +706,19 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     const onEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "0" });
 
     const latencies: number[] = [];
+    const roomRpc = roomStub(org.id, room.id);
     for (let i = 1; i <= 15; i += 1) {
       const start = performance.now();
-      const res = await worker.fetch(
-        new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/messages`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${ownerSession.token}`,
-            "content-type": "application/json",
-            "x-idempotency-key": `w1-durable-${crypto.randomUUID().slice(0, 12)}-${i}`,
-          },
-          body: JSON.stringify({ body: `placeholder-durable-message-${i}` }),
-        }),
-        onEnv,
-        ctx,
-      );
-      expect(res.status).toBe(201);
+      const posted = await roomRpc.postMessage({
+        orgId: org.id,
+        roomId: room.id,
+        actorType: "human",
+        actorId: org.createdByUserId,
+        body: `placeholder-durable-message-${i}`,
+        idempotencyKey: `w1-durable-${crypto.randomUUID().slice(0, 12)}-${i}`,
+      });
+      expect(posted.decision).toBe("ALLOW");
+      expect(posted.duplicate).toBe(false);
       latencies.push(performance.now() - start);
     }
 
@@ -1205,7 +1233,28 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
         nowIso,
       )
       .run();
-    const { org: activeExportOrg } = await createStudio("W1 Active Expired Export Org");
+    const { store: activeExportStore, org: activeExportOrg } = await createStudio(
+      "W1 Active Expired Export Org",
+    );
+    const retentionRoom = await activeExportStore.createRoom(activeExportOrg.id, {
+      name: "W1 Retention Room",
+      departmentId: null,
+    });
+    await env.DB.prepare(
+      `INSERT INTO org_privacy_policies (org_id, message_retention_days, audit_retention_days, updated_at)
+       VALUES (?, 30, 365, ?)
+       ON CONFLICT(org_id) DO UPDATE SET
+         message_retention_days = excluded.message_retention_days,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(activeExportOrg.id, nowIso)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO room_activity (org_id, room_id, actor_id, action, subject, created_at)
+       VALUES (?, ?, ?, 'room.note', 'old-retention-row', ?)`,
+    )
+      .bind(activeExportOrg.id, retentionRoom.id, activeExportOrg.createdByUserId, oldActivityTs)
+      .run();
     const activeExpId = `exp_${crypto.randomUUID().replaceAll("-", "")}`;
     await env.DB.prepare(
       `INSERT INTO org_data_exports (id, org_id, requested_by_user_id, format, status, manifest_json, sha256, created_at, expires_at)
@@ -1624,50 +1673,66 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       ip_hash: "iphash_a",
       created_at: nowIso,
     };
-    const baseHash = await computeImmutableAuditHash(baseHashInput);
-    expect(await computeImmutableAuditHash({ ...baseHashInput, org_id: "org_tampered" })).not.toBe(
-      baseHash,
-    );
-    expect(await computeImmutableAuditHash({ ...baseHashInput, actor_type: "system" })).not.toBe(
-      baseHash,
-    );
-    expect(await computeImmutableAuditHash({ ...baseHashInput, target_type: "org" })).not.toBe(
-      baseHash,
-    );
+    const auditChainKey = "placeholder-w1-test-audit-chain-key-32";
+    const baseHash = await computeImmutableAuditHash(baseHashInput, auditChainKey);
     expect(
-      await computeImmutableAuditHash({ ...baseHashInput, metadata_json: '{"role":"viewer"}' }),
+      await computeImmutableAuditHash({ ...baseHashInput, org_id: "org_tampered" }, auditChainKey),
     ).not.toBe(baseHash);
-    expect(await computeImmutableAuditHash({ ...baseHashInput, ip_hash: "iphash_b" })).not.toBe(
-      baseHash,
-    );
+    expect(
+      await computeImmutableAuditHash({ ...baseHashInput, actor_type: "system" }, auditChainKey),
+    ).not.toBe(baseHash);
+    expect(
+      await computeImmutableAuditHash({ ...baseHashInput, target_type: "org" }, auditChainKey),
+    ).not.toBe(baseHash);
+    expect(
+      await computeImmutableAuditHash(
+        { ...baseHashInput, metadata_json: '{"role":"viewer"}' },
+        auditChainKey,
+      ),
+    ).not.toBe(baseHash);
+    expect(
+      await computeImmutableAuditHash({ ...baseHashInput, ip_hash: "iphash_b" }, auditChainKey),
+    ).not.toBe(baseHash);
 
-    const e1 = await appendImmutableAuditEvent(env.DB, {
-      orgId: audOrg.id,
-      actorType: "human",
-      actorId: audOrg.createdByUserId,
-      category: "auth.login",
-      action: "a1",
-      metadata: { step: 1 },
-      ipHash: "ip_1",
-    });
-    await appendImmutableAuditEvent(env.DB, {
-      orgId: audOrg.id,
-      actorType: "human",
-      actorId: audOrg.createdByUserId,
-      category: "token.issue",
-      action: "a2",
-      metadata: { step: 2 },
-      ipHash: "ip_2",
-    });
-    await appendImmutableAuditEvent(env.DB, {
-      orgId: audOrg.id,
-      actorType: "human",
-      actorId: audOrg.createdByUserId,
-      category: "token.rotate",
-      action: "a3",
-      metadata: { step: 3 },
-      ipHash: "ip_3",
-    });
+    const e1 = await appendImmutableAuditEvent(
+      env.DB,
+      {
+        orgId: audOrg.id,
+        actorType: "human",
+        actorId: audOrg.createdByUserId,
+        category: "auth.login",
+        action: "a1",
+        metadata: { step: 1 },
+        ipHash: "ip_1",
+      },
+      { auditChainKey },
+    );
+    await appendImmutableAuditEvent(
+      env.DB,
+      {
+        orgId: audOrg.id,
+        actorType: "human",
+        actorId: audOrg.createdByUserId,
+        category: "token.issue",
+        action: "a2",
+        metadata: { step: 2 },
+        ipHash: "ip_2",
+      },
+      { auditChainKey },
+    );
+    await appendImmutableAuditEvent(
+      env.DB,
+      {
+        orgId: audOrg.id,
+        actorType: "human",
+        actorId: audOrg.createdByUserId,
+        category: "token.rotate",
+        action: "a3",
+        metadata: { step: 3 },
+        ipHash: "ip_3",
+      },
+      { auditChainKey },
+    );
 
     const page1Res = await worker.fetch(
       new Request(
@@ -2213,7 +2278,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     expect(cookieRlRow?.n ?? 0).toBeGreaterThanOrEqual(1);
   });
 
-  it("R14-14 signs immutable audit hash chain with HMAC AUDIT_CHAIN_KEY (warning fallback when unset) and enforces audit_retention_days", async () => {
+  it("R14-14 signs immutable audit hashes with HMAC AUDIT_CHAIN_KEY, fails closed when unset, and enforces audit_retention_days", async () => {
     const { org } = await createStudio("R14-14 HMAC Audit Org");
     const ownerStub = organizationStub(org.id);
     const session = await ownerStub.issueHumanSession({
@@ -2243,7 +2308,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     expect(retRes.status).toBe(200);
 
     // Emit an audited event under keyedEnv -> entry_hash must be HMAC-SHA256 (not plain SHA-256).
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const verifyKeyedEmpty = await worker.fetch(
         new Request(`https://placeholder-api.test/orgs/${org.id}/immutable-audit/verify`, {
@@ -2323,25 +2388,32 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       );
       expect(((await wrongKeyVerify.json()) as { valid: boolean }).valid).toBe(false);
 
-      // Missing AUDIT_CHAIN_KEY logs warning and falls back to SHA-256 on a separate org.
-      const { org: fallbackOrg } = await createStudio("R14-14 Fallback Org");
-      const fbSession = await organizationStub(fallbackOrg.id).issueHumanSession({
-        orgId: fallbackOrg.id,
+      // Missing AUDIT_CHAIN_KEY fails closed before the export side effect is persisted.
+      const { org: missingKeyOrg } = await createStudio("R14-14 Missing Key Org");
+      const noKeySession = await organizationStub(missingKeyOrg.id).issueHumanSession({
+        orgId: missingKeyOrg.id,
         actorType: "human",
-        actorId: fallbackOrg.createdByUserId,
+        actorId: missingKeyOrg.createdByUserId,
         ttlSeconds: 3600,
       });
       const noKeyEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "0", AUDIT_CHAIN_KEY: "" });
-      warnSpy.mockClear();
-      await worker.fetch(
-        new Request(`https://placeholder-api.test/orgs/${fallbackOrg.id}/privacy/exports`, {
+      errorSpy.mockClear();
+      const noKeyExport = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${missingKeyOrg.id}/privacy/exports`, {
           method: "POST",
-          headers: { authorization: `Bearer ${fbSession.token}` },
+          headers: { authorization: `Bearer ${noKeySession.token}` },
         }),
         noKeyEnv,
         ctx,
       );
-      expect(warnSpy).toHaveBeenCalled();
+      expect(noKeyExport.status).toBe(500);
+      expect(errorSpy).toHaveBeenCalled();
+      const noKeyExportCount = await env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM org_data_exports WHERE org_id = ?`,
+      )
+        .bind(missingKeyOrg.id)
+        .first<{ n: number }>();
+      expect(noKeyExportCount?.n ?? 0).toBe(0);
 
       // Retention enforcement: advance evaluation 45 days past audit_retention_days (30d) -> audit query withholds expired entries.
       const { org: retOrg } = await createStudio("R14-14 Retention Enforce Org");
@@ -2437,7 +2509,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       expect(listed.events.some((e) => e.action === "recent.retained")).toBe(true);
       expect(listed.chain_valid).toBe(true);
     } finally {
-      warnSpy.mockRestore();
+      errorSpy.mockRestore();
     }
   });
 

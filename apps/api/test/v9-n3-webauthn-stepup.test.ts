@@ -1012,6 +1012,29 @@ describe("Wave N3-A: FIDO2 / WebAuthn Passkeys & RFC 9470 Hardware-Backed Transa
       "WEBAUTHN_UV_REQUIRED",
     );
 
+    // Failed assertion validation must not burn the pending challenge; a corrected assertion
+    // for the same transaction can still complete the ceremony exactly once.
+    const correctedUvAssertion = await buildAuthenticatorAssertion({
+      privateKey: passkey.privateKey,
+      rpId: chNoUv.rp_id,
+      challengeB64Url: chNoUv.challenge_b64url,
+      type: "webauthn.get",
+      flags: 0x05,
+      signCount: 6,
+    });
+    const correctedUvRes = await api(onEnv, `/orgs/${fx.orgId}/security/webauthn/step-up/verify`, {
+      method: "POST",
+      token: fx.ownerToken,
+      json: {
+        challenge_id: chNoUv.challenge_id,
+        credential_id_b64url: passkey.credentialIdB64Url,
+        authenticator_data_b64url: correctedUvAssertion.authenticatorDataB64Url,
+        client_data_json_b64url: correctedUvAssertion.clientDataJsonB64Url,
+        signature_b64url: correctedUvAssertion.signatureB64Url,
+      },
+    });
+    expect(correctedUvRes.status).toBe(200);
+
     // 3. Blocks wrong rpIdHash -> 401 WEBAUTHN_RP_ID_MISMATCH
     const chBadRp = await issueMergeChallenge();
     const badRpAssertion = await buildAuthenticatorAssertion({
@@ -1047,7 +1070,7 @@ describe("Wave N3-A: FIDO2 / WebAuthn Passkeys & RFC 9470 Hardware-Backed Transa
       challengeB64Url: chClone.challenge_b64url,
       type: "webauthn.get",
       flags: 0x05,
-      signCount: 5, // regression / non-incremented counter!
+      signCount: 6, // regression / non-incremented counter!
     });
     const cloneRes = await api(onEnv, `/orgs/${fx.orgId}/security/webauthn/step-up/verify`, {
       method: "POST",
@@ -1073,7 +1096,7 @@ describe("Wave N3-A: FIDO2 / WebAuthn Passkeys & RFC 9470 Hardware-Backed Transa
       challengeB64Url: chValid.challenge_b64url,
       type: "webauthn.get",
       flags: 0x05,
-      signCount: 6,
+      signCount: 7,
       signatureFormat: "der",
     });
     const verifyValidRes = await api(onEnv, `/orgs/${fx.orgId}/security/webauthn/step-up/verify`, {
@@ -1169,7 +1192,7 @@ describe("Wave N3-A: FIDO2 / WebAuthn Passkeys & RFC 9470 Hardware-Backed Transa
       challengeB64Url: chSecond.challenge_b64url,
       type: "webauthn.get",
       flags: 0x05,
-      signCount: 7,
+      signCount: 8,
       signatureFormat: "p1363", // raw 64-byte r||s
     });
     expect(p1363Assertion.rawP1363Signature).toHaveLength(64);

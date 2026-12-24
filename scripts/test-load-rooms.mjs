@@ -61,7 +61,7 @@ test("simulates 200 rooms, 250 messages, and 50 concurrent agents with 0 failure
   assert.ok(result.ceiling_estimate_msgs_per_min >= result.throughput_msgs_per_min);
 });
 
-test("supports HTTP mode against local non-prod server and counts failures", async () => {
+test("supports HTTP mode against local non-prod server and counts confirmed delivery/failures", async () => {
   let received = 0;
   let failEveryFifth = false;
   const server = createServer((req, res) => {
@@ -78,7 +78,14 @@ test("supports HTTP mode against local non-prod server and counts failures", asy
       assert.equal(typeof body.text, "string");
       assert.ok(req.headers["x-idempotency-key"]);
       res.writeHead(201, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, seq: received }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          persisted: true,
+          delivery_confirmation: { confirmed: true, sequence: received },
+          seq: received,
+        }),
+      );
     });
   });
 
@@ -97,7 +104,11 @@ test("supports HTTP mode against local non-prod server and counts failures", asy
     assert.equal(okRun.ok, true);
     assert.equal(okRun.mode, "http");
     assert.equal(okRun.sent, 30);
+    assert.equal(okRun.accepted, 30);
+    assert.equal(okRun.persisted, 30);
     assert.equal(okRun.delivered, 30);
+    assert.equal(okRun.missing, 0);
+    assert.equal(okRun.duplicate, 0);
     assert.equal(okRun.failed, 0);
     assert.ok(okRun.p95_ms < 300);
 
@@ -112,8 +123,76 @@ test("supports HTTP mode against local non-prod server and counts failures", asy
     });
     assert.equal(partialFailRun.ok, false);
     assert.equal(partialFailRun.sent, 10);
+    assert.equal(partialFailRun.accepted, 8);
+    assert.equal(partialFailRun.persisted, 8);
     assert.equal(partialFailRun.delivered, 8);
+    assert.equal(partialFailRun.missing, 2);
     assert.equal(partialFailRun.failed, 2);
+  } finally {
+    await new Promise((resolvePromise) => server.close(resolvePromise));
+  }
+});
+
+test("does not claim HTTP delivery from 2xx without persistence and sequence confirmation", async () => {
+  let received = 0;
+  const seenKeys = new Set();
+  const server = createServer((req, res) => {
+    received += 1;
+    seenKeys.add(req.headers["x-idempotency-key"]);
+    res.writeHead(202, { "content-type": "application/json" });
+    res.end(JSON.stringify({ accepted: true }));
+  });
+
+  await new Promise((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
+  const address = server.address();
+  try {
+    const result = await runRoomLoadTest({
+      targetUrl: `http://127.0.0.1:${address.port}`,
+      rooms: 2,
+      agents: 2,
+      messages: 12,
+      concurrency: 4,
+      burst: true,
+    });
+    assert.equal(received, 12);
+    assert.equal(seenKeys.size, 12);
+    assert.equal(result.accepted, 12);
+    assert.equal(result.persisted, 0);
+    assert.equal(result.delivered, 0);
+    assert.equal(result.missing, 12);
+    assert.equal(result.failed, 0);
+    assert.equal(result.ok, true);
+  } finally {
+    await new Promise((resolvePromise) => server.close(resolvePromise));
+  }
+});
+
+test("rejects malformed read-after-write sequence confirmations", async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(201, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        persisted: true,
+        delivery_confirmation: { confirmed: true, sequence: null },
+      }),
+    );
+  });
+
+  await new Promise((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
+  const address = server.address();
+  try {
+    const result = await runRoomLoadTest({
+      targetUrl: `http://127.0.0.1:${address.port}`,
+      rooms: 1,
+      agents: 1,
+      messages: 3,
+      burst: true,
+    });
+    assert.equal(result.accepted, 3);
+    assert.equal(result.persisted, 3);
+    assert.equal(result.delivered, 0);
+    assert.equal(result.missing, 3);
+    assert.equal(result.failed, 0);
   } finally {
     await new Promise((resolvePromise) => server.close(resolvePromise));
   }

@@ -586,14 +586,18 @@ it("gates room webhooks before DNS, preserves one backoff retry and binds the de
   const send = vi
     .fn(async () => new Response("ok"))
     .mockResolvedValueOnce(new Response(null, { status: 503 }));
-  const deliver = (j = job) => executePushDeliveryJob(a.e, j, send, 5000, dns);
+  const deliver = (j = job) =>
+    executePushDeliveryJob(a.e, j, send, 5000, dns, { kind: "test", fetcher: send });
   expect((await deliver()).outcome).toBe("retried");
   send.mockClear().mockResolvedValueOnce(new Response(null, { status: 503 }));
   dns.mockClear();
   expect(await a.list()).toEqual([]);
   await a.api(policy, outbound);
   expect((await deliver()).outcome).toBe("approval_required");
-  expect((await executePushDeliveryJob(off, job, send, 5000, dns)).outcome).toBe("skipped");
+  expect(
+    (await executePushDeliveryJob(off, job, send, 5000, dns, { kind: "test", fetcher: send }))
+      .outcome,
+  ).toBe("skipped");
   expect(dns).not.toHaveBeenCalled();
   await a.api(decision((await a.list())[0]!.id), approve);
   expect(a.invoke).toHaveBeenCalledWith(job);
@@ -642,9 +646,17 @@ it("gates room webhooks before DNS, preserves one backoff retry and binds the de
     .prepare("SELECT event_id,last_error,attempts FROM push_delivery_dead_letters WHERE org_id=?")
     .bind(a.orgId)
     .all();
-  expect(letters.results).toEqual([
-    { event_id: delayed.event_id, last_error: "APPROVAL_RECOVERY_EXPIRED", attempts: 2 },
-  ]);
+  expect(letters.results).toHaveLength(2);
+  expect(letters.results).toEqual(
+    expect.arrayContaining([
+      {
+        event_id: "placeholder-direct",
+        last_error: "WORKERS_SOCKET_PINNING_UNAVAILABLE",
+        attempts: 1,
+      },
+      { event_id: delayed.event_id, last_error: "APPROVAL_RECOVERY_EXPIRED", attempts: 2 },
+    ]),
+  );
   await a.api(policy, { require_outbound_approval: false });
   expect(await (await a.api(policy)).json()).toEqual({
     enabled: true,
@@ -652,6 +664,41 @@ it("gates room webhooks before DNS, preserves one backoff retry and binds the de
     require_outbound_approval: false,
   });
   expect((await deliver({ ...job, delivery_id: "placeholder-new" })).outcome).toBe("delivered");
+});
+
+it("fails closed for direct Worker webhooks until socket-level pinning is available", async () => {
+  const a = await setup();
+  const endpointId = crypto.randomUUID();
+  const eventId = "placeholder-worker-egress-blocked-event";
+  await sql(
+    `INSERT INTO webhook_endpoints
+       (id, org_id, url, description, signing_secret, events_json, status, created_by, created_at, updated_at)
+     VALUES (?, ?, 'https://placeholder-worker-egress.test', 'Test', 'placeholder-signing-secret', '["*"]', 'active', ?, datetime('now'), datetime('now'))`,
+    endpointId,
+    a.orgId,
+    a.owner.actorId,
+  );
+
+  const untrustedFetcher = vi.fn<typeof fetch>();
+  const result = await dispatchOrgWebhooks(
+    a.e,
+    a.orgId,
+    "room.message.created",
+    eventId,
+    {},
+    untrustedFetcher,
+  );
+  expect(result).toEqual({ attempted: 1, delivered: 0, failed: 0, blocked: 1 });
+  expect(untrustedFetcher).not.toHaveBeenCalled();
+  const delivery = await a.e.DB.prepare(
+    "SELECT status, last_error FROM webhook_deliveries WHERE org_id=? AND endpoint_id=? AND event_id=?",
+  )
+    .bind(a.orgId, endpointId, eventId)
+    .first<{ status: string; last_error: string }>();
+  expect(delivery).toEqual({
+    status: "blocked_ssrf",
+    last_error: "WORKERS_SOCKET_PINNING_UNAVAILABLE",
+  });
 });
 
 it("expires pending and approved requests at 24h and permits a fresh decision", async () => {
@@ -738,7 +785,8 @@ it("gates actual linked A2A pushes before DNS, recovers a crash after consume an
   expect(job.job_kind).toBe("a2a_push");
   const dns = vi.fn(async () => Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] }));
   const send = vi.fn(async () => new Response("ok"));
-  const deliver = (j = job) => executePushDeliveryJob(a.e, j, send, 5000, dns);
+  const deliver = (j = job) =>
+    executePushDeliveryJob(a.e, j, send, 5000, dns, { kind: "test", fetcher: send });
   expect((await deliver()).outcome).toBe("delivered");
   send.mockClear();
   dns.mockClear();
@@ -761,6 +809,9 @@ it("gates actual linked A2A pushes before DNS, recovers a crash after consume an
       "task.updated",
       { actor_id: a.actorId },
       send,
+      5000,
+      dns,
+      { kind: "test", fetcher: send },
     ),
   ).toEqual({ attempted: 0, delivered: 0 });
   expect(await pending(job.event_id)).toHaveLength(1);
@@ -794,6 +845,8 @@ it("gates actual linked A2A pushes before DNS, recovers a crash after consume an
       messages: [{ body: job, retry, ack }],
     } as unknown as MessageBatch<unknown>,
     a.e,
+    undefined,
+    { kind: "test", fetcher: send },
   );
   expect(retry).toHaveBeenCalledWith({ delaySeconds: 16 });
   expect(ack).not.toHaveBeenCalled();
@@ -907,14 +960,14 @@ it("keeps employee-triggered agent wakes independent of outbound policy", async 
     payload: { actor_type: "employee", actor_id: a.actorId },
     attempt: 1,
   };
+  const wakeFetcher: typeof fetch = async () => new Response("ok");
+  const wakeDns: typeof fetch = async () =>
+    Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] });
   const wake = () =>
-    executePushDeliveryJob(
-      a.e,
-      job,
-      async () => new Response("ok"),
-      5000,
-      async () => Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] }),
-    );
+    executePushDeliveryJob(a.e, job, wakeFetcher, 5000, wakeDns, {
+      kind: "test",
+      fetcher: wakeFetcher,
+    });
   expect((await wake()).outcome).toBe("delivered");
   await a.api(policy, outbound);
   expect((await wake()).outcome).toBe("delivered");

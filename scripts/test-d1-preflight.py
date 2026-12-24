@@ -102,8 +102,21 @@ class D1PreflightTests(unittest.TestCase):
         report = verify(evidence(database(0)))
         self.assertEqual(report["result"], "PASS", report["gates"])
         self.assertEqual(report["classification"], "EMPTY_STAGING_DATABASE")
+        self.assertEqual(report["report_contract"]["gate_prefix"], "STAGING")
+        self.assertEqual(
+            report["report_contract"]["evidence_files"],
+            ["account.json", "info.json", "ledger.json", "schema.json", "foreign_keys.json"],
+        )
         self.assertEqual(report["pending"], NAMES)
         self.assertFalse(report["remote_commands_executed"])
+
+    def test_prepare_target_is_offline_and_preserves_config_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "target.json"
+            target = pf.prepare_target("staging", pf.STAGING_CONFIG, out)
+            self.assertEqual(target["environment"], "staging")
+            self.assertEqual(target["binding"], "DB")
+            self.assertEqual(json.loads(out.read_text()), target)
 
     def test_0010_upgrade_is_partial_then_full(self):
         db = database(10)

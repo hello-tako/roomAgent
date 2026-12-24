@@ -22,6 +22,7 @@ const TEST_ENCRYPTION_KEY = "placeholder-w5-encryption-key-32ch";
 const ALL_W5_FLAGS_ON: Record<string, string> = {
   V7_GATEWAY_ENABLED: "0",
   W1_IMMUTABLE_AUDIT_ENABLED: "1",
+  AUDIT_CHAIN_KEY: "placeholder-w5-test-audit-chain-key-32",
   W5_CHAT_CONNECTORS_ENABLED: "1",
   W5_TOOL_CONNECTORS_ENABLED: "1",
   WEBHOOK_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
@@ -956,10 +957,36 @@ describe("Wave W5 Chat & Tool Connectors", () => {
         "POST",
         `/orgs/${org.id}/rooms/${room.id}/tool-connectors/${cid}/sync`,
         token,
-        { event_type: "task.completed", payload: { task: "T-1" } },
+        {
+          event_type: "task.completed",
+          external_delivery_id: `sync_${autoProvider}_1`,
+          payload: { task: "T-1" },
+        },
       );
       expect(syncOk.status).toBe(200);
       expect(syncOk.data.status).toBe("delivered");
+
+      const duplicateSync = await apiJson<{ ok: boolean; duplicate: boolean }>(
+        app,
+        testEnv,
+        "POST",
+        `/orgs/${org.id}/rooms/${room.id}/tool-connectors/${cid}/sync`,
+        token,
+        {
+          event_type: "task.completed",
+          external_delivery_id: `sync_${autoProvider}_1`,
+          payload: { task: "T-1" },
+        },
+      );
+      expect(duplicateSync.status).toBe(200);
+      expect(duplicateSync.data.duplicate).toBe(true);
+      expect(
+        syncRequests.filter(
+          (request) =>
+            request.url === hookUrl &&
+            request.headers["x-kumiro-delivery-id"] === `sync_${autoProvider}_1`,
+        ),
+      ).toHaveLength(1);
 
       const sent = syncRequests.find((r) => r.url === hookUrl);
       expect(sent).toBeDefined();
@@ -2413,6 +2440,10 @@ describe("Wave W5 Chat & Tool Connectors", () => {
       [`SELECT COUNT(*) AS cnt FROM w5_chat_connector_events WHERE connector_id = ?`, purgeChatId],
       [`SELECT COUNT(*) AS cnt FROM w5_tool_connectors WHERE room_id = ?`, purgeRoom.id],
       [`SELECT COUNT(*) AS cnt FROM w5_tool_sync_deliveries WHERE connector_id = ?`, purgeToolId],
+      [
+        `SELECT COUNT(*) AS cnt FROM w5_tool_sync_delivery_claims WHERE connector_id = ?`,
+        purgeToolId,
+      ],
       [`SELECT COUNT(*) AS cnt FROM w5_marketplace_installs WHERE room_id = ?`, purgeRoom.id],
     ] as const) {
       const row = await env.DB.prepare(sql).bind(param).first<{ cnt: number }>();
@@ -2436,13 +2467,14 @@ describe("Wave W5 Chat & Tool Connectors", () => {
       .bind(org.id, nowIso, scheduledIso, org.createdByUserId, nowIso)
       .run();
 
-    const delRes = await executeOrgDeletion(env.DB, org.id, nowMs + 8 * 86_400_000);
+    const delRes = await executeOrgDeletion(env.DB, org.id, nowMs + 8 * 86_400_000, env);
     expect(delRes.ok).toBe(true);
 
     for (const table of [
       "w5_chat_connector_events",
       "w5_chat_connectors",
       "w5_tool_sync_deliveries",
+      "w5_tool_sync_delivery_claims",
       "w5_tool_connectors",
       "w5_public_api_webhooks",
       "w5_marketplace_installs",

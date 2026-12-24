@@ -1951,7 +1951,7 @@ describe("Wave W4 Industry Packs Engine & Domain Operations", () => {
       .bind(org.id, reqIso, schedIso, org.createdByUserId, reqIso)
       .run();
 
-    const orgDelResult = await executeOrgDeletion(env.DB, org.id, nowMs + 8 * 86_400_000);
+    const orgDelResult = await executeOrgDeletion(env.DB, org.id, nowMs + 8 * 86_400_000, env);
     expect(orgDelResult.ok).toBe(true);
 
     for (const w4Table of [
