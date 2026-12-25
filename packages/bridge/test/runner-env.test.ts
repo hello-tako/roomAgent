@@ -34,9 +34,9 @@ describe("bridge child environment", () => {
         LANG: "C.UTF-8",
         LC_ALL: "C.UTF-8",
         TMPDIR: root,
-        ROOMAGENT_SECRET_CANARY: "roomagent-secret",
-        AWS_SECRET_ACCESS_KEY: "aws-secret",
-        GEMINI_API_KEY: "provider-secret",
+        ROOMAGENT_SECRET_CANARY: "placeholder-roomagent-secret",
+        AWS_SECRET_ACCESS_KEY: "placeholder-aws-access-key",
+        GEMINI_API_KEY: "placeholder-provider-api-key",
         UNRELATED_HOST_VALUE: "must-not-cross-boundary",
       },
     });
