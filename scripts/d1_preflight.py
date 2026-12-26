@@ -336,6 +336,9 @@ def verify_d1(target, config, manifest, evidence, directory=MIGRATIONS_DIR):
 def prepare_target(environment, config_path, out):
     """Produce a deterministic target from config; never contacts Cloudflare."""
     config = load_jsonc(config_path)
+    account_id = config.get("account_id")
+    if not isinstance(account_id, str) or not ACCOUNT_ID.fullmatch(account_id):
+        raise ValueError("TARGET_ACCOUNT_ID_INVALID")
     databases = config.get("d1_databases") or []
     if len(databases) != 1:
         raise ValueError("TARGET_REQUIRES_EXACTLY_ONE_D1_BINDING")

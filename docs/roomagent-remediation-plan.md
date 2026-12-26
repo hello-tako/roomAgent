@@ -5,14 +5,16 @@
 **Mục tiêu:** Khép các cửa sổ mất dữ liệu, side effect lặp, trạng thái hoàn tất sai, privacy/security không tự phục hồi và release gate không tạo đủ bằng chứng.<br>
 **Ranh giới:** Kế hoạch này cho phép sửa code, test, migration và tài liệu local. Không merge, không deploy production, không deploy staging và không thay đổi Cloudflare từ xa nếu chưa có phê duyệt riêng.
 
-### Cập nhật local ngày 2026-12-25
+### Cập nhật trạng thái ngày 2026-12-26
 
-- Đã tạo local branch `v12/roomagent-remediation-20261225` theo guard staging; candidate chưa được push. SHA cuối cùng sẽ được ghi trong gói phê duyệt sau follow-up commit và xác minh diff.
-- Đã phục hồi migration lịch sử 0135/0136 về đúng nội dung/hash ở base HEAD. Delta chuyển sang migration nối tiếp 0145: status indexes và trigger tenant-scope cho các bảng agent; không rebuild/copy dữ liệu. Migration 0142 tạo parent indexes trước composite foreign keys.
-- Đã bỏ override 15 giây ở bài stress `mcp-m1` `room_wait` để dùng timeout mặc định 30 giây của API suite. Sau đó full API suite PASS 164/164 files, 1018/1018 tests (run khoảng 32 phút 54 giây); migration suite PASS 40/40; manifest PASS; API suite liên quan tenant-scope/memory PASS 10/10. Đây là bằng chứng local, chưa phải CI hoặc staging/runtime.
-- Chủ sở hữu đã cho phép production deployment cho effort này sau khi hoàn tất. Đây không phải phê duyệt deploy hiện tại; phải trình payload SHA/scope/migration và chờ phê duyệt staging riêng trước khi có remote action.
+- Branch `v12/roomagent-remediation-20261225` đã được owner cho phép commit/push follow-up account_id fix cùng tài liệu handoff. Candidate SHA lấy từ branch HEAD bằng `git rev-parse HEAD`; SHA `9fa88a0c632f70762c944efb50c3cc799a870680` là parent candidate đã có CI PASS, không phải CI cho follow-up.
+- CI run #51859877407 PASS trên SHA `9fa88a0`; cảnh báo `pnpm/action-setup@v4` dùng Node 24 không chặn run. Kiểm tra CI của follow-up phải gắn đúng SHA HEAD.
+- Follow-up thêm account ID staging đã xác minh vào `wrangler.kumiro.staging.jsonc`, guard fail-closed trong `prepare_target()` và hai regression tests. Producer/preflight/migration/capture suites offline PASS: 23 preflight, 40 migration, 7 capture; `git diff --check`, secret-safety (0 finding), lint và Prettier PASS sau khi cập nhật docs. API types và workspace `pnpm typecheck` PASS. Full `pnpm test` dừng theo yêu cầu owner ở 124/164 files và 879/883 tests; phần còn lại chưa có kết quả cuối, nên chờ CI trên exact SHA follow-up.
+- Read-only D1 staging: `kumiro-db` (`013c1306-80ae-4de4-a6bd-3891916f41a8`), account `ef250a88911fd24073cb73d1c07e0218`; ledger tới 0130, 0131–0145 pending, FK check 0, sáu bảng tenant liên quan chưa tồn tại. Có 2 subscription active và 1 bản ghi v2 có paid-start/provider ID khớp v1; không đủ căn cứ gọi toàn bộ là seed. Chi tiết và 0131 impact nằm trong `docs/CODEX_HANDOFF.md`.
+- 0131 và manifest không đổi. Owner cần chốt trạng thái subscription/plan changes trước staging. Không merge, dispatch staging/production, hoặc sửa Cloudflare/D1/Access/secrets từ xa theo phạm vi follow-up này.
+- Các checkpoint ngày 2026-12-25 và những phần sau bên dưới là lịch sử evidence; không coi run CI cũ là kết quả cho SHA follow-up.
 
-**Phạm vi bằng chứng:** Baseline và các checkpoint cũ bên dưới là lịch sử triển khai; phần trạng thái cập nhật 2026-12-25 ở trên là nguồn hiện hành. Kết quả local không thay thế CI hoặc runtime.
+**Phạm vi bằng chứng:** Baseline và checkpoint cũ bên dưới là lịch sử triển khai; cập nhật 2026-12-26 này là nguồn hiện hành. Kết quả local không thay thế CI hoặc runtime.
 
 ## 1. Baseline và nguyên tắc thiết kế
 
@@ -20,13 +22,13 @@ Snapshot audit ban đầu ngày 2026-12-24: worktree khi đó có 103 file track
 
 ### Trạng thái thực thi hiện tại
 
-**Kết luận release: chưa đủ điều kiện release.** Candidate và kế hoạch đã được commit local trên `v12/roomagent-remediation-20261225`; chưa push, merge, deploy staging/production hoặc sửa Cloudflare từ xa.
+**Kết luận release: chưa đủ điều kiện release.** Candidate follow-up được commit/push trên `v12/roomagent-remediation-20261225`; CI phải được xác minh trên đúng follow-up SHA. Chưa merge, deploy staging/production hoặc sửa Cloudflare từ xa.
 
 - **Đã remediation và kiểm chứng local:** OAuth invite claim được fence theo `claim_id`; wake stream/queue có acceptance/retry riêng; ambient consumer chỉ reclaim sau lease expiry. SCIM recovery/operator, seat gate, audit idempotency, queued-push `blocked_ssrf`/DLQ và autonomy single-lead claim/UI đã có kiểm chứng local ở §4.1–§4.4. Privacy deletion nay đi qua `deletion_cleanup_pending`; `deleted` chỉ sau D1 cleanup và xác minh ba R2 prefix rỗng; lỗi/mất R2 binding giữ trạng thái retryable, sweep tìm lại cleanup-pending, cancel bị chặn và guarded SQL đóng race. API 19/19 và web console 10/10 privacy tests PASS. Agent-turn final publish denial ghi `failed` thay vì ack `done`; rejected `done` ack sau publish cũng được xử lý thành `failed`; terminal ack replay idempotent. Local WorkflowStep harness gọi `AgentTurnWorkflow.run`, retry sau RoomDO commit-rồi-timeout và chỉ tạo một logical message. Budget settle/refund replay idempotent, settlement ở step riêng; overage/pricing không rõ dừng run để review. Email có test 100 consumer cạnh tranh trên local D1 với một claimant.
-- **Còn mở:** Worker outbound egress vẫn fail-closed vì chưa có socket-level IP pinning hoặc controlled egress proxy/provider thật. Email local test không chứng minh provider-side idempotency hoặc an toàn khi lease hết hạn. Budget policy vẫn fail-closed/manual review; D1 `w7_usage_events` là nguồn chuẩn, không backfill monetary history và chưa quyết định retention/chuyển legacy rows. Operator review API/UI đã có; automated compensation reconciliation còn thiếu. Workflow harness chưa chứng minh Cloudflare Workflows restart/runtime retry thật. Chưa có CI, staging/runtime evidence hoặc Workers Metrics để lập production baseline/SLO. Full API local suite hiện đã xanh 164/164 sau khi sửa timeout test; đây không thay thế các release gates còn mở.
+- **Còn mở:** Worker outbound egress vẫn fail-closed vì chưa có socket-level IP pinning hoặc controlled egress proxy/provider thật. Email local test không chứng minh provider-side idempotency hoặc an toàn khi lease hết hạn. Budget policy vẫn fail-closed/manual review; D1 `w7_usage_events` là nguồn chuẩn, không backfill monetary history và chưa quyết định retention/chuyển legacy rows. Operator review API/UI đã có; automated compensation reconciliation còn thiếu. Workflow harness chưa chứng minh Cloudflare Workflows restart/runtime retry thật. CI run #51859877407 PASS chỉ trên SHA `9fa88a0`; CI follow-up phải được xác minh trên đúng HEAD. Chưa có staging/runtime evidence hoặc Workers Metrics để lập production baseline/SLO. Full API local suite hiện đã xanh 164/164 sau khi sửa timeout test; đây không thay thế các release gates còn mở.
 - Nguồn Workers Metrics ngày 2026-12-16 ở phụ lục chỉ mô tả loại telemetry có thể dùng sau này; không chứng minh runtime, SLO hay tình trạng release hiện tại.
 
-Candidate hiện ở local branch, đã commit nhưng chưa push; chưa merge, deploy staging/production hoặc sửa Cloudflare từ xa.
+Candidate hiện ở branch `v12/roomagent-remediation-20261225`; kiểm tra SHA bằng `git rev-parse HEAD`. Chưa merge, deploy staging/production hoặc sửa Cloudflare từ xa.
 
 **Bổ sung remediation local:** WebSocket wake stream kiểm tra sequence liên tục và lưu durable receipt/cursor trước callback; catch-up lỗi không flush live buffer. Agent-turn từ chối assignee không phải active room member; TaskDO chỉ cho operator có quyền ghi compensation marker và resume vẫn fail-closed; agent không tự cancel task khi assignment thất bại. WebAuthn validate assertion trước khi consume challenge; registration ghi audit intent trước rồi batch credential mutation với consume challenge, còn step-up counter/challenge/receipt commit cùng batch. Duplicate budget reservation cạnh tranh được phân loại riêng; email retryable failure trả row về queued, xóa lease và tăng attempt. D1 evidence helper từ chối output directory/bookmark đã tồn tại; load harness chỉ tính delivered khi có persistence và sequence confirmation; CLI pairing recovery đọc lại config thực thay vì chỉ tin journal phase.
 
@@ -234,7 +236,7 @@ D1 `batch([...])` có thể gom statement theo thứ tự vào một SQLite tran
 
 ## 7. Điều kiện không được vượt qua
 
-- Không push/merge/deploy trong bước chuẩn bị này. Production deployment chỉ sau khi hoàn tất effort và review payload; remote migration cần phê duyệt riêng.
+- Follow-up mới nhất cho phép commit/push code và tài liệu; không cho phép merge, dispatch staging/production hoặc mutation Cloudflare/D1. Mọi remote migration cần phê duyệt riêng.
 - Không staging deployment hoặc sửa Cloudflare resource từ xa nếu chưa có phê duyệt rõ ràng cho đúng hành động.
 - Không xem test local là bằng chứng đã deploy; không suy ra production incident/metrics từ static code.
 - Không xóa, reset hoặc ghi đè các thay đổi hiện có trong worktree.

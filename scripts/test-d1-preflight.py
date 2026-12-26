@@ -118,6 +118,23 @@ class D1PreflightTests(unittest.TestCase):
             self.assertEqual(target["binding"], "DB")
             self.assertEqual(json.loads(out.read_text()), target)
 
+    def test_kumiro_staging_target_has_verified_account_and_database_identity(self):
+        config_path = pf.ROOT / "apps" / "api" / "wrangler.kumiro.staging.jsonc"
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pf.prepare_target("staging", config_path, Path(tmp) / "target.json")
+        self.assertEqual(target["account_id"], "ef250a88911fd24073cb73d1c07e0218")
+        self.assertEqual(target["database_name"], "kumiro-db")
+        self.assertEqual(target["database_id"], "013c1306-80ae-4de4-a6bd-3891916f41a8")
+
+    def test_prepare_target_rejects_missing_account_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = copy.deepcopy(pf.load_jsonc(pf.STAGING_CONFIG))
+            config.pop("account_id", None)
+            config_path = Path(tmp) / "wrangler.jsonc"
+            config_path.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "TARGET_ACCOUNT_ID_INVALID"):
+                pf.prepare_target("staging", config_path, Path(tmp) / "target.json")
+
     def test_0010_upgrade_is_partial_then_full(self):
         db = database(10)
         report = verify(evidence(db))
