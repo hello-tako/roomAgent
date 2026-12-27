@@ -9,6 +9,7 @@ import { registerRoomJoinTool } from "./mcp/tools-join";
 import { registerRoomWhoamiTool } from "./mcp/tools-whoami";
 import { registerRoomSayTool } from "./mcp/tools-say";
 import { registerRoomWaitTool } from "./mcp/tools-wait";
+import { registerRoomHistoryTool } from "./mcp/tools-history";
 export { activeRoomWaitersForTest, MIN_POLL_INTERVAL_MS } from "./mcp/waiters";
 import {
   MCP_ALLOWED_MEDIA_TYPES,
@@ -167,50 +168,7 @@ function buildMcpServer(
 
   registerRoomSayTool(server, env, employee);
 
-  if (ALL_MCP_TOOLS.has("room_history")) {
-    server.registerTool(
-      "room_history",
-      {
-        description: describeToolAccess(
-          "room_history",
-          "Read recent or older events from a room in chronological order.",
-        ),
-        inputSchema: {
-          ...sessionArgSchema,
-          room_id: z.string().min(1),
-          before_seq: z.number().int().min(0).optional(),
-          limit: z.number().int().min(1).max(100).optional().default(50),
-        },
-      },
-      async (args) => {
-        if (!isAuthenticatedEmployee(employee)) {
-          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
-        }
-        if (!isId(args.room_id, "room")) {
-          return toolErr("VALIDATION", "room_id is not valid.");
-        }
-        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
-        if (!scopeCheck.ok) {
-          return toolErr(scopeCheck.code, scopeCheck.message);
-        }
-        const log = await env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).history({
-          orgId: employee.orgId,
-          roomId: args.room_id,
-          actorType: "employee",
-          actorId: employee.employeeId,
-          beforeSeq: args.before_seq ?? null,
-          limit: args.limit,
-        });
-        if (log.decision !== "ALLOW") {
-          const mapped = mapRoomDeny(log.reason);
-          return toolErr(mapped.code, mapped.message);
-        }
-        return toolOk({
-          events: log.events.map(formatEventForMcp),
-        });
-      },
-    );
-  }
+  registerRoomHistoryTool(server, env, employee);
 
   const roomStubFor = async (roomId: string) => {
     if (!isAuthenticatedEmployee(employee))
