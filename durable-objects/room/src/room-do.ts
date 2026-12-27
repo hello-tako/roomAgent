@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { areRoomLimitsValid } from "./room-config";
+import { LEAD_ROLE_CODES, pickUnmentionedWakeTargets, targetedWakeEnabled } from "./room-wake";
 import * as Y from "yjs";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -70,6 +71,7 @@ interface RoomEnv {
   W7_TEAM_RBAC_V2_ENABLED?: string;
   ENV?: string;
   KUMIRO_V14_TURN_CAP?: string;
+  KUMIRO_V14_TARGETED_WAKE?: string;
 }
 
 type RoomActorType = "human" | "employee";
@@ -1827,6 +1829,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
     let targets: string[];
     if (recipients === null) {
       targets = members.map((m) => m.id).filter(eligible);
+      if (
+        targetedWakeEnabled(this.env.KUMIRO_V14_TARGETED_WAKE) &&
+        "actorType" in command &&
+        command.actorType === "human"
+      ) {
+        const picked = await this.targetedWakeTargets(command, text, members, eligible);
+        if (picked.length > 0) targets = picked;
+      }
     } else {
       const direct = recipients.filter((id) => !id.startsWith("@"));
       const allowBroadcast =
@@ -1862,6 +1872,62 @@ export class RoomDO extends DurableObject<RoomEnv> {
       mentionsJson: recipients === null ? null : JSON.stringify(recipients),
       targets,
     };
+  }
+
+  private async targetedWakeTargets(
+    command: { orgId: string; roomId: string; taskId?: string | null; replyToSeq?: number | null },
+    text: string,
+    members: { id: string }[],
+    eligible: (id: string) => boolean,
+  ): Promise<string[]> {
+    if (members.length === 0) return [];
+    const ordered = members.map((m) => m.id).sort();
+    const ph = ordered.map(() => "?").join(",");
+    const codes = LEAD_ROLE_CODES.map(() => "?").join(",");
+    const leadRows = (
+      await this.env.DB.prepare(
+        `SELECT er.employee_id FROM employee_roles er
+         JOIN roles r ON r.org_id = er.org_id AND r.id = er.role_id
+         WHERE er.org_id = ? AND er.employee_id IN (${ph}) AND r.code IN (${codes})`,
+      )
+        .bind(command.orgId, ...ordered, ...LEAD_ROLE_CODES)
+        .all<{ employee_id: string }>()
+    ).results;
+    const taskIds = new Set<string>();
+    if (typeof command.taskId === "string" && isId(command.taskId, "task")) {
+      taskIds.add(command.taskId);
+    }
+    for (const match of text.matchAll(/\btask_[a-f0-9]{32}\b/g)) taskIds.add(match[0]);
+    const replySeq = command.replyToSeq;
+    if (typeof replySeq === "number" && Number.isInteger(replySeq) && replySeq > 0) {
+      const ref = this.sqlAll<{ body: string }>(
+        `SELECT body FROM events WHERE seq = ?`,
+        replySeq,
+      )[0];
+      if (ref) {
+        const refTask = parseData(ref.body).task_id;
+        if (typeof refTask === "string" && isId(refTask, "task")) taskIds.add(refTask);
+      }
+    }
+    let assigneeIds: string[] = [];
+    if (taskIds.size > 0) {
+      const ids = [...taskIds];
+      const tph = ids.map(() => "?").join(",");
+      assigneeIds = (
+        await this.env.DB.prepare(
+          `SELECT assignee_id FROM tasks
+           WHERE org_id = ? AND room_id = ? AND id IN (${tph}) AND assignee_id IS NOT NULL`,
+        )
+          .bind(command.orgId, command.roomId, ...ids)
+          .all<{ assignee_id: string }>()
+      ).results.map((r) => r.assignee_id);
+    }
+    return pickUnmentionedWakeTargets({
+      memberIds: ordered,
+      leadIds: new Set(leadRows.map((r) => r.employee_id)),
+      assigneeIds,
+      eligible,
+    });
   }
 
   async postMessage(command: RoomMessageCommand): Promise<RoomMutation> {
