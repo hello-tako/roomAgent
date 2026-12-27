@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildTurnTraceRecord,
   newTurnTraceId,
+  persistTurnCost,
   recordTurnTrace,
   turnTraceEnabled,
   turnTraceIdFrom,
@@ -68,5 +69,55 @@ describe("V14 per-turn trace (KUMIRO_V14_TURN_TRACE)", () => {
     const rec = await recordTurnTrace({ KUMIRO_V14_TURN_TRACE: "1" }, turn);
     expect(rec?.trace_id).toBe(turn.traceId);
     expect(log).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("persistTurnCost", () => {
+  const turn = {
+    traceId: "trn_" + "a".repeat(32),
+    roomId: "room-1",
+    durationMs: 5,
+    costMicros: 42,
+    outcome: "ok" as const,
+  };
+  function fakeDb() {
+    const calls: unknown[][] = [];
+    return {
+      calls,
+      DB: {
+        prepare: () => ({
+          bind: (...v: unknown[]) => ({
+            run: async () => {
+              calls.push(v);
+            },
+          }),
+        }),
+      },
+    };
+  }
+  it("does nothing when the flag is off", async () => {
+    const f = fakeDb();
+    expect(await persistTurnCost({ DB: f.DB }, turn)).toBe(false);
+    expect(f.calls).toHaveLength(0);
+  });
+  it("writes hashed ids and cost when on", async () => {
+    const f = fakeDb();
+    expect(await persistTurnCost({ KUMIRO_V14_TURN_TRACE: "1", DB: f.DB }, turn, 100)).toBe(true);
+    expect(f.calls[0]![0]).toBe(turn.traceId);
+    expect(f.calls[0]![1]).not.toContain("room-1");
+    expect(f.calls[0]![8]).toBe(42);
+    expect(f.calls[0]![9]).toBe(100);
+  });
+  it("swallows DB errors", async () => {
+    const DB = {
+      prepare: () => ({
+        bind: () => ({
+          run: async () => {
+            throw new Error("x");
+          },
+        }),
+      }),
+    };
+    expect(await persistTurnCost({ KUMIRO_V14_TURN_TRACE: "1", DB }, turn)).toBe(false);
   });
 });
