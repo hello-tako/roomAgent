@@ -7,6 +7,11 @@ import { limitedBody } from "./platform-control";
 import { gateDirectPush } from "./push-queue";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
+import {
+  deriveIdempotentId,
+  isEventIdempotencyEnabled,
+  normalizeClientMessageId,
+} from "./events/idempotency";
 import { isDpopTaskTokenAuthorization, type DpopTaskTokenBinding } from "./v10-protocol-mesh";
 import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 import {
@@ -640,13 +645,57 @@ export function registerA2ARoutes(app: ApiApp): void {
           !!p && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string",
       )?.text;
 
+      // V14 C1: a retried message/send with the same caller messageId returns the
+      // A2A task it already created (flag KUMIRO_V14_EVENT_IDEMPOTENCY, default off).
+      const clientMessageId = isEventIdempotencyEnabled(c.env)
+        ? normalizeClientMessageId(message.messageId)
+        : null;
+      let a2aTaskId = `a2a_${randomHex(16)}`;
+      let taskIdempotencyKey = `a2a_${randomHex(10)}`;
+      const readExistingA2ATask = () =>
+        c.env.DB.prepare(
+          `SELECT id, task_id, context_id, state, last_message_json, updated_at
+           FROM a2a_tasks WHERE org_id = ? AND id = ?`,
+        )
+          .bind(orgId, a2aTaskId)
+          .first<{
+            id: string;
+            task_id: string | null;
+            context_id: string | null;
+            state: string;
+            last_message_json: string;
+            updated_at: string;
+          }>();
+      const replayA2ATask = (row: NonNullable<Awaited<ReturnType<typeof readExistingA2ATask>>>) =>
+        rpcOk(rpcId, {
+          id: row.id,
+          contextId: row.context_id,
+          task_id: row.task_id,
+          status: { state: row.state, timestamp: row.updated_at },
+          history: [JSON.parse(row.last_message_json) as unknown],
+        });
+      if (clientMessageId) {
+        const scope = [
+          orgId,
+          principal.actorType,
+          principal.actorId,
+          employeeId,
+          roomId ?? "",
+          clientMessageId,
+        ];
+        a2aTaskId = await deriveIdempotentId("a2a_", [...scope, "a2a_task"], 32);
+        taskIdempotencyKey = await deriveIdempotentId("a2a_", [...scope, "task"], 20);
+        const existing = await readExistingA2ATask();
+        if (existing) return replayA2ATask(existing);
+      }
+
       let linkedTaskId: string | null = null;
       if (roomId && firstText) {
         const created = await c.env.TASK.getByName(`tasks:${orgId}`).execute({
           orgId,
           actorType: principal.actorType,
           actorId: principal.actorId,
-          idempotencyKey: `a2a_${randomHex(10)}`,
+          idempotencyKey: taskIdempotencyKey,
           command: "create",
           taskId: null,
           assigneeId: null,
@@ -669,24 +718,30 @@ export function registerA2ARoutes(app: ApiApp): void {
         linkedTaskId = created.taskId;
       }
 
-      const a2aTaskId = `a2a_${randomHex(16)}`;
-      await c.env.DB.prepare(
+      const insertA2ATask = c.env.DB.prepare(
         `INSERT INTO a2a_tasks
            (id, org_id, room_id, task_id, employee_id, context_id, state, last_message_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?)`,
-      )
-        .bind(
-          a2aTaskId,
-          orgId,
-          roomId,
-          linkedTaskId,
-          employeeId,
-          contextId,
-          JSON.stringify(message),
-          nowIso,
-          nowIso,
-        )
-        .run();
+      ).bind(
+        a2aTaskId,
+        orgId,
+        roomId,
+        linkedTaskId,
+        employeeId,
+        contextId,
+        JSON.stringify(message),
+        nowIso,
+        nowIso,
+      );
+      try {
+        await insertA2ATask.run();
+      } catch (err) {
+        // Concurrent retry of the same messageId won the insert: replay its row.
+        if (!clientMessageId) throw err;
+        const existing = await readExistingA2ATask();
+        if (!existing) throw err;
+        return replayA2ATask(existing);
+      }
 
       return rpcOk(rpcId, {
         id: a2aTaskId,
