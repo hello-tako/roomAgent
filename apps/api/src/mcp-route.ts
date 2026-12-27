@@ -169,8 +169,6 @@ function buildMcpServer(
   registerRoomSayTool(server, env, employee);
 
   registerRoomHistoryTool(server, env, employee);
-    );
-  }
 
   const roomStubFor = async (roomId: string) => {
     if (!isAuthenticatedEmployee(employee))
