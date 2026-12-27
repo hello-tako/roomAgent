@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { areRoomLimitsValid } from "./room-config";
 import * as Y from "yjs";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -1357,17 +1358,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const turnCap = command.turnCap ?? current.turnCap;
     const turnCapCooldownMs = command.turnCapCooldownMs ?? current.turnCapCooldownMs;
     const agentRatePerMin = command.agentRatePerMin ?? current.agentRatePerMin;
-    if (
-      !Number.isInteger(turnCap) ||
-      turnCap < 1 ||
-      turnCap > 100 ||
-      !Number.isInteger(turnCapCooldownMs) ||
-      turnCapCooldownMs < 1_000 ||
-      turnCapCooldownMs > 86_400_000 ||
-      !Number.isInteger(agentRatePerMin) ||
-      agentRatePerMin < 1 ||
-      agentRatePerMin > 1_000
-    ) {
+    if (!areRoomLimitsValid({ turnCap, turnCapCooldownMs, agentRatePerMin })) {
       return deny("INVALID_INPUT", this.seq());
     }
     this.ctx.storage.sql.exec(
