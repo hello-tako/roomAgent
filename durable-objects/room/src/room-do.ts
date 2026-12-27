@@ -46,6 +46,12 @@ import {
   type RoomData,
   type RoomEnvelope,
 } from "./protocol";
+import {
+  decayedPresence,
+  PRESENCE_DECAY_CANDIDATES_SQL,
+  presenceDecayDueAt,
+  type Presence,
+} from "./room-presence";
 
 interface MemoryRow {
   id: string;
@@ -286,8 +292,6 @@ interface AppliedEvent {
   envelope: RoomEnvelope;
 }
 
-type Presence = "online" | "busy" | "idle" | "away" | "offline" | "overloaded";
-
 const DELIVERY_RANK: Record<DeliveryStatus, number> = {
   delivered: 0,
   seen: 1,
@@ -302,8 +306,6 @@ const VALID_DELIVERY_MODES = new Set<DeliveryMode>([
   "hosted_runner",
   "manual",
 ]);
-const IDLE_DECAY_MS = 90_000;
-const OFFLINE_DECAY_MS = 300_000;
 const asDeliveryMode = (raw: unknown): DeliveryMode =>
   typeof raw === "string" && VALID_DELIVERY_MODES.has(raw as DeliveryMode)
     ? (raw as DeliveryMode)
@@ -5232,7 +5234,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
 
   private async runPresenceDecay(nowMs: number): Promise<number> {
     if (!this.bound()) return 0;
-    const sql = `SELECT employee_id, state, last_heartbeat_at_ms FROM presence WHERE last_heartbeat_at_ms > 0 AND state IN ('online', 'idle', 'overloaded')`;
+    const sql = PRESENCE_DECAY_CANDIDATES_SQL;
     const rows = this.sqlAll<{
       employee_id: string;
       state: Presence;
@@ -5249,13 +5251,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
         continue;
       }
       const age = nowMs - row.last_heartbeat_at_ms;
-      const next: Presence | null =
-        age >= OFFLINE_DECAY_MS
-          ? "offline"
-          : age >= IDLE_DECAY_MS && row.state === "online"
-            ? "idle"
-            : null;
-      if (!next || next === row.state) continue;
+      const next = decayedPresence(row.state, age);
+      if (!next) continue;
       this.ctx.storage.sql.exec(
         `UPDATE presence SET state = ? WHERE employee_id = ?`,
         next,
@@ -6210,7 +6207,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
         const presRows = this.ctx.storage.sql
           .exec<{ employee_id: string; state: string; last_heartbeat_at_ms: number }>(
-            `SELECT employee_id, state, last_heartbeat_at_ms FROM presence WHERE last_heartbeat_at_ms > 0 AND state IN ('online', 'idle', 'overloaded')`,
+            PRESENCE_DECAY_CANDIDATES_SQL,
           )
           .toArray();
         for (const r of presRows) {
@@ -6221,8 +6218,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           ) {
             continue;
           }
-          const dueAt =
-            r.last_heartbeat_at_ms + (r.state === "online" ? IDLE_DECAY_MS : OFFLINE_DECAY_MS);
+          const dueAt = presenceDecayDueAt(r.state, r.last_heartbeat_at_ms);
           deadlines.push(Math.max(now + 1_000, dueAt));
         }
       }
