@@ -18,3 +18,11 @@ it("rejects out-of-range or non-integer limits", () => {
   expect(areRoomLimitsValid({ ...ok, agentRatePerMin: 0 })).toBe(false);
   expect(areRoomLimitsValid({ ...ok, agentRatePerMin: 1001 })).toBe(false);
 });
+
+it("flag KUMIRO_V14_TURN_CAP=1 caps turnCap at 16; default keeps 100", () => {
+  expect(areRoomLimitsValid({ ...ok, turnCap: 16 }, "1")).toBe(true);
+  expect(areRoomLimitsValid({ ...ok, turnCap: 17 }, "1")).toBe(false);
+  expect(areRoomLimitsValid({ ...ok, turnCap: 17 }, "0")).toBe(true);
+  expect(areRoomLimitsValid({ ...ok, turnCap: 17 })).toBe(true);
+  expect(areRoomLimitsValid({ ...ok, turnCap: 101 }, "1")).toBe(false);
+});

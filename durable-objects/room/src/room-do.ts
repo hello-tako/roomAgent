@@ -69,6 +69,7 @@ interface RoomEnv {
   V11_MCP_2_CIMD_ENABLED?: string;
   W7_TEAM_RBAC_V2_ENABLED?: string;
   ENV?: string;
+  KUMIRO_V14_TURN_CAP?: string;
 }
 
 type RoomActorType = "human" | "employee";
@@ -1358,7 +1359,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const turnCap = command.turnCap ?? current.turnCap;
     const turnCapCooldownMs = command.turnCapCooldownMs ?? current.turnCapCooldownMs;
     const agentRatePerMin = command.agentRatePerMin ?? current.agentRatePerMin;
-    if (!areRoomLimitsValid({ turnCap, turnCapCooldownMs, agentRatePerMin })) {
+    if (
+      !areRoomLimitsValid(
+        { turnCap, turnCapCooldownMs, agentRatePerMin },
+        this.env.KUMIRO_V14_TURN_CAP,
+      )
+    ) {
       return deny("INVALID_INPUT", this.seq());
     }
     this.ctx.storage.sql.exec(

@@ -6,12 +6,18 @@ export interface RoomLimitValues {
 }
 
 export const TURN_CAP_MAX = 100;
+/** V14 owner decision: turn cap upper bound 16 behind KUMIRO_V14_TURN_CAP. */
+export const TURN_CAP_MAX_V14 = 16;
 
-export function areRoomLimitsValid(v: RoomLimitValues): boolean {
+export function turnCapMax(flag?: string): number {
+  return flag === "1" ? TURN_CAP_MAX_V14 : TURN_CAP_MAX;
+}
+
+export function areRoomLimitsValid(v: RoomLimitValues, turnCapFlag?: string): boolean {
   return !(
     !Number.isInteger(v.turnCap) ||
     v.turnCap < 1 ||
-    v.turnCap > TURN_CAP_MAX ||
+    v.turnCap > turnCapMax(turnCapFlag) ||
     !Number.isInteger(v.turnCapCooldownMs) ||
     v.turnCapCooldownMs < 1_000 ||
     v.turnCapCooldownMs > 86_400_000 ||
