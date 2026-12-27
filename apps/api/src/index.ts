@@ -17,7 +17,7 @@ import { registerGovernanceRoutes } from "./governance-route";
 import { registerHumanBootstrapRoutes } from "./human-bootstrap-route";
 import { registerStagingBootstrapRoutes } from "./staging-bootstrap-route";
 import { handleQueue } from "./events/consumer";
-import { resolveHttpPrincipal, resolveHttpPrincipalDetails } from "./http-principal";
+import { isDeployedEnv, resolveHttpPrincipal, resolveHttpPrincipalDetails } from "./http-principal";
 import { registerControlPlaneRoutes } from "./control-plane";
 import { registerRoomChatRoutes } from "./room-chat-route";
 import { registerMcpRoutes } from "./mcp-route";
@@ -442,7 +442,15 @@ app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
       426,
     );
   }
-  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "ws", 60)) {
+  if (
+    await rateLimitedByIp(
+      c.env.DB,
+      c.req.header("cf-connecting-ip"),
+      "ws",
+      60,
+      isDeployedEnv(c.env.ENV ?? c.env.ENVIRONMENT),
+    )
+  ) {
     return c.json(
       {
         error: {
@@ -473,7 +481,15 @@ app.post("/orgs/:orgId/rooms/:roomId/socket-ticket", async (c) => {
   if (!isId(orgId, "org") || !isId(roomId, "room")) {
     return c.json(notFoundBody(requestId, "Room was not found."), 404);
   }
-  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "ws_ticket", 60)) {
+  if (
+    await rateLimitedByIp(
+      c.env.DB,
+      c.req.header("cf-connecting-ip"),
+      "ws_ticket",
+      60,
+      isDeployedEnv(c.env.ENV ?? c.env.ENVIRONMENT),
+    )
+  ) {
     return c.json(
       {
         error: {
@@ -904,7 +920,15 @@ app.post("/orgs/:orgId/join", async (c) => {
   }
   const record = body as Record<string, unknown>;
   const employeeId = record.employee_id;
-  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
+  if (
+    await rateLimitedByIp(
+      c.env.DB,
+      c.req.header("cf-connecting-ip"),
+      "join",
+      20,
+      isDeployedEnv(c.env.ENV ?? c.env.ENVIRONMENT),
+    )
+  ) {
     return c.json(
       { error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId } },
       429,
@@ -975,7 +999,15 @@ app.post("/orgs/:orgId/join", async (c) => {
 
 app.post("/join", async (c) => {
   const requestId = c.get("requestId");
-  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
+  if (
+    await rateLimitedByIp(
+      c.env.DB,
+      c.req.header("cf-connecting-ip"),
+      "join",
+      20,
+      isDeployedEnv(c.env.ENV ?? c.env.ENVIRONMENT),
+    )
+  ) {
     return c.json(
       {
         error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId },
@@ -1005,7 +1037,15 @@ app.post("/j/:token", async (c) => {
     );
   }
   c.header("deprecation", "true");
-  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
+  if (
+    await rateLimitedByIp(
+      c.env.DB,
+      c.req.header("cf-connecting-ip"),
+      "join",
+      20,
+      isDeployedEnv(c.env.ENV ?? c.env.ENVIRONMENT),
+    )
+  ) {
     return c.json(
       { error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId } },
       429,
@@ -1082,7 +1122,15 @@ app.get("/orgs/:orgId/agents/:employeeId/socket", async (c) => {
       426,
     );
   }
-  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "ws", 60)) {
+  if (
+    await rateLimitedByIp(
+      c.env.DB,
+      c.req.header("cf-connecting-ip"),
+      "ws",
+      60,
+      isDeployedEnv(c.env.ENV ?? c.env.ENVIRONMENT),
+    )
+  ) {
     return c.json(
       {
         error: {
@@ -1379,14 +1427,16 @@ function invalidBody(requestId: string) {
   };
 }
 
-async function rateLimitedByIp(
+export async function rateLimitedByIp(
   db: D1Database,
   cfIp: string | undefined,
   prefix: string,
   cap: number,
+  deployed = false,
 ): Promise<boolean> {
-  if (!cfIp) return false;
-  const ip = cfIp.split(",", 1)[0]?.trim() || "unknown";
+  // Fail closed: a deployed request without cf-connecting-ip shares one "unknown" bucket.
+  if (!cfIp && !deployed) return false;
+  const ip = cfIp?.split(",", 1)[0]?.trim() || "unknown";
   return bumped(db, `${prefix}:${await digest(`${prefix}:${ip}`)}`, cap, 1);
 }
 
