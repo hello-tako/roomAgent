@@ -11,6 +11,8 @@ import { registerRoomSayTool } from "./mcp/tools-say";
 import { registerRoomWaitTool } from "./mcp/tools-wait";
 import { registerRoomHistoryTool } from "./mcp/tools-history";
 export { activeRoomWaitersForTest, MIN_POLL_INTERVAL_MS } from "./mcp/waiters";
+import { makeRoomStubFor } from "./mcp/room-stub";
+import { registerRoomPresenceTools } from "./mcp/tools-presence";
 import {
   MCP_ALLOWED_MEDIA_TYPES,
   AGENT_TASK_TRANSITIONS,
@@ -170,102 +172,8 @@ function buildMcpServer(
 
   registerRoomHistoryTool(server, env, employee);
 
-  const roomStubFor = async (roomId: string) => {
-    if (!isAuthenticatedEmployee(employee))
-      return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
-    if (!isId(roomId, "room")) return toolErr("VALIDATION", "room_id is not valid.");
-    const sc = await verifyEmployeeScope(env, employee, "room.read");
-    if (!sc.ok) return toolErr(sc.code, sc.message);
-    const base = {
-      orgId: employee.orgId,
-      roomId,
-      actorType: "employee" as const,
-      actorId: employee.employeeId,
-    };
-    return { base, stub: env.ROOM.getByName(`room:${employee.orgId}:${roomId}`) };
-  };
-
-  if (ALL_MCP_TOOLS.has("room_ack") && isV7GatewayEnabled(env)) {
-    server.registerTool(
-      "room_ack",
-      {
-        description: describeToolAccess("room_ack", "Acknowledge message delivery status."),
-        inputSchema: {
-          ...sessionArgSchema,
-          room_id: z.string().min(1),
-          seq: z.number().int().min(1),
-          status: z.enum(["seen", "working", "done", "failed"]),
-          detail: z.string().max(500).optional(),
-        },
-      },
-      async (args) => {
-        const ctx = await roomStubFor(args.room_id);
-        if (!("stub" in ctx)) return ctx;
-        const detail = args.detail ?? null;
-        const r = await ctx.stub.ackDelivery({
-          ...ctx.base,
-          seq: args.seq,
-          status: args.status,
-          detail,
-        });
-        if (r.decision !== "ALLOW")
-          return toolErr(mapRoomDeny(r.reason).code, mapRoomDeny(r.reason).message);
-        const out = {
-          ok: true,
-          room_id: args.room_id,
-          seq: args.seq,
-          employee_id: ctx.base.actorId,
-          status: r.status,
-          updated_at: r.updatedAt,
-        };
-        return toolOk(out);
-      },
-    );
-  }
-
-  if (ALL_MCP_TOOLS.has("room_heartbeat") && isV7GatewayEnabled(env)) {
-    server.registerTool(
-      "room_heartbeat",
-      {
-        description: describeToolAccess("room_heartbeat", "Report agent presence and wake mode."),
-        inputSchema: {
-          ...sessionArgSchema,
-          room_id: z.string().min(1),
-          state: z
-            .enum(["online", "busy", "idle", "overloaded", "offline"])
-            .optional()
-            .default("online"),
-          active_work_count: z.number().int().min(0).max(100).optional(),
-          delivery_mode: z.enum(["push", "stream", "bridge", "hosted_runner", "manual"]).optional(),
-        },
-      },
-      async (args) => {
-        const ctx = await roomStubFor(args.room_id);
-        if (!("stub" in ctx)) return ctx;
-        const hbCmd = {
-          ...ctx.base,
-          state: args.state,
-          ...(args.active_work_count !== undefined
-            ? { activeWorkCount: args.active_work_count }
-            : {}),
-          ...(args.delivery_mode ? { deliveryMode: args.delivery_mode } : {}),
-        };
-        const r = await ctx.stub.heartbeat(hbCmd);
-        if (r.decision !== "ALLOW")
-          return toolErr(mapRoomDeny(r.reason).code, mapRoomDeny(r.reason).message);
-        const out = {
-          ok: true,
-          room_id: args.room_id,
-          employee_id: ctx.base.actorId,
-          state: r.state,
-          active_work_count: r.activeWorkCount,
-          delivery_mode: r.deliveryMode,
-          last_heartbeat_at: r.lastHeartbeatAt,
-        };
-        return toolOk(out);
-      },
-    );
-  }
+  const roomStubFor = makeRoomStubFor(env, employee);
+  registerRoomPresenceTools(server, env, roomStubFor);
 
   if (ALL_MCP_TOOLS.has("wake_configure") && isV7GatewayEnabled(env)) {
     server.registerTool(
