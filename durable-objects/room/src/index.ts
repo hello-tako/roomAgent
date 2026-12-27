@@ -1,5 +1,5 @@
 export { artifactScopes, type ArtifactCommand, type ArtifactSnapshot } from "./collaboration";
-export { RoomDO, notifyRoom } from "./room-do";
+export { RoomDO, isMcpWakeEventType, notifyRoom } from "./room-do";
 export type {
   RoomDecision,
   RoomLog,

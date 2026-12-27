@@ -4,6 +4,9 @@ export type AgentStreamEventType =
   | "task.updated"
   | "task.cancelled"
   | "room.message"
+  | "message.created"
+  | "mention.created"
+  | "review.requested"
   | "lease.expiring"
   | "artifact.status";
 
@@ -37,6 +40,21 @@ export const STREAM_RECONNECT_MIN_MS = 1_000;
 export const STREAM_RECONNECT_MAX_MS = 30_000;
 
 /**
+ * Returns the durable cursor to persist after an event handler succeeds.
+ * Undefined frames never advance the cursor, and reconnects cannot move it
+ * backwards. The caller must invoke this only after processing the frame.
+ */
+export function committedStreamSeq(
+  current: number | undefined,
+  handledSeq: number | undefined,
+): number | undefined {
+  if (handledSeq === undefined || !Number.isSafeInteger(handledSeq) || handledSeq < 0) {
+    return current;
+  }
+  return Math.max(current ?? 0, handledSeq);
+}
+
+/**
  * Exponential backoff 1s -> 30s with +/-20% jitter, clamped to [1_000, 30_000] ms.
  */
 export function streamReconnectDelayMs(
@@ -64,7 +82,7 @@ export function buildAgentStreamUrl(
   const parsed = new URL(mcpUrl);
   parsed.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
   parsed.pathname = `/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(employeeId)}/stream`;
-  parsed.search = "";
+  parsed.search = "?wake_events=1";
   if (typeof resumeFrom === "number" && Number.isInteger(resumeFrom) && resumeFrom >= 0) {
     parsed.searchParams.set("resume_from", String(resumeFrom));
   }

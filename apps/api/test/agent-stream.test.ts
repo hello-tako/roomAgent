@@ -70,12 +70,13 @@ async function fetchStream(
     xEmployeeId?: string;
     resumeFrom?: string | number;
     upgrade?: boolean;
+    canonical?: boolean;
   } = {},
 ): Promise<Response> {
-  const query =
-    options.resumeFrom !== undefined
-      ? `?resume_from=${encodeURIComponent(String(options.resumeFrom))}`
-      : "";
+  const params = new URLSearchParams();
+  if (options.resumeFrom !== undefined) params.set("resume_from", String(options.resumeFrom));
+  if (options.canonical) params.set("wake_events", "1");
+  const query = "?" + params.toString();
   const headers: Record<string, string> = {};
   if (options.upgrade !== false) {
     headers.Upgrade = "websocket";
@@ -97,9 +98,11 @@ async function connectStream(
   employeeId: string,
   bearer: string,
   resumeFrom?: number,
+  canonical = false,
 ): Promise<{ socket: WebSocket; frames: StreamFrame[]; closed: Promise<{ code: number }> }> {
   const response = await fetchStream(orgId, employeeId, {
     bearer,
+    canonical,
     xEmployeeId: employeeId,
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
   });
@@ -182,7 +185,7 @@ describe("V2.3a agent real-time push stream", () => {
     expect(expired.status).toBe(401);
   });
 
-  it("pushes task.assigned, task.updated, task.cancelled, room.message, lease.expiring, and artifact.status", async () => {
+  it("pushes canonical wake events plus task, lease, room, and artifact events", async () => {
     const studio = await createStudio("Stream Events");
     const worker = await setupJoinedEmployee(studio, "Worker");
     const manager = await setupJoinedEmployee(studio, "Manager", "manager");
@@ -205,6 +208,7 @@ describe("V2.3a agent real-time push stream", () => {
     });
 
     const conn = await connectStream(studio.org.id, worker.employee.id, worker.bearer);
+    const wakes = await connectStream(studio.org.id, worker.employee.id, worker.bearer, 0, true);
     try {
       // 1. room.message pushed when manager posts in joined room
       const posted = await room.postMessage({
@@ -223,6 +227,33 @@ describe("V2.3a agent real-time push stream", () => {
       expect(roomMsg?.data).toMatchObject({
         room_id: roomRecord.id,
         body: "Hello worker on stream!",
+      });
+      await vi.waitFor(() =>
+        expect(wakes.frames.some((f) => f.type === "message.created")).toBe(true),
+      );
+      const canonicalMsg = wakes.frames.find((f) => f.type === "message.created");
+      expect(canonicalMsg?.event_id).toBe(roomMsg?.event_id);
+      expect(canonicalMsg?.seq).toBe(roomMsg?.seq);
+      expect(canonicalMsg?.data).toMatchObject({
+        room_id: roomRecord.id,
+        body: "Hello worker on stream!",
+      });
+
+      const mentioned = await room.postMessage({
+        orgId: studio.org.id,
+        roomId: roomRecord.id,
+        actorType: "employee",
+        actorId: manager.employee.id,
+        idempotencyKey: "stream_msg_mention_001",
+        body: "@Worker please review this",
+      });
+      expect(mentioned).toMatchObject({ decision: "ALLOW", reason: "ALLOWED" });
+      await vi.waitFor(() => {
+        expect(wakes.frames.some((f) => f.type === "mention.created")).toBe(true);
+      });
+      expect(wakes.frames.find((f) => f.type === "mention.created")?.data).toMatchObject({
+        room_id: roomRecord.id,
+        body: "@Worker please review this",
       });
 
       // 2. task.assigned + task.updated + task.cancelled
@@ -337,6 +368,32 @@ describe("V2.3a agent real-time push stream", () => {
         ).toBe(true);
       });
 
+      expect(wakes.frames.filter((f) => f.data.room_seq !== undefined).map((f) => f.type)).toEqual([
+        "message.created",
+        "mention.created",
+      ]);
+      expect(conn.frames.filter((f) => f.data.room_seq !== undefined).map((f) => f.type)).toEqual([
+        "room.message",
+        "room.message",
+      ]);
+      const replay = await connectStream(
+        studio.org.id,
+        worker.employee.id,
+        worker.bearer,
+        canonicalMsg!.seq,
+        true,
+      );
+      try {
+        await vi.waitFor(() =>
+          expect(replay.frames.find((f) => f.type === "mention.created")?.event_id).toBe(
+            mentioned.event!.event_id,
+          ),
+        );
+        expect(replay.frames.some((f) => f.type === "message.created")).toBe(false);
+      } finally {
+        replay.socket.close();
+      }
+
       // Verify seq is strictly monotonically increasing on domain events
       const domainSeqs = conn.frames
         .filter((f) => typeof f.seq === "number")
@@ -346,6 +403,7 @@ describe("V2.3a agent real-time push stream", () => {
         expect(domainSeqs[i]!).toBeGreaterThan(domainSeqs[i - 1]!);
       }
     } finally {
+      wakes.socket.close();
       conn.socket.close();
     }
   });

@@ -102,6 +102,10 @@ export class MockMcpServerClient extends BridgeMcpClient {
     });
   }
 
+  override async roomHeartbeat(input: Parameters<BridgeMcpClient["roomHeartbeat"]>[0]) {
+    return { ok: true, state: input.state ?? "online" };
+  }
+
   override async roomWhoami(): Promise<RoomWhoamiResult> {
     return {
       joined: true,

@@ -72,6 +72,7 @@ const EXPECTED_MCP_TOOL_NAMES = [
   "task_list",
   "task_plan",
   "task_update",
+  "wake_configure",
 ];
 
 interface JsonSchemaNode {

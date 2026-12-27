@@ -126,6 +126,9 @@ export type AgentStreamEventType =
   | "task.updated"
   | "task.cancelled"
   | "room.message"
+  | "message.created"
+  | "mention.created"
+  | "review.requested"
   | "lease.expired"
   | "AGENT_COOLDOWN"
   | "lease.expiring"
@@ -302,6 +305,9 @@ const STREAM_EVENT_TYPES = new Set<AgentStreamEventType>([
   "task.updated",
   "task.cancelled",
   "room.message",
+  "message.created",
+  "mention.created",
+  "review.requested",
   "lease.expired",
   "AGENT_COOLDOWN",
   "lease.expiring",
@@ -575,7 +581,8 @@ export class AgentDO extends DurableObject<AgentEnv> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    this.ctx.acceptWebSocket(server, ["stream"]);
+    const canonical = url.searchParams.get("wake_events") === "1";
+    this.ctx.acceptWebSocket(server, canonical ? ["stream", "wake_events"] : ["stream"]);
     const streamAttachment: StreamSocketAttachment = {
       kind: "stream",
       authenticated: true,
@@ -664,7 +671,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
           if (!streamEventMatchesAttachment(streamAttachment, parsedData)) {
             continue;
           }
-          server.send(formatStreamEventFrame(row, parsedData));
+          server.send(formatStreamEventFrame(row, parsedData, canonical));
         }
       }
     }
@@ -703,16 +710,15 @@ export class AgentDO extends DurableObject<AgentEnv> {
       this.ctx.storage.sql.exec(`UPDATE stream_meta SET latest_seq = ? WHERE id = 1`, seq);
       this.pruneStreamEvents(now);
     });
-    const frame = formatStreamEventFrame(
-      {
-        seq,
-        event_id: eventId,
-        type: command.type,
-        data_json: dataJson,
-        created_at_ms: now,
-      },
-      eventData,
-    );
+    const row = {
+      seq,
+      event_id: eventId,
+      type: command.type,
+      data_json: dataJson,
+      created_at_ms: now,
+    };
+    const frame = formatStreamEventFrame(row, eventData, true);
+    const legacy = formatStreamEventFrame(row, eventData, false);
     const bound = { orgId: command.orgId, employeeId: command.employeeId };
     const assignedSeq = seq;
     const deliver = async (): Promise<void> => {
@@ -756,7 +762,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
         }
         try {
           if (socket.readyState === WebSocket.OPEN) {
-            socket.send(frame);
+            socket.send(this.ctx.getTags(socket).includes("wake_events") ? frame : legacy);
             this.streamLastSentSeq.set(socket, assignedSeq);
           }
         } catch {
@@ -2846,6 +2852,18 @@ function parseStreamEventData(dataJson: string): Record<string, unknown> {
   return {};
 }
 
+function hasMentions(data: Record<string, unknown>): boolean {
+  const raw = data.mentions_json;
+  if (Array.isArray(raw)) return raw.length > 0;
+  if (typeof raw !== "string") return false;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function streamEventMatchesAttachment(
   att: StreamSocketAttachment,
   data: Record<string, unknown> | null | undefined,
@@ -2874,14 +2892,22 @@ function formatStreamEventFrame(
     data_json: string;
     created_at_ms: number;
   },
-  parsedData?: Record<string, unknown>,
+  data: Record<string, unknown>,
+  canonical: boolean,
 ): string {
-  const data = parsedData ?? parseStreamEventData(row.data_json);
+  let type = row.type;
+  if (canonical && type === "room.message") {
+    type = hasMentions(data) ? "mention.created" : "message.created";
+  }
+  if (!canonical) {
+    if (type === "mention.created" || type === "message.created") type = "room.message";
+    if (type === "review.requested") type = "task.assigned";
+  }
   return JSON.stringify({
     v: 1,
     seq: row.seq,
     event_id: row.event_id,
-    type: row.type,
+    type,
     created_at: new Date(row.created_at_ms).toISOString(),
     data,
   });

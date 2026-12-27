@@ -23,6 +23,7 @@ import {
 } from "./session.js";
 import {
   buildAgentStreamUrl,
+  committedStreamSeq,
   defaultWebSocketFactory,
   parseAgentStreamFrame,
   streamReconnectDelayMs,
@@ -81,7 +82,7 @@ export function filterBridgeEvents(
       cleanupMap.set(taskId, "cancelled");
       continue;
     }
-    if (event.type === "task.assigned") {
+    if (event.type === "task.assigned" || event.type === "review.requested") {
       const assignee = typeof event.data.assignee_id === "string" ? event.data.assignee_id : null;
       if (assignee === employeeId) {
         assignedSet.add(taskId);
@@ -349,17 +350,25 @@ export class RoomAgentBridge {
         "WARNING: Bridge is running in autonomous executionMode; unattended local commands/edits are enabled.",
       );
     }
-    if (this.config.replyToMessages) {
+  }
+
+  private async heartbeat(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
       for (const roomId of this.roomIds) {
+        if (signal.aborted) return;
+        const active = Object.values(this.state.tasks).filter(
+          (t) => t.roomId === roomId && t.status === "running",
+        ).length;
         await this.client
           .roomHeartbeat({
             room_id: roomId,
-            state: "online",
-            active_work_count: 0,
+            state: active ? "online" : "idle",
+            active_work_count: active,
             delivery_mode: "bridge",
           })
-          .catch(() => {});
+          .catch(() => this.logger.warn("Bridge heartbeat unavailable for " + roomId));
       }
+      await abortableSleep(30_000, signal);
     }
   }
 
@@ -381,6 +390,7 @@ export class RoomAgentBridge {
 
     // 1. Reconcile persisted tasks from state file.
     for (const record of Object.values(this.state.tasks)) {
+      if (this.activeTasks.has(record.taskId)) continue;
       const remote = serverTasksById.get(record.taskId);
       const remoteState = remote?.task.state.toUpperCase() ?? null;
 
@@ -423,7 +433,7 @@ export class RoomAgentBridge {
         if (!resolvedWt.startsWith(wtBase)) {
           continue;
         }
-        if (this.state.tasks[taskId]) {
+        if (this.activeTasks.has(taskId) || this.state.tasks[taskId]) {
           continue;
         }
         const remote = serverTasksById.get(taskId);
@@ -508,6 +518,7 @@ export class RoomAgentBridge {
     this.loopPromises = [
       ...(this.enableStream ? [this.runStreamLoop(this.stopController.signal)] : []),
       ...this.roomIds.map((roomId) => this.runRoomWaitLoop(roomId, this.stopController!.signal)),
+      this.heartbeat(this.stopController.signal),
       this.runArtifactMonitorLoop(this.stopController.signal),
     ];
 
@@ -724,7 +735,11 @@ export class RoomAgentBridge {
       return;
     }
 
-    if (frame.type === "task.assigned" || frame.type === "task.updated") {
+    if (
+      frame.type === "task.assigned" ||
+      frame.type === "task.updated" ||
+      frame.type === "review.requested"
+    ) {
       if (!taskId) {
         return;
       }
@@ -765,7 +780,9 @@ export class RoomAgentBridge {
     }
 
     if (
-      (frame.type === "room.message" || frame.type === "message.created") &&
+      (frame.type === "room.message" ||
+        frame.type === "message.created" ||
+        frame.type === "mention.created") &&
       this.config.replyToMessages &&
       !this.stopping
     ) {
@@ -777,7 +794,7 @@ export class RoomAgentBridge {
       const actorRole = typeof data.actor_role === "string" ? data.actor_role : undefined;
       const bridgeAllowAgentTrigger = data.bridge_allow_agent_trigger === true;
       const replyDepth = typeof data.reply_depth === "number" ? data.reply_depth : undefined;
-      if (!roomId || typeof rawSeq !== "number" || rawSeq < 1) return;
+      if (!this.roomIds.includes(roomId) || typeof rawSeq !== "number" || rawSeq < 1) return;
       const key = `${roomId}:${rawSeq}`;
       if (this.seenMessageSeqs.has(key)) return;
       this.seenMessageSeqs.add(key);
@@ -851,13 +868,20 @@ export class RoomAgentBridge {
             envAllowlist: this.config.agentEnvAllowlist,
           }),
         )
-        .then(() => undefined)
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.logger.warn(`Bridge chat reply error (${roomId}#${rawSeq}): ${msg}`);
+        .then((result) => {
+          if (!result.replied)
+            this.logger.warn(`Bridge reply failed (${roomId}#${rawSeq}): ${result.reason}`);
         });
-      this.replyChainByRoom.set(roomId, next);
-      await next;
+      this.replyChainByRoom.set(
+        roomId,
+        next.catch(() => {}),
+      );
+      try {
+        await next;
+      } catch (err) {
+        this.seenMessageSeqs.delete(key);
+        throw err;
+      }
     }
   }
 
@@ -881,6 +905,7 @@ export class RoomAgentBridge {
       try {
         await new Promise<void>((resolveClosed) => {
           let settled = false;
+          let chain = Promise.resolve();
           const finish = () => {
             if (settled) return;
             settled = true;
@@ -888,16 +913,16 @@ export class RoomAgentBridge {
             this.activeStreamSocket = null;
             this.setStreamConnected(false);
             this.settleInitialStreamAttempt();
-            resolveClosed();
+            void chain.then(resolveClosed);
           };
-
           let socket: AgentStreamSocket;
           try {
             socket = this.streamSocketFactory(url, headers);
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             this.logger.warn(`Agent stream socket creation failed: ${msg}`);
-            finish();
+            this.settleInitialStreamAttempt();
+            resolveClosed();
             return;
           }
           this.activeStreamSocket = socket;
@@ -910,9 +935,11 @@ export class RoomAgentBridge {
             }
             finish();
           };
+
           signal.addEventListener("abort", onAbort, { once: true });
 
           socket.addEventListener("open", () => {
+            if (settled) return;
             opened = true;
             attempt = 0;
             this.setStreamConnected(true);
@@ -920,7 +947,6 @@ export class RoomAgentBridge {
             this.logger.info(`Connected to real-time agent stream (${this.session.employee_id}).`);
           });
 
-          let chain = Promise.resolve();
           socket.addEventListener("message", (event) => {
             const frame = parseAgentStreamFrame(event.data);
             if (!frame) {
@@ -934,38 +960,59 @@ export class RoomAgentBridge {
               }
               return;
             }
-            if (frame.type === "stream.ready") {
-              if (typeof frame.data.latest_seq === "number" && this.state.streamSeq === undefined) {
-                this.state.streamSeq = frame.data.latest_seq;
-                this.persistState();
-              }
-              return;
-            }
-            if (frame.type === "resync_required") {
-              if (typeof frame.data.latest_seq === "number") {
-                this.state.streamSeq = frame.data.latest_seq;
-                this.persistState();
-              }
-              this.logger.warn("Agent stream requested resync; reconciling tasks via task_list.");
-              chain = chain
-                .then(() => this.reconcileOnStartup())
-                .catch((err: unknown) => {
-                  const msg = err instanceof Error ? err.message : String(err);
-                  this.logger.warn(`Stream resync reconcile failed: ${msg}`);
-                });
-              return;
-            }
-            if (typeof frame.seq === "number") {
-              if (this.state.streamSeq === undefined || frame.seq > this.state.streamSeq) {
-                this.state.streamSeq = frame.seq;
-                this.persistState();
-              }
-            }
             chain = chain
-              .then(() => this.handleStreamEvent(frame))
+              .then(async () => {
+                if (settled || signal.aborted) return;
+                const resync = frame.type === "resync_required";
+                if (frame.type === "stream.ready") {
+                  if (
+                    this.state.streamSeq === undefined &&
+                    typeof frame.data.latest_seq === "number" &&
+                    Number.isSafeInteger(frame.data.latest_seq) &&
+                    frame.data.latest_seq >= 0
+                  ) {
+                    saveState(this.config.statePath, {
+                      ...this.state,
+                      streamSeq: frame.data.latest_seq,
+                    });
+                    this.state.streamSeq = frame.data.latest_seq;
+                  }
+                  return;
+                }
+                const seq = resync ? frame.data.latest_seq : frame.seq;
+                if (
+                  seq !== undefined &&
+                  (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0)
+                ) {
+                  throw new Error("Invalid stream sequence");
+                }
+                const current = this.state.streamSeq;
+                if (!resync && seq !== undefined && current !== undefined && seq <= current) return;
+                if (resync) {
+                  if (seq === undefined) throw new Error("Missing resync cursor");
+                  await this.reconcileOnStartup();
+                } else {
+                  await this.handleStreamEvent(frame);
+                }
+                if (signal.aborted) return;
+                // Only an explicit resync can reset a future cursor after a server reset.
+                const committed = resync ? seq : committedStreamSeq(current, seq);
+                if (committed !== undefined && committed !== current) {
+                  saveState(this.config.statePath, { ...this.state, streamSeq: committed });
+                  this.state.streamSeq = committed;
+                }
+              })
               .catch((err: unknown) => {
-                const msg = err instanceof Error ? err.message : String(err);
-                this.logger.warn(`Stream event handler error (${frame.type}): ${msg}`);
+                // Fence queued frames even if close is delayed or throws.
+                finish();
+                try {
+                  socket.close(4000, "stream.handler_failed");
+                } catch {
+                  /* already closed */
+                }
+                this.logger.warn(
+                  `Stream handler failed (${frame.type}): ${err instanceof Error ? err.message : String(err)}`,
+                );
               });
           });
 
@@ -1034,19 +1081,19 @@ export class RoomAgentBridge {
           max_events: 50,
         });
 
-        attempt = 0;
-        if (waited.next_seq > sinceSeq) {
-          this.state.cursorByRoom[roomId] = waited.next_seq;
-          this.persistState();
-        }
-
+        if (signal.aborted) break;
         const trackedIds = new Set(Object.keys(this.state.tasks));
         const filtered = filterBridgeEvents(waited.events, this.session.employee_id, trackedIds);
 
         for (const event of waited.events) {
           if (event.type === "memory.summary_due" || event.type === "AGENT_COOLDOWN") {
             await this.handleStreamEvent(event);
-          } else if (event.type === "message.created" && this.config.replyToMessages) {
+          } else if (
+            (event.type === "message.created" ||
+              event.type === "room.message" ||
+              event.type === "mention.created") &&
+            this.config.replyToMessages
+          ) {
             await this.handleStreamEvent({
               ...event,
               data: { ...event.data, room_id: roomId, room_seq: event.seq },
@@ -1077,6 +1124,14 @@ export class RoomAgentBridge {
             }
           }
         }
+        // room_wait has the same at-least-once contract as the WebSocket.
+        // Advance the cursor only after every event in the batch was handled.
+        if (!signal.aborted && waited.next_seq > sinceSeq) {
+          const cursorByRoom = { ...this.state.cursorByRoom, [roomId]: waited.next_seq };
+          saveState(this.config.statePath, { ...this.state, cursorByRoom });
+          this.state.cursorByRoom = cursorByRoom;
+        }
+        attempt = 0;
       } catch (err) {
         if (signal.aborted) {
           break;

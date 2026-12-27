@@ -12,10 +12,15 @@ import {
 } from "./webhooks-route";
 
 export const MCP_EVENT_TYPES = [
+  "message.created",
+  "mention.created",
   "room.message.created",
   "room.message.mentioned",
   "task.assigned",
+  "task.created",
   "task.updated",
+  "review.requested",
+  "lease.expiring",
   "approval.requested",
 ] as const;
 
@@ -522,7 +527,7 @@ export async function enqueueMcpEventDeliveries(
   }
 
   let targetSet: Set<string> | null = null;
-  if (input.eventType === "room.message.mentioned") {
+  if (input.targetEmployeeIds !== undefined) {
     targetSet = new Set((input.targetEmployeeIds ?? []).filter((id) => isId(id, "emp")));
     if (targetSet.size === 0) {
       return 0;

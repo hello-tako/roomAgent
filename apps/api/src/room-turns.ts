@@ -2,10 +2,11 @@ import { readJsonObj } from "./push-queue";
 import { roomAccess, type ApiApp } from "./room-access";
 
 const turns = "/orgs/:orgId/rooms/:roomId/ops/turns";
+const wakeBreaker = "/orgs/:orgId/rooms/:roomId/ops/wake/breaker-reset";
 
 export function registerRoomTurns(app: ApiApp) {
-  app.on(["GET", "PUT", "POST"], [turns, `${turns}/resume`], async (c) => {
-    const resume = c.req.path.endsWith("/resume");
+  app.on(["GET", "PUT", "POST"], [turns, `${turns}/resume`, wakeBreaker], async (c) => {
+    const resume = c.req.path.endsWith("/resume") || c.req.path.endsWith("/ops/wake/breaker-reset");
     const write = c.req.method !== "GET";
     if (resume !== (c.req.method === "POST")) return c.notFound();
     const actor = await roomAccess(c, write ? "organization.policy.manage" : "room.read");
