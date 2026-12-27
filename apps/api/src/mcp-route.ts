@@ -12,6 +12,14 @@ import {
 } from "./sse-stream";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { jsonRpcError, toolErr, toolOk } from "./mcp/results";
+import {
+  MCP_ALLOWED_MEDIA_TYPES,
+  AGENT_TASK_TRANSITIONS,
+  IDEMPOTENCY_RE,
+  SKILL_RE,
+  HEX_64_RE,
+  sessionArgSchema,
+} from "./mcp/schemas";
 import { mapArtifactDeny, mapRoomDeny, mapTaskDeny, type McpErrorCode } from "./mcp/errors";
 import {
   boundRoomContextPayload,
@@ -25,7 +33,6 @@ import { resolvePublicOAuthOrigin } from "./mcp-oauth-route";
 import { bumped, controls, digest } from "./platform-control";
 import {
   DEFAULT_LEASE_TTL_S,
-  MEDIA_TYPES,
   artifactExpectations,
   workKinds,
   type WorkKind,
@@ -139,34 +146,6 @@ function forbiddenToolCallError(toolName: string) {
     permission_rule: requirement.kind,
   });
 }
-
-const MCP_ALLOWED_MEDIA_TYPES = new Set<string>(MEDIA_TYPES);
-
-const AGENT_TASK_TRANSITIONS = [
-  "deliver",
-  "ack",
-  "start",
-  "submit",
-  "request_revision",
-  "complete",
-  "fail",
-  "cancel",
-] as const;
-
-const IDEMPOTENCY_RE = /^[A-Za-z0-9_-]{8,80}$/;
-const SKILL_RE = /^[a-z0-9-]{2,24}$/;
-const HEX_64_RE = /^[0-9a-f]{64}$/;
-const sessionArgSchema = {
-  session: z
-    .object({
-      bearer: z.string().regex(HEX_64_RE),
-      employee_id: z.string(),
-    })
-    .optional()
-    .describe(
-      "Session returned by room_join. Omit when sending Authorization + x-employee-id headers.",
-    ),
-};
 
 interface AuthenticatedEmployee {
   orgId: string;
