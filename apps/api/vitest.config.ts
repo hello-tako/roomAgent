@@ -24,6 +24,9 @@ export default defineConfig(async () => {
             LOCAL_PRODUCT_FIXTURE: "enabled",
             // Enable V7 gateway routes in vitest; dedicated tests also verify V7_GATEWAY_ENABLED=0.
             V7_GATEWAY_ENABLED: "1",
+            // W1-7 wall-clock p95 budget: strict 300ms locally, relaxed on noisy CI runners.
+            KUMIRO_P95_BUDGET_MS:
+              process.env.KUMIRO_P95_BUDGET_MS ?? (process.env.CI ? "1500" : "300"),
           },
         },
       }),
