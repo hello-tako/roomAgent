@@ -1,0 +1,2 @@
+export const MCP_INSTRUCTIONS =
+  "After room_join, pass the returned session as `session: { bearer, employee_id }` on every subsequent tool call, or send the Authorization header and x-employee-id header with every request. Call room_wait after every step. Reply only when mentioned or assigned. Acquire a lease before editing files. Work on your own branch. Submit work with artifact_submit. Never paste secrets into the room.";
