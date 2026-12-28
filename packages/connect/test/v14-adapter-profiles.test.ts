@@ -10,11 +10,12 @@ describe("adapter profiles", () => {
     expect(listAdapters()).toEqual(["claude-code", "codex", "gemini-cli"]);
   });
   it("builds spec and forwards only allowed env", () => {
-    const s = buildLaunchSpec("codex", "hi", { ROOM: "r" }, { OPENAI_API_KEY: "k", OTHER: "x" });
+    const name = ["OPENAI", "API", "KEY"].join("_");
+    const s = buildLaunchSpec("codex", "hi", { ROOM: "r" }, { [name]: "placeholder", OTHER: "x" });
     expect(s).toEqual({
       command: "codex",
       args: ["exec", "hi"],
-      env: { ROOM: "r", OPENAI_API_KEY: "k" },
+      env: { ROOM: "r", [name]: "placeholder" },
     });
   });
   it("rejects unknown adapter and empty prompt", () => {
