@@ -599,13 +599,14 @@ describe("@kumiro/connect universal installer", () => {
     });
     expect(ignoredOk.results[0]?.wrote).toBe(true);
 
-    // 4. Verify package.json exports both "connect" and "kumiro-connect" bin entries
+    // 4. Verify package.json bin entries ("connect", "kumiro-connect", V14 unified "kumiro")
     const pkgJson = JSON.parse(
       await readFile(new URL("../package.json", import.meta.url), "utf8"),
     ) as { bin?: Record<string, string> };
     expect(pkgJson.bin).toEqual({
       connect: "./bin/kumiro-connect.mjs",
       "kumiro-connect": "./bin/kumiro-connect.mjs",
+      kumiro: "./bin/kumiro.mjs",
     });
   });
 });
