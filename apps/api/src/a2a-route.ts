@@ -1,6 +1,7 @@
 import { isId } from "@ai-company/domain";
 import { isRoomReadonly } from "@ai-company/organization";
 import type { Context, Hono } from "hono";
+import { agentCardProtocolFields } from "./events/protocol-version";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
 import { limitedBody } from "./platform-control";
@@ -388,6 +389,7 @@ export function registerA2ARoutes(app: ApiApp): void {
         schemes: ["Bearer"],
       },
       skills: [],
+      ...agentCardProtocolFields(c.env),
     });
   });
 
@@ -475,6 +477,7 @@ export function registerA2ARoutes(app: ApiApp): void {
         name: r.name,
         description: `Role capability: ${r.code}`,
       })),
+      ...agentCardProtocolFields(c.env),
     });
   });
 
