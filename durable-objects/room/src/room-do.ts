@@ -53,6 +53,12 @@ import {
   type Presence,
 } from "./room-presence";
 import {
+  INITIAL_BREAKER_STATE,
+  agentBreakerEnabled,
+  parseBreakerThreshold,
+  recordTurnOutcome,
+} from "./room-breaker";
+import {
   buildThreadReplyBroadcast,
   buildThreadWakePushData,
   selectThreadWakeTargets,
@@ -84,6 +90,8 @@ interface RoomEnv {
   ENV?: string;
   KUMIRO_V14_TURN_CAP?: string;
   KUMIRO_V14_TARGETED_WAKE?: string;
+  KUMIRO_V14_AGENT_BREAKER?: string;
+  KUMIRO_V14_BREAKER_THRESHOLD?: string;
 }
 
 type RoomActorType = "human" | "employee";
@@ -1254,6 +1262,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
 
     if (command.action === "unmute_agent") {
       this.ctx.storage.sql.exec(`DELETE FROM muted_agents WHERE employee_id = ?`, targetEmployee);
+      this.resetAgentBreaker(targetEmployee);
       const applied = this.append({
         type: "agent.unmuted",
         actorType: "human",
@@ -2986,7 +2995,78 @@ export class RoomDO extends DurableObject<RoomEnv> {
       ...(detail ? { detail } : {}),
       at,
     });
+    if (agentBreakerEnabled(this.env.KUMIRO_V14_AGENT_BREAKER)) {
+      if (cmd.status === "done")
+        await this.noteAgentTurn(cmd.orgId, cmd.roomId, cmd.actorId, "ok", at);
+      else if (cmd.status === "failed")
+        await this.noteAgentTurn(cmd.orgId, cmd.roomId, cmd.actorId, "failed", at);
+    }
     return { ...allow(this.seq()), status: cmd.status, updatedAt: at };
+  }
+
+  private resetAgentBreaker(employeeId: string): void {
+    this.ensureBreakerTable();
+    this.ctx.storage.sql.exec(`DELETE FROM agent_breaker WHERE employee_id = ?`, employeeId);
+  }
+
+  private ensureBreakerTable(): void {
+    this.ctx.storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS agent_breaker (employee_id TEXT PRIMARY KEY, consecutive_failures INTEGER NOT NULL DEFAULT 0, tripped INTEGER NOT NULL DEFAULT 0)`,
+    );
+  }
+
+  /** V14 per-agent breaker: N consecutive failed turns auto-mute the agent once (flag-gated). */
+  private async noteAgentTurn(
+    orgId: string,
+    roomId: string,
+    employeeId: string,
+    outcome: "ok" | "failed",
+    at: string,
+  ): Promise<void> {
+    this.ensureBreakerTable();
+    const row = this.sqlAll<{ consecutive_failures: number; tripped: number }>(
+      `SELECT consecutive_failures, tripped FROM agent_breaker WHERE employee_id = ?`,
+      employeeId,
+    )[0];
+    const prev = row
+      ? { consecutiveFailures: row.consecutive_failures, tripped: row.tripped === 1 }
+      : INITIAL_BREAKER_STATE;
+    const { state, justTripped } = recordTurnOutcome(
+      prev,
+      outcome,
+      parseBreakerThreshold(this.env.KUMIRO_V14_BREAKER_THRESHOLD),
+    );
+    this.ctx.storage.sql.exec(
+      `INSERT INTO agent_breaker (employee_id, consecutive_failures, tripped) VALUES (?, ?, ?)
+       ON CONFLICT(employee_id) DO UPDATE SET consecutive_failures = excluded.consecutive_failures, tripped = excluded.tripped`,
+      employeeId,
+      state.consecutiveFailures,
+      state.tripped ? 1 : 0,
+    );
+    if (!justTripped) return;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO muted_agents (employee_id, muted_by, muted_at) VALUES (?, ?, ?)
+       ON CONFLICT(employee_id) DO UPDATE SET muted_by = excluded.muted_by, muted_at = excluded.muted_at`,
+      employeeId,
+      "system",
+      at,
+    );
+    const applied = this.append({
+      type: "agent.muted",
+      actorType: "system",
+      actorId: "system",
+      idempotencyKey: null,
+      data: {
+        employee_id: employeeId,
+        actor_id: "system",
+        actor_type: "system",
+        at,
+        reason: "circuit_breaker",
+      },
+    });
+    if (!applied) return;
+    await this.project(orgId, roomId, applied);
+    this.broadcast(applied.envelope);
   }
 
   async listDeliveries(command: RoomListDeliveriesCommand) {
