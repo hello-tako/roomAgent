@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { taskStub } from "./helpers";
 import { fixtureWithSession } from "./task-plan-fixture";
 
-const OTHER = "emp_00000000000000000000000000";
+const OTHER = "emp_00000000000000000000000000000001";
 
 async function setup() {
   const f = await fixtureWithSession();
