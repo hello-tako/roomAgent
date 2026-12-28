@@ -69,6 +69,7 @@ import {
   isThreadSummaryEnabled,
   threadSummaryDue,
 } from "./room-thread-summary";
+import { buildWakeContextPayload, isContextBudgetEnabled } from "./room-context-budget";
 
 interface MemoryRow {
   id: string;
@@ -98,6 +99,8 @@ interface RoomEnv {
   KUMIRO_V14_AGENT_BREAKER?: string;
   KUMIRO_V14_BREAKER_THRESHOLD?: string;
   KUMIRO_V14_THREAD_SUMMARY?: string;
+  KUMIRO_V14_CONTEXT_BUDGET?: string;
+  KUMIRO_V14_CONTEXT_BUDGET_TOKENS?: string;
 }
 
 type RoomActorType = "human" | "employee";
@@ -5155,6 +5158,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
         });
       }
 
+      const wakeContext =
+        runnerChunks.some((res) => (res.results ?? []).length > 0) &&
+        options?.threadId &&
+        isContextBudgetEnabled(this.env.KUMIRO_V14_CONTEXT_BUDGET)
+          ? await this.buildBudgetedThreadContext(orgId, roomId, options.threadId, seq)
+          : null;
       for (const r of runnerChunks.flatMap((res) => res.results ?? [])) {
         jobs.push({
           kind: "v7_hosted_runner",
@@ -5169,6 +5178,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           attempt: 1,
           ...(options?.threadId ? { thread_id: options.threadId } : {}),
           ...(options?.triggerMessageId ? { trigger_message_id: options.triggerMessageId } : {}),
+          ...(wakeContext ? { context: wakeContext } : {}),
         });
       }
 
@@ -5947,6 +5957,35 @@ export class RoomDO extends DurableObject<RoomEnv> {
       )
       .toArray()[0];
     return { minSeq: row?.min_seq ?? head + 1, headSeq: head };
+  }
+
+  /** V14 P2: budgeted recent thread context for hosted-runner wakes (flag KUMIRO_V14_CONTEXT_BUDGET); best-effort. */
+  private async buildBudgetedThreadContext(
+    orgId: string,
+    roomId: string,
+    threadId: string,
+    _seq: number,
+  ): Promise<ReturnType<typeof buildWakeContextPayload> | null> {
+    try {
+      if (!this.env.DB) return null;
+      const rows = await this.env.DB.prepare(
+        `SELECT rowid AS seq, author_id, body FROM w3_thread_messages
+          WHERE org_id = ? AND room_id = ? AND thread_id = ?
+          ORDER BY created_at DESC, rowid DESC LIMIT 200`,
+      )
+        .bind(orgId, roomId, threadId)
+        .all<{ seq: number; author_id: string; body: string }>();
+      const messages = (rows.results ?? [])
+        .map((r) => ({ seq: r.seq, actorId: r.author_id, body: redactSecrets(r.body) }))
+        .reverse();
+      const n = Number(this.env.KUMIRO_V14_CONTEXT_BUDGET_TOKENS);
+      return buildWakeContextPayload({
+        messages,
+        budgetTokens: Number.isFinite(n) && n > 0 ? n : null,
+      });
+    } catch {
+      return null;
+    }
   }
 
   /** V14 P2: flag-gated extractive thread summary, broadcast as thread.summary.updated (best-effort). */
