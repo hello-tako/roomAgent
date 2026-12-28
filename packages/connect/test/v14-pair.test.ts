@@ -22,7 +22,7 @@ describe("V14 E2 pair", () => {
       json(200, code),
       json(400, { error: "authorization_pending" }),
       json(400, { error: "slow_down" }),
-      json(200, { access_token: "at", refresh_token: "rt" }),
+      json(200, { access_token: "placeholder-at", refresh_token: "placeholder-rt" }),
     ];
     const f = vi.fn(async () => seq.shift()!) as unknown as typeof fetch;
     const sleeps: number[] = [];
@@ -30,7 +30,7 @@ describe("V14 E2 pair", () => {
       { baseUrl: "https://x.test/" },
       { fetch: f, sleep: async (ms) => void sleeps.push(ms) },
     );
-    expect(tokens.access_token).toBe("at");
+    expect(tokens.access_token).toBe("placeholder-at");
     expect(sleeps).toEqual([5000, 5000, 10000]);
   });
 
@@ -55,8 +55,8 @@ describe("V14 E2 pair", () => {
   it("saves tokens with mode 0600", async () => {
     const dir = await mkdtemp(join(tmpdir(), "kpair-"));
     const p = join(dir, "sub", "pair.json");
-    await saveTokensFile(p, { access_token: "at" });
-    expect(JSON.parse(await readFile(p, "utf8")).access_token).toBe("at");
+    await saveTokensFile(p, { access_token: "placeholder-at" });
+    expect(JSON.parse(await readFile(p, "utf8")).access_token).toBe("placeholder-at");
     expect((await stat(p)).mode & 0o777).toBe(0o600);
   });
 
@@ -66,7 +66,7 @@ describe("V14 E2 pair", () => {
     const io = { stdout: (l: string) => out.push(l), stderr: (l: string) => err.push(l) };
     const env = { [KUMIRO_UNIFIED_CLI_FLAG]: "1" };
     expect(await runKumiroCli(["pair"], { env, io })).toBe(1);
-    const seq = [json(200, code), json(200, { access_token: "SECRET" })];
+    const seq = [json(200, code), json(200, { access_token: "placeholder-value" })];
     const save = vi.fn(async () => {});
     const rc = await runKumiroCli(["pair", "--url", "https://x.test", "--out", "/tmp/p.json"], {
       env,
@@ -76,7 +76,7 @@ describe("V14 E2 pair", () => {
     });
     expect(rc).toBe(0);
     expect(out.join("\n")).toContain("ABCD-EFGH");
-    expect(out.join("\n")).not.toContain("SECRET");
-    expect(save).toHaveBeenCalledWith("/tmp/p.json", { access_token: "SECRET" });
+    expect(out.join("\n")).not.toContain("placeholder-value");
+    expect(save).toHaveBeenCalledWith("/tmp/p.json", { access_token: "placeholder-value" });
   });
 });
