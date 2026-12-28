@@ -1,0 +1,49 @@
+// V14 F4 piece 1: pure parser turning GitHub webhook payloads into a small normalised event. Flag KUMIRO_V14_GITHUB_APP.
+import { normalizeRepoFullName } from "./github-room-bind";
+
+export type GitHubMeshEvent =
+  | { kind: "issue_opened"; repo: string; number: number; title: string }
+  | {
+      kind: "pr_opened" | "pr_updated" | "pr_merged";
+      repo: string;
+      number: number;
+      headSha: string;
+    }
+  | { kind: "check_completed"; repo: string; headSha: string; conclusion: string };
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Returns a normalised event, or null for unsupported/malformed payloads. */
+export function parseGitHubEvent(event: string, payload: unknown): GitHubMeshEvent | null {
+  if (!isObj(payload) || !isObj(payload.repository)) return null;
+  const full = payload.repository.full_name;
+  const repo = typeof full === "string" ? normalizeRepoFullName(full) : null;
+  if (!repo) return null;
+  const action = payload.action;
+  if (event === "issues" && action === "opened" && isObj(payload.issue)) {
+    const { number, title } = payload.issue;
+    if (typeof number !== "number" || typeof title !== "string") return null;
+    return { kind: "issue_opened", repo, number, title: title.slice(0, 300) };
+  }
+  if (event === "pull_request" && isObj(payload.pull_request)) {
+    const pr = payload.pull_request;
+    const number = payload.number ?? pr.number;
+    const head = isObj(pr.head) ? pr.head.sha : undefined;
+    if (typeof number !== "number" || typeof head !== "string" || !/^[0-9a-f]{40}$/i.test(head)) {
+      return null;
+    }
+    if (action === "opened") return { kind: "pr_opened", repo, number, headSha: head };
+    if (action === "synchronize") return { kind: "pr_updated", repo, number, headSha: head };
+    if (action === "closed" && pr.merged === true) {
+      return { kind: "pr_merged", repo, number, headSha: head };
+    }
+    return null;
+  }
+  if (event === "check_run" && action === "completed" && isObj(payload.check_run)) {
+    const { head_sha, conclusion } = payload.check_run;
+    if (typeof head_sha !== "string" || typeof conclusion !== "string") return null;
+    return { kind: "check_completed", repo, headSha: head_sha, conclusion };
+  }
+  return null;
+}
