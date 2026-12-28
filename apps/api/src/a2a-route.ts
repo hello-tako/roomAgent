@@ -1,7 +1,7 @@
 import { isId } from "@ai-company/domain";
 import { isRoomReadonly } from "@ai-company/organization";
 import type { Context, Hono } from "hono";
-import { agentCardProtocolFields } from "./events/protocol-version";
+import { agentCardProtocolFields, protocolHeaderRejection } from "./events/protocol-version";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
 import { limitedBody } from "./platform-control";
@@ -483,6 +483,16 @@ export function registerA2ARoutes(app: ApiApp): void {
 
   // A2A 1.0 JSON-RPC 2.0 Gateway
   app.post("/orgs/:orgId/a2a", async (c) => {
+    const protocolReject = protocolHeaderRejection(c.env, c.req.header("x-kumiro-protocol"));
+    if (protocolReject) {
+      return rpcErr(
+        null,
+        -32600,
+        `Unsupported Kumiro protocol version. Supported: ${protocolReject.supported.join(",")}.`,
+        400,
+      );
+    }
+
     const orgId = c.req.param("orgId");
     if (!isId(orgId, "org")) {
       return rpcErr(null, -32004, "Organization was not found.", 404);
