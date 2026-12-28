@@ -78,6 +78,7 @@ import { isUltraFlagEnabled } from "./ultra-flags";
 import { flushActiveSiemSinks, runPeriodicWatchdogScans } from "./v10-compliance-siem-watchdog";
 import { rateLimitMiddleware, registerW1RateLimitRoutes } from "./w1-rate-limit";
 import { registerW1AuditRoutes } from "./w1-audit-log";
+import { registerGithubAuditRoutes } from "./github-audit-route";
 import { registerW1PrivacyRoutes, runW1PrivacyLifecycleSweep } from "./w1-privacy";
 import { registerW1SecurityRoutes } from "./w1-security";
 import { registerW2AgentDirectoryRoutes } from "./w2-agent-directory";
@@ -1318,6 +1319,7 @@ app.use("/v1/*", async (c, next) => {
 
 registerGatewayTokenRoutes(app);
 registerW1AuditRoutes(app);
+registerGithubAuditRoutes(app);
 registerW1PrivacyRoutes(app);
 registerW1SecurityRoutes(app);
 registerMcpOAuthRoutes(app);
