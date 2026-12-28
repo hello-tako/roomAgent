@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { taskStub } from "./helpers";
 import { fixtureWithSession } from "./task-plan-fixture";
 
-const OTHER = "emp_00000000000000000000000001";
+const OTHER = "emp_00000000000000000000000000000001";
 
 describe("TaskDO path lease wiring (KUMIRO_V14_PATH_LEASES)", () => {
   it("is disabled by default", async () => {
