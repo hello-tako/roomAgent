@@ -19,6 +19,13 @@ import {
   type TaskBudgetDecision,
   type TaskUsage,
 } from "./task-budget";
+import {
+  decideReviewGate,
+  requiredApprovals,
+  taskReviewEnabled,
+  type ReviewVerdict,
+  type TaskReview,
+} from "./task-review-gate";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -168,6 +175,8 @@ interface TaskEnv {
   KUMIRO_V14_TASK_LEASE_TTL_S?: string;
   KUMIRO_V14_TASK_HANDOFF?: string;
   KUMIRO_V14_TASK_BUDGET?: string;
+  KUMIRO_V14_TASK_REVIEW?: string;
+  KUMIRO_V14_TASK_REVIEW_REQUIRED?: string;
 }
 
 export interface TaskCommand {
@@ -2834,6 +2843,17 @@ export class TaskDO extends DurableObject<TaskEnv> {
       if (command.command === "approve" && !isHandoffRef(command.expectedHandoff))
         return denied("HANDOFF_REQUIRED", current);
     }
+    if (
+      (command.command === "approve" || command.command === "complete") &&
+      taskReviewEnabled(this.env.KUMIRO_V14_TASK_REVIEW)
+    ) {
+      const gate = decideReviewGate(
+        this.taskReviews(current.id),
+        current.assignee_id,
+        requiredApprovals(this.env.KUMIRO_V14_TASK_REVIEW_REQUIRED),
+      );
+      if (!gate.allow) return denied(gate.reason, current);
+    }
     if (command.command === "approve" || command.command === "complete") {
       const evidenceFailure = await this.completionEvidenceFailure(command, current);
       if (evidenceFailure) {
@@ -3435,6 +3455,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         "ack_projection_outbox",
         "task_handoff_checklists",
         "task_budgets",
+        "task_reviews",
         "task_agent_messages",
       ])
         sql.exec(
@@ -4088,6 +4109,66 @@ export class TaskDO extends DurableObject<TaskEnv> {
     });
   }
 
+  private taskReviews(taskId: string): TaskReview[] {
+    return this.ctx.storage.sql
+      .exec<{ reviewer_id: string; verdict: string; at_ms: number }>(
+        "SELECT reviewer_id,verdict,at_ms FROM task_reviews WHERE task_id=?",
+        taskId,
+      )
+      .toArray()
+      .map((r) => ({
+        reviewerId: r.reviewer_id,
+        verdict: r.verdict as ReviewVerdict,
+        atMs: r.at_ms,
+      }));
+  }
+
+  async recordTaskReview(input: {
+    orgId: string;
+    taskId: string;
+    reviewerId: string;
+    verdict: unknown;
+  }): Promise<{ ok: true; approvals: number } | { ok: false; reason: string }> {
+    if (!taskReviewEnabled(this.env.KUMIRO_V14_TASK_REVIEW)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (
+      !bound ||
+      input.orgId !== bound.orgId ||
+      !(isId(input.reviewerId, "emp") || isId(input.reviewerId, "usr"))
+    ) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    if (input.verdict !== "approve" && input.verdict !== "request_changes") {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    const verdict = input.verdict;
+    return this.withTaskLock(input.taskId, async () => {
+      const task = this.taskById(input.taskId);
+      if (!task) return { ok: false as const, reason: "NOT_FOUND" };
+      if (["COMPLETED", "CANCELLED", "FAILED"].includes(task.state)) {
+        return { ok: false as const, reason: "INVALID_TRANSITION" };
+      }
+      if (task.assignee_id === input.reviewerId) {
+        return { ok: false as const, reason: "NO_SELF_APPROVAL" };
+      }
+      this.ctx.storage.sql.exec(
+        "INSERT INTO task_reviews(task_id,reviewer_id,verdict,at_ms) VALUES(?,?,?,?) ON CONFLICT(task_id,reviewer_id) DO UPDATE SET verdict=excluded.verdict,at_ms=excluded.at_ms",
+        input.taskId,
+        input.reviewerId,
+        verdict,
+        Date.now(),
+      );
+      const gate = decideReviewGate(
+        this.taskReviews(input.taskId),
+        task.assignee_id,
+        requiredApprovals(this.env.KUMIRO_V14_TASK_REVIEW_REQUIRED),
+      );
+      return { ok: true as const, approvals: gate.approvals };
+    });
+  }
+
   async getHandoffChecklist(input: {
     orgId: string;
     taskId: string;
@@ -4661,6 +4742,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
       budget TEXT NOT NULL,
       usage TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS task_reviews (
+      task_id TEXT NOT NULL,
+      reviewer_id TEXT NOT NULL,
+      verdict TEXT NOT NULL,
+      at_ms INTEGER NOT NULL,
+      PRIMARY KEY (task_id, reviewer_id)
     )`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS leases (
       id TEXT PRIMARY KEY,
