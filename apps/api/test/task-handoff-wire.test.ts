@@ -33,8 +33,9 @@ describe("TaskDO handoff checklist wiring (KUMIRO_V14_TASK_HANDOFF)", () => {
   it("with the flag on, the assignee stores and reads a checklist; others and bad input are refused", async () => {
     const { orgId, emp, id } = await setup();
     const stub = taskStub(orgId);
-    await runInDurableObject(stub, async (instance: { env: Record<string, unknown> }) => {
-      instance.env = { ...instance.env, KUMIRO_V14_TASK_HANDOFF: "1" };
+    await runInDurableObject(stub, async (instance) => {
+      const holder = instance as unknown as { env: Record<string, unknown> };
+      holder.env = { ...holder.env, KUMIRO_V14_TASK_HANDOFF: "1" };
     });
     const ok = await stub.recordHandoffChecklist({
       orgId,
