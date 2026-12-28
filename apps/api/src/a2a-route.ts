@@ -691,19 +691,33 @@ export function registerA2ARoutes(app: ApiApp): void {
 
       let linkedTaskId: string | null = null;
       if (roomId && firstText) {
-        const created = await c.env.TASK.getByName(`tasks:${orgId}`).execute({
+        const createInput = {
           orgId,
           actorType: principal.actorType,
           actorId: principal.actorId,
           idempotencyKey: taskIdempotencyKey,
-          command: "create",
+          command: "create" as const,
           taskId: null,
           assigneeId: null,
           title: firstText.slice(0, 120),
           objective: firstText.slice(0, 2000),
           roomId,
           dependsOn: [],
-        });
+        };
+        let created: Awaited<ReturnType<ReturnType<typeof c.env.TASK.getByName>["execute"]>>;
+        try {
+          created = await c.env.TASK.getByName(`tasks:${orgId}`).execute(createInput);
+        } catch (err) {
+          // Concurrent retry of the same messageId lost the task-command race: wait for
+          // the winner's a2a row and replay it.
+          if (!clientMessageId) throw err;
+          for (let attempt = 0; attempt < 10; attempt += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            const existing = await readExistingA2ATask();
+            if (existing) return replayA2ATask(existing);
+          }
+          throw err;
+        }
         if (created.decision !== "ALLOW" || !created.taskId) {
           const status =
             created.reason === "TENANT_BOUNDARY" || created.reason === "NOT_FOUND"
