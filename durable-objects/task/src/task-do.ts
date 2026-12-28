@@ -28,6 +28,7 @@ import {
 } from "./task-review-gate";
 import {
   decidePathLease,
+  pathLeaseTtlSeconds,
   pathLeasesEnabled,
   writeConflicts,
   type PathLease,
@@ -4316,7 +4317,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         patterns: Array.isArray(input.patterns) ? (input.patterns as string[]) : [],
         mode,
         nowMs,
-        ttlS: this.env.KUMIRO_V14_PATH_LEASE_TTL_S,
+        ttlS: pathLeaseTtlSeconds(this.env.KUMIRO_V14_PATH_LEASE_TTL_S),
       },
       this.loadPathLeases(nowMs),
     );
