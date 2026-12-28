@@ -885,12 +885,21 @@ export function registerA2ARoutes(app: ApiApp): void {
       }
       if (row.task_id) {
         let cancelRes: { decision: string; reason: string };
+        // V14 C2: with KUMIRO_V14_EVENT_IDEMPOTENCY a retried cancel reuses one key per
+        // (actor, task), so the task DO replays its first decision instead of re-running.
+        const cancelKey = isEventIdempotencyEnabled(c.env)
+          ? await deriveIdempotentId(
+              "a2ac_",
+              [orgId, principal.actorType, principal.actorId, row.task_id, "cancel"],
+              20,
+            )
+          : `a2ac_${randomHex(10)}`;
         try {
           cancelRes = await c.env.TASK.getByName(`tasks:${orgId}`).execute({
             orgId,
             actorType: principal.actorType,
             actorId: principal.actorId,
-            idempotencyKey: `a2ac_${randomHex(10)}`,
+            idempotencyKey: cancelKey,
             command: "cancel",
             taskId: row.task_id,
             assigneeId: null,
