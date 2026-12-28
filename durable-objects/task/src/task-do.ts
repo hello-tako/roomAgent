@@ -10,6 +10,15 @@ import {
   taskHandoffEnabled,
   type HandoffChecklist,
 } from "./task-handoff-checklist";
+import {
+  addTaskUsage,
+  decideTaskBudget,
+  EMPTY_TASK_USAGE,
+  taskBudgetEnabled,
+  type TaskBudget,
+  type TaskBudgetDecision,
+  type TaskUsage,
+} from "./task-budget";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -158,6 +167,7 @@ interface TaskEnv {
   KUMIRO_V14_TASK_LEASE?: string;
   KUMIRO_V14_TASK_LEASE_TTL_S?: string;
   KUMIRO_V14_TASK_HANDOFF?: string;
+  KUMIRO_V14_TASK_BUDGET?: string;
 }
 
 export interface TaskCommand {
@@ -3424,6 +3434,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         "task_commands",
         "ack_projection_outbox",
         "task_handoff_checklists",
+        "task_budgets",
         "task_agent_messages",
       ])
         sql.exec(
@@ -4093,6 +4104,78 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return { checklist: row ? (JSON.parse(row.body) as HandoffChecklist) : null };
   }
 
+  async recordTaskBudget(input: {
+    orgId: string;
+    taskId: string;
+    employeeId: string;
+    budget?: TaskBudget;
+    usageDelta?: Partial<TaskUsage>;
+  }): Promise<
+    | { ok: true; budget: TaskBudget; usage: TaskUsage; decision: TaskBudgetDecision }
+    | { ok: false; reason: string }
+  > {
+    if (!taskBudgetEnabled(this.env.KUMIRO_V14_TASK_BUDGET)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    return this.withTaskLock(input.taskId, async () => {
+      const task = this.taskById(input.taskId);
+      if (!task) return { ok: false as const, reason: "NOT_FOUND" };
+      if (task.assignee_id !== input.employeeId && task.creator_id !== input.employeeId) {
+        return { ok: false as const, reason: "NOT_ASSIGNEE" };
+      }
+      const row = this.ctx.storage.sql
+        .exec<{ budget: string; usage: string }>(
+          "SELECT budget,usage FROM task_budgets WHERE task_id=?",
+          input.taskId,
+        )
+        .toArray()[0];
+      let budget: TaskBudget = row ? (JSON.parse(row.budget) as TaskBudget) : {};
+      let usage: TaskUsage = row ? (JSON.parse(row.usage) as TaskUsage) : { ...EMPTY_TASK_USAGE };
+      if (input.budget) {
+        const b = input.budget;
+        budget = {
+          maxTurns: typeof b.maxTurns === "number" ? b.maxTurns : null,
+          maxTokens: typeof b.maxTokens === "number" ? b.maxTokens : null,
+          maxCostMicroUsd: typeof b.maxCostMicroUsd === "number" ? b.maxCostMicroUsd : null,
+        };
+      }
+      if (input.usageDelta) usage = addTaskUsage(usage, input.usageDelta);
+      this.ctx.storage.sql.exec(
+        "INSERT INTO task_budgets(task_id,budget,usage,updated_at) VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET budget=excluded.budget,usage=excluded.usage,updated_at=excluded.updated_at",
+        input.taskId,
+        JSON.stringify(budget),
+        JSON.stringify(usage),
+        new Date().toISOString(),
+      );
+      return { ok: true as const, budget, usage, decision: decideTaskBudget(budget, usage) };
+    });
+  }
+
+  async getTaskBudget(input: { orgId: string; taskId: string }): Promise<{
+    budget: TaskBudget | null;
+    usage: TaskUsage | null;
+    decision: TaskBudgetDecision | null;
+  }> {
+    const none = { budget: null, usage: null, decision: null };
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return none;
+    if (!taskBudgetEnabled(this.env.KUMIRO_V14_TASK_BUDGET)) return none;
+    const row = this.ctx.storage.sql
+      .exec<{ budget: string; usage: string }>(
+        "SELECT budget,usage FROM task_budgets WHERE task_id=?",
+        input.taskId,
+      )
+      .toArray()[0];
+    if (!row) return none;
+    const budget = JSON.parse(row.budget) as TaskBudget;
+    const usage = JSON.parse(row.usage) as TaskUsage;
+    return { budget, usage, decision: decideTaskBudget(budget, usage) };
+  }
+
   async alarm(): Promise<void> {
     const now = Date.now();
     await this.notifyExpiringLeases(now);
@@ -4571,6 +4654,12 @@ export class TaskDO extends DurableObject<TaskEnv> {
       task_id TEXT PRIMARY KEY,
       body TEXT NOT NULL,
       author_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS task_budgets (
+      task_id TEXT PRIMARY KEY,
+      budget TEXT NOT NULL,
+      usage TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS leases (
