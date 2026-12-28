@@ -4381,7 +4381,6 @@ export class TaskDO extends DurableObject<TaskEnv> {
     };
   }
 
-
   async alarm(): Promise<void> {
     const now = Date.now();
     await this.notifyExpiringLeases(now);
