@@ -12,6 +12,11 @@ import {
   isEventIdempotencyEnabled,
   normalizeClientMessageId,
 } from "./events/idempotency";
+import {
+  buildInboundEnvelope,
+  evaluateInboundPolicy,
+  isUnifiedAdaptersEnabled,
+} from "./events/inbound-envelope";
 import { isDpopTaskTokenAuthorization, type DpopTaskTokenBinding } from "./v10-protocol-mesh";
 import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 import {
@@ -644,6 +649,25 @@ export function registerA2ARoutes(app: ApiApp): void {
         (p): p is { text: string } =>
           !!p && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string",
       )?.text;
+
+      // V14 C2: shared inbound policy (flag KUMIRO_V14_UNIFIED_ADAPTERS, default off).
+      // A2A allows roomless and data-only messages, so only the size/identity rules apply.
+      if (isUnifiedAdaptersEnabled(c.env)) {
+        const decision = evaluateInboundPolicy(
+          buildInboundEnvelope({
+            source: "a2a",
+            orgId,
+            roomId,
+            actorType: principal.actorType === "employee" ? "employee" : "human",
+            actorId: principal.actorId,
+            kind: "message",
+            text: firstText,
+          }),
+        );
+        if (!decision.ok && decision.code !== "ROOM_REQUIRED" && decision.code !== "EMPTY_TEXT") {
+          return rpcErr(rpcId, -32602, `Invalid message: ${decision.code}`, 400);
+        }
+      }
 
       // V14 C1: a retried message/send with the same caller messageId returns the
       // A2A task it already created (flag KUMIRO_V14_EVENT_IDEMPOTENCY, default off).
