@@ -67,12 +67,10 @@ async function postForm(
     headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
     body: new URLSearchParams(params).toString(),
   });
-  let body: Record<string, unknown> = {};
-  try {
-    body = (await res.json()) as Record<string, unknown>;
-  } catch {
-    body = {};
-  }
+  const body = await res
+    .json()
+    .then((v) => v as Record<string, unknown>)
+    .catch(() => ({}) as Record<string, unknown>);
   return { status: res.status, body };
 }
 
