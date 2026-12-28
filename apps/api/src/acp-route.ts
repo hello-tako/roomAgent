@@ -1,6 +1,11 @@
 import { isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { assertEntitlement, denialBody, historyCutoffIso } from "./entitlements";
+import {
+  buildInboundEnvelope,
+  evaluateInboundPolicy,
+  isUnifiedAdaptersEnabled,
+} from "./events/inbound-envelope";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { limitedBody } from "./platform-control";
@@ -318,6 +323,25 @@ export function registerAcpRoutes(app: ApiApp): void {
           "Valid room_id and prompt text (1..2000 chars) are required.",
           400,
         );
+      }
+      // V14 C3: shared inbound policy (flag KUMIRO_V14_UNIFIED_ADAPTERS, default off).
+      // ACP's own 2000-char cap above is stricter, so this only adds identity checks.
+      if (isUnifiedAdaptersEnabled(c.env)) {
+        const decision = evaluateInboundPolicy(
+          buildInboundEnvelope({
+            source: "acp",
+            orgId,
+            roomId,
+            actorType: principal.actorType === "employee" ? "employee" : "human",
+            actorId: principal.actorId,
+            kind: "message",
+            text: rawText,
+            clientEventId: params.idempotency_key,
+          }),
+        );
+        if (!decision.ok) {
+          return rpcErr(rpcId, -32602, `Invalid prompt: ${decision.code}`, 400);
+        }
       }
       if (principal.roomId && roomId !== principal.roomId) {
         return rpcErr(rpcId, -32003, "Unauthorized: TOKEN_ROOM_SCOPE_MISMATCH", 403);
