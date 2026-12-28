@@ -26,6 +26,15 @@ import {
   type ReviewVerdict,
   type TaskReview,
 } from "./task-review-gate";
+import {
+  decidePathLease,
+  pathLeaseTtlSeconds,
+  pathLeasesEnabled,
+  writeConflicts,
+  type PathLease,
+  type PathLeaseConflict,
+  type PathLeaseMode,
+} from "./path-leases";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -177,6 +186,8 @@ interface TaskEnv {
   KUMIRO_V14_TASK_BUDGET?: string;
   KUMIRO_V14_TASK_REVIEW?: string;
   KUMIRO_V14_TASK_REVIEW_REQUIRED?: string;
+  KUMIRO_V14_PATH_LEASES?: string;
+  KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
 
 export interface TaskCommand {
@@ -4257,6 +4268,119 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return { budget, usage, decision: decideTaskBudget(budget, usage) };
   }
 
+  private loadPathLeases(nowMs: number): PathLease[] {
+    this.ctx.storage.sql.exec("DELETE FROM task_path_leases WHERE expires_at_ms <= ?", nowMs);
+    return this.ctx.storage.sql
+      .exec<{
+        id: string;
+        holder_id: string;
+        patterns: string;
+        mode: string;
+        expires_at_ms: number;
+      }>(
+        "SELECT id,holder_id,patterns,mode,expires_at_ms FROM task_path_leases ORDER BY expires_at_ms,id",
+      )
+      .toArray()
+      .map((r) => ({
+        id: r.id,
+        holderId: r.holder_id,
+        patterns: JSON.parse(r.patterns) as string[],
+        mode: r.mode as PathLeaseMode,
+        expiresAtMs: r.expires_at_ms,
+      }));
+  }
+
+  async acquirePathLease(input: {
+    orgId: string;
+    employeeId: string;
+    patterns: unknown;
+    mode?: unknown;
+  }): Promise<
+    | { ok: true; leaseId: string; patterns: string[]; expiresAtMs: number }
+    | { ok: false; reason: string; conflicts?: PathLeaseConflict[] }
+  > {
+    if (!pathLeasesEnabled(this.env.KUMIRO_V14_PATH_LEASES)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    if (input.mode !== undefined && input.mode !== "exclusive" && input.mode !== "shared") {
+      return { ok: false, reason: "INVALID_MODE" };
+    }
+    const mode: PathLeaseMode = input.mode === "shared" ? "shared" : "exclusive";
+    const nowMs = Date.now();
+    const decision = decidePathLease(
+      {
+        holderId: input.employeeId,
+        patterns: Array.isArray(input.patterns) ? (input.patterns as string[]) : [],
+        mode,
+        nowMs,
+        ttlS: pathLeaseTtlSeconds(this.env.KUMIRO_V14_PATH_LEASE_TTL_S),
+      },
+      this.loadPathLeases(nowMs),
+    );
+    if (!decision.ok) {
+      return decision.reason === "PATH_LEASE_CONFLICT"
+        ? { ok: false, reason: decision.reason, conflicts: decision.conflicts }
+        : { ok: false, reason: decision.reason };
+    }
+    const leaseId = `pl_${crypto.randomUUID().replace(/-/g, "")}`;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO task_path_leases(id,holder_id,patterns,mode,expires_at_ms) VALUES(?,?,?,?,?)",
+      leaseId,
+      input.employeeId,
+      JSON.stringify(decision.patterns),
+      mode,
+      decision.expiresAtMs,
+    );
+    return { ok: true, leaseId, patterns: decision.patterns, expiresAtMs: decision.expiresAtMs };
+  }
+
+  async releasePathLease(input: {
+    orgId: string;
+    employeeId: string;
+    leaseId: string;
+  }): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (!pathLeasesEnabled(this.env.KUMIRO_V14_PATH_LEASES)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    const row = this.ctx.storage.sql
+      .exec<{ holder_id: string }>(
+        "SELECT holder_id FROM task_path_leases WHERE id=?",
+        input.leaseId,
+      )
+      .toArray()[0];
+    if (!row) return { ok: false, reason: "NOT_FOUND" };
+    if (row.holder_id !== input.employeeId) return { ok: false, reason: "NOT_HOLDER" };
+    this.ctx.storage.sql.exec("DELETE FROM task_path_leases WHERE id=?", input.leaseId);
+    return { ok: true };
+  }
+
+  async checkPathWrite(input: {
+    orgId: string;
+    employeeId: string;
+    path: string;
+  }): Promise<{ ok: boolean; conflicts: Array<{ leaseId: string; holderId: string }> }> {
+    const bound = this.bound();
+    if (
+      !pathLeasesEnabled(this.env.KUMIRO_V14_PATH_LEASES) ||
+      !bound ||
+      input.orgId !== bound.orgId
+    ) {
+      return { ok: true, conflicts: [] };
+    }
+    const nowMs = Date.now();
+    const hits = writeConflicts(input.path, input.employeeId, this.loadPathLeases(nowMs), nowMs);
+    return {
+      ok: hits.length === 0,
+      conflicts: hits.map((l) => ({ leaseId: l.id, holderId: l.holderId })),
+    };
+  }
+
   async alarm(): Promise<void> {
     const now = Date.now();
     await this.notifyExpiringLeases(now);
@@ -4730,6 +4854,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
       accepted INTEGER NOT NULL,
       created_at TEXT NOT NULL,
       PRIMARY KEY (employee_id, idempotency_key)
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS task_path_leases (
+      id TEXT PRIMARY KEY,
+      holder_id TEXT NOT NULL,
+      patterns TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      expires_at_ms INTEGER NOT NULL
     )`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS task_handoff_checklists (
       task_id TEXT PRIMARY KEY,
