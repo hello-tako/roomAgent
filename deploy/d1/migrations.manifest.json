@@ -540,6 +540,10 @@
     {
       "name": "0135_v14_turn_costs.sql",
       "sha256": "8affbe11151acd5117d445c4c1dd2949149942c7370bd407a62a28183a391c77"
+    },
+    {
+      "name": "0136_v14_audit_chain.sql",
+      "sha256": "60bd1ba7745b870d173467d66bd8d2dedd61437774e2fbaabdd0333ec78ebfff"
     }
   ]
 }
