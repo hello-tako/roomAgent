@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import process from "node:process";
+import { checkPathAllowed, isPathAllowlistEnabled } from "./path-allowlist.ts";
 import { runCli as runConnectCli, type CliIo } from "./cli.ts";
 import {
   defaultCredentialsPath,
@@ -24,7 +25,7 @@ import {
 export const KUMIRO_UNIFIED_CLI_FLAG = "KUMIRO_V14_UNIFIED_CLI";
 export const KUMIRO_CLI_VERSION = "0.1.0";
 
-export type KumiroCommand = "connect" | "bridge" | "wake" | "pair";
+export type KumiroCommand = "connect" | "bridge" | "wake" | "pair" | "path-check";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -41,6 +42,7 @@ Commands:
   connect [install|init|doctor] ...  Configure Kumiro MCP for coding agents (same as kumiro-connect)
   install | init | doctor | status   Shortcuts for "kumiro connect <command>"
   pair --url <api-base> [--room <id>]  Pair this machine via device flow (saves tokens, mode 0600)
+  path-check <path> --root <dir>...  Check a path against allowed roots (needs KUMIRO_V14_PATH_ALLOWLIST=1)
   bridge ...                         Run the room bridge (same as kumiro-bridge)
   wake start|status|join ...         Run the wake daemon (same as kumiro-wake)
   version                            Print the CLI version
@@ -78,6 +80,7 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (first === "bridge") return { command: "bridge", argv: rest };
   if (first === "wake") return { command: "wake", argv: rest };
   if (first === "pair") return { command: "pair", argv: rest };
+  if (first === "path-check") return { command: "path-check", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
 }
 
@@ -130,6 +133,8 @@ export async function runKumiroCli(
         : runConnectCli(route.argv, { io, env: env as NodeJS.ProcessEnv });
     case "pair":
       return runPair(route.argv, env, io, deps);
+    case "path-check":
+      return runPathCheck(route.argv, env, io);
     case "bridge":
     case "wake":
       return (deps.spawnBin ?? defaultSpawnBin)(KUMIRO_DELEGATE_BINS[route.command], route.argv);
@@ -175,4 +180,36 @@ async function runPair(
     io.stderr(`kumiro pair: ${e instanceof Error ? e.message : String(e)}`);
     return 1;
   }
+}
+
+function runPathCheck(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+): number {
+  if (!isPathAllowlistEnabled(env)) {
+    io.stderr("kumiro path-check: off. Set KUMIRO_V14_PATH_ALLOWLIST=1 to enable.");
+    return 2;
+  }
+  const roots: string[] = [];
+  let target: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--root") {
+      const r = argv[++i];
+      if (r) roots.push(r);
+    } else if (target === undefined) {
+      target = argv[i];
+    }
+  }
+  if (target === undefined) {
+    io.stderr("kumiro path-check: pass <path> and at least one --root <dir>.");
+    return 1;
+  }
+  const res = checkPathAllowed(target, roots, process.cwd());
+  if (res.ok) {
+    io.stdout(`allowed: ${res.resolved}`);
+    return 0;
+  }
+  io.stderr(`denied: ${res.reason}`);
+  return 1;
 }
