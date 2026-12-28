@@ -1,6 +1,13 @@
 import { spawn } from "node:child_process";
 import process from "node:process";
 import { runCli as runConnectCli, type CliIo } from "./cli.ts";
+import {
+  defaultCredentialsPath,
+  pairDevice,
+  saveTokensFile,
+  type PairDeps,
+  type PairTokens,
+} from "./pair.ts";
 
 /**
  * V14 P5 (lane E1): unified `kumiro` entry point.
@@ -17,7 +24,7 @@ import { runCli as runConnectCli, type CliIo } from "./cli.ts";
 export const KUMIRO_UNIFIED_CLI_FLAG = "KUMIRO_V14_UNIFIED_CLI";
 export const KUMIRO_CLI_VERSION = "0.1.0";
 
-export type KumiroCommand = "connect" | "bridge" | "wake";
+export type KumiroCommand = "connect" | "bridge" | "wake" | "pair";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -33,6 +40,7 @@ Unified Kumiro local CLI (experimental, set ${KUMIRO_UNIFIED_CLI_FLAG}=1).
 Commands:
   connect [install|init|doctor] ...  Configure Kumiro MCP for coding agents (same as kumiro-connect)
   install | init | doctor | status   Shortcuts for "kumiro connect <command>"
+  pair --url <api-base> [--room <id>]  Pair this machine via device flow (saves tokens, mode 0600)
   bridge ...                         Run the room bridge (same as kumiro-bridge)
   wake start|status|join ...         Run the wake daemon (same as kumiro-wake)
   version                            Print the CLI version
@@ -44,6 +52,8 @@ export interface KumiroCliDeps {
   io?: CliIo;
   runConnect?: (argv: string[], io: CliIo) => Promise<number>;
   spawnBin?: (bin: string, argv: string[]) => Promise<number>;
+  pair?: PairDeps;
+  saveTokens?: (path: string, tokens: PairTokens) => Promise<void>;
 }
 
 export interface KumiroRoute {
@@ -67,6 +77,7 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (CONNECT_ALIASES.has(first)) return { command: "connect", argv: [first, ...rest] };
   if (first === "bridge") return { command: "bridge", argv: rest };
   if (first === "wake") return { command: "wake", argv: rest };
+  if (first === "pair") return { command: "pair", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
 }
 
@@ -117,6 +128,8 @@ export async function runKumiroCli(
       return deps.runConnect
         ? deps.runConnect(route.argv, io)
         : runConnectCli(route.argv, { io, env: env as NodeJS.ProcessEnv });
+    case "pair":
+      return runPair(route.argv, env, io, deps);
     case "bridge":
     case "wake":
       return (deps.spawnBin ?? defaultSpawnBin)(KUMIRO_DELEGATE_BINS[route.command], route.argv);
@@ -124,5 +137,42 @@ export async function runKumiroCli(
       io.stderr(`kumiro: unknown command "${route.argv[0] ?? ""}".`);
       io.stderr(KUMIRO_USAGE);
       return 1;
+  }
+}
+
+function flagValue(argv: readonly string[], name: string): string | undefined {
+  const i = argv.indexOf(name);
+  return i >= 0 ? argv[i + 1] : undefined;
+}
+
+async function runPair(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+  deps: KumiroCliDeps,
+): Promise<number> {
+  const baseUrl = flagValue(argv, "--url") ?? env.KUMIRO_API_URL;
+  if (!baseUrl) {
+    io.stderr("kumiro pair: pass --url <api-base> or set KUMIRO_API_URL.");
+    return 1;
+  }
+  const out = flagValue(argv, "--out") ?? defaultCredentialsPath(env);
+  try {
+    const tokens = await pairDevice(
+      { baseUrl, roomId: flagValue(argv, "--room"), clientId: flagValue(argv, "--client-id") },
+      {
+        ...deps.pair,
+        onCode: (c) => {
+          io.stdout(`Open ${c.verification_uri_complete ?? c.verification_uri}`);
+          io.stdout(`and confirm code: ${c.user_code}`);
+        },
+      },
+    );
+    await (deps.saveTokens ?? saveTokensFile)(out, tokens);
+    io.stdout(`Paired. Credentials saved to ${out}`);
+    return 0;
+  } catch (e) {
+    io.stderr(`kumiro pair: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
   }
 }
