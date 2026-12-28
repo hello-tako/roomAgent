@@ -40,7 +40,9 @@ describe("path leases", () => {
     expect(patternsOverlap("src/*.ts", "src/a.md")).toBe(false);
     expect(patternsOverlap("src", "src/a.ts")).toBe(true);
     expect(patternsOverlap("**/a.ts", "src/x/a.ts")).toBe(true);
-    expect(patternsOverlap("**/a.ts", "src/x/b.ts")).toBe(false);
+    // conservative: a path without wildcards may be a directory, so b.ts could contain a.ts
+    expect(patternsOverlap("**/a.ts", "src/x/b.ts")).toBe(true);
+    expect(patternsOverlap("src/**/a.ts", "lib/x/a.ts")).toBe(false);
     expect(patternsOverlap("src/*.ts", "src/a*")).toBe(true);
   });
   const held: PathLease = {
