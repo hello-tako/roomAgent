@@ -35,6 +35,7 @@ export function buildThreadSummary(messages: readonly ThreadSummaryMessage[]): s
   const usable = messages.filter((m) => m.body.trim().length > 0);
   if (usable.length === 0) return "";
   const head = usable[0];
+  if (!head) return "";
   const tail = usable.slice(1).slice(-(THREAD_SUMMARY_MAX_LINES - 1));
   const lines = [head, ...tail].map((m) => `#${m.seq} ${m.actorId}: ${clip(m.body)}`);
   return lines.join("\n");
