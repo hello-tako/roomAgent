@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createWriteStream, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { assertCwdAllowed } from "./cwd-guard.js";
 import { createRedactingTransform, redactSecrets } from "./redact.js";
 
 /**
@@ -178,6 +179,7 @@ export interface RunAgentResult {
 }
 
 export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgentResult> {
+  assertCwdAllowed(options.cwd, options.env ?? process.env);
   mkdirSync(dirname(options.logFilePath), { recursive: true });
   const logStream = createWriteStream(options.logFilePath, { flags: "a", mode: 0o600 });
   const secrets = options.extraSecrets ?? [];
