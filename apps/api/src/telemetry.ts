@@ -162,3 +162,86 @@ export async function recordObservabilityBucket(
     // Best-effort metrics recording; ignore missing tables on test DBs without W1 migrations.
   }
 }
+
+/** V14 P7: per-turn trace id + cost record, behind KUMIRO_V14_TURN_TRACE (default "0"). */
+export function turnTraceEnabled(env: unknown): boolean {
+  return (
+    (env as { KUMIRO_V14_TURN_TRACE?: string } | null | undefined)?.KUMIRO_V14_TURN_TRACE === "1"
+  );
+}
+
+const TURN_TRACE_ID = /^trn_[0-9a-f]{32}$/;
+
+export function newTurnTraceId(): string {
+  return `trn_${crypto.randomUUID().replace(/-/g, "")}`;
+}
+
+/** Accepts a well-formed inbound turn trace id (so a turn keeps one id across hops), else mints one. */
+export function turnTraceIdFrom(header: string | undefined): string {
+  return header && TURN_TRACE_ID.test(header) ? header : newTurnTraceId();
+}
+
+export type TurnOutcome = "ok" | "error" | "capped" | "timeout" | "skipped";
+
+export type TurnTrace = {
+  traceId: string;
+  roomId: string;
+  agentId?: string;
+  turnIndex?: number;
+  durationMs: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  /** Cost reported by the caller, in micro-USD (1 USD = 1_000_000). Never estimated here. */
+  costMicros?: number;
+  outcome: TurnOutcome;
+};
+
+export type TurnTraceRecord = {
+  event: "room.turn";
+  trace_id: string;
+  room_hash: string;
+  agent_hash?: string;
+  turn_index?: number;
+  outcome: TurnOutcome;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+};
+
+function nonNegativeInt(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+
+/** Builds the redacted record: ids are hashed, numbers clamped, no content or credentials. */
+export async function buildTurnTraceRecord(turn: TurnTrace): Promise<TurnTraceRecord> {
+  const traceId = TURN_TRACE_ID.test(turn.traceId) ? turn.traceId : newTurnTraceId();
+  const record: TurnTraceRecord = {
+    event: "room.turn",
+    trace_id: traceId,
+    room_hash: (await sha256Hex(turn.roomId)).slice(0, 24),
+    outcome: turn.outcome,
+    duration_ms: nonNegativeInt(turn.durationMs),
+    input_tokens: nonNegativeInt(turn.inputTokens),
+    output_tokens: nonNegativeInt(turn.outputTokens),
+    cost_micros: nonNegativeInt(turn.costMicros),
+  };
+  if (turn.agentId) record.agent_hash = (await sha256Hex(turn.agentId)).slice(0, 24);
+  if (turn.turnIndex !== undefined) record.turn_index = nonNegativeInt(turn.turnIndex);
+  return record;
+}
+
+/** Emits one structured log line per turn when the flag is on; returns the record or null. */
+export async function recordTurnTrace(
+  env: unknown,
+  turn: TurnTrace,
+): Promise<TurnTraceRecord | null> {
+  if (!turnTraceEnabled(env)) return null;
+  try {
+    const record = await buildTurnTraceRecord(turn);
+    console.log(JSON.stringify(record));
+    return record;
+  } catch {
+    return null;
+  }
+}
