@@ -81,3 +81,19 @@ export function applyContextBudget(input: ContextBudgetInput): ContextBudgetResu
     budgetTokens: budget,
   };
 }
+
+/** Wire shape attached to a hosted-runner wake job when the budget flag is on. */
+export function buildWakeContextPayload(input: ContextBudgetInput): {
+  summary: string;
+  messages: ContextMessage[];
+  dropped_count: number;
+  budget_tokens: number;
+} {
+  const r = applyContextBudget(input);
+  return {
+    summary: r.summary,
+    messages: r.messages,
+    dropped_count: r.droppedCount,
+    budget_tokens: r.budgetTokens,
+  };
+}

@@ -54,3 +54,19 @@ describe("room-context-budget", () => {
     expect(r.messages[0]!.body.length).toBeLessThan(100000);
   });
 });
+
+import { buildWakeContextPayload as _buildWakeContextPayload } from "../../../durable-objects/room/src/room-context-budget";
+
+describe("buildWakeContextPayload", () => {
+  it("maps to snake_case wire shape and respects budget", () => {
+    const messages = Array.from({ length: 50 }, (_, i) => ({
+      seq: i + 1,
+      actorId: "a",
+      body: "x".repeat(400),
+    }));
+    const out = _buildWakeContextPayload({ messages, budgetTokens: 1000 });
+    expect(out.budget_tokens).toBe(1000);
+    expect(out.dropped_count).toBeGreaterThan(0);
+    expect(out.messages.at(-1)?.seq).toBe(50);
+  });
+});
