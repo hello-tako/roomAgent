@@ -41,3 +41,16 @@ export function negotiateProtocolVersion(
   if (common.length === 0) return { ok: false, reason: "no_common_version", supported };
   return { ok: true, version: Math.max(...common) };
 }
+
+/** Extra Agent Card fields advertising Kumiro protocol versions; empty object when the flag is off. */
+export function agentCardProtocolFields(env: unknown): {
+  kumiroProtocol?: { versions: readonly number[]; preferred: number };
+} {
+  if (!isProtocolNegotiationEnabled(env)) return {};
+  return {
+    kumiroProtocol: {
+      versions: SUPPORTED_PROTOCOL_VERSIONS,
+      preferred: Math.max(...SUPPORTED_PROTOCOL_VERSIONS),
+    },
+  };
+}
