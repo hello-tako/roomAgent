@@ -5,6 +5,11 @@ import {
   taskLeaseEnabled,
   taskLeaseTtlSeconds,
 } from "./task-claim-lease";
+import {
+  normalizeHandoffChecklist,
+  taskHandoffEnabled,
+  type HandoffChecklist,
+} from "./task-handoff-checklist";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -152,6 +157,7 @@ interface TaskEnv {
   TASK_BUDGETS?: Partial<TaskBudgets>;
   KUMIRO_V14_TASK_LEASE?: string;
   KUMIRO_V14_TASK_LEASE_TTL_S?: string;
+  KUMIRO_V14_TASK_HANDOFF?: string;
 }
 
 export interface TaskCommand {
@@ -3417,6 +3423,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         "task_dependencies",
         "task_commands",
         "ack_projection_outbox",
+        "task_handoff_checklists",
         "task_agent_messages",
       ])
         sql.exec(
@@ -4036,6 +4043,56 @@ export class TaskDO extends DurableObject<TaskEnv> {
     );
   }
 
+  async recordHandoffChecklist(input: {
+    orgId: string;
+    taskId: string;
+    employeeId: string;
+    reason?: unknown;
+    note?: unknown;
+    items?: unknown;
+  }): Promise<{ ok: true; checklist: HandoffChecklist } | { ok: false; reason: string }> {
+    if (!taskHandoffEnabled(this.env.KUMIRO_V14_TASK_HANDOFF)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    return this.withTaskLock(input.taskId, async () => {
+      const task = this.taskById(input.taskId);
+      if (!task) return { ok: false as const, reason: "NOT_FOUND" };
+      if (task.assignee_id !== input.employeeId && task.creator_id !== input.employeeId) {
+        return { ok: false as const, reason: "NOT_ASSIGNEE" };
+      }
+      const parsed = normalizeHandoffChecklist(input);
+      if (!parsed.ok) return { ok: false as const, reason: parsed.error };
+      this.ctx.storage.sql.exec(
+        "INSERT INTO task_handoff_checklists(task_id,body,author_id,updated_at) VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET body=excluded.body,author_id=excluded.author_id,updated_at=excluded.updated_at",
+        input.taskId,
+        JSON.stringify(parsed.value),
+        input.employeeId,
+        new Date().toISOString(),
+      );
+      return { ok: true as const, checklist: parsed.value };
+    });
+  }
+
+  async getHandoffChecklist(input: {
+    orgId: string;
+    taskId: string;
+  }): Promise<{ checklist: HandoffChecklist | null }> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { checklist: null };
+    if (!taskHandoffEnabled(this.env.KUMIRO_V14_TASK_HANDOFF)) return { checklist: null };
+    const row = this.ctx.storage.sql
+      .exec<{ body: string }>(
+        "SELECT body FROM task_handoff_checklists WHERE task_id=?",
+        input.taskId,
+      )
+      .toArray()[0];
+    return { checklist: row ? (JSON.parse(row.body) as HandoffChecklist) : null };
+  }
+
   async alarm(): Promise<void> {
     const now = Date.now();
     await this.notifyExpiringLeases(now);
@@ -4509,6 +4566,12 @@ export class TaskDO extends DurableObject<TaskEnv> {
       accepted INTEGER NOT NULL,
       created_at TEXT NOT NULL,
       PRIMARY KEY (employee_id, idempotency_key)
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS task_handoff_checklists (
+      task_id TEXT PRIMARY KEY,
+      body TEXT NOT NULL,
+      author_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     )`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS leases (
       id TEXT PRIMARY KEY,
