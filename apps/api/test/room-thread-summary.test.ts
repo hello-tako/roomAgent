@@ -27,8 +27,8 @@ describe("room-thread-summary", () => {
     }));
     const s = buildThreadSummary(msgs).split("\n");
     expect(s.length).toBe(THREAD_SUMMARY_MAX_LINES);
-    expect(s[0].startsWith("#1 ")).toBe(true);
-    expect(s[s.length - 1].startsWith("#30 ")).toBe(true);
+    expect(s[0]?.startsWith("#1 ")).toBe(true);
+    expect(s[s.length - 1]?.startsWith("#30 ")).toBe(true);
     expect(s.every((l) => l.length < 200)).toBe(true);
     expect(buildThreadSummary([])).toBe("");
   });
