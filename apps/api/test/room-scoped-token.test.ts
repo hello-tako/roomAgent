@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { isRoomTokensEnabled, signRoomToken, verifyRoomToken } from "../src/room-scoped-token";
+import {
+  gateRoomScopedBearer,
+  isRoomTokensEnabled,
+  signRoomToken,
+  verifyRoomToken,
+} from "../src/room-scoped-token";
 
 const claims = { room: "room_a", sub: "agent_1", scopes: ["post"], exp: 2000 };
 
@@ -20,5 +25,20 @@ describe("room scoped token", () => {
   it("rejects bad ttl", async () => {
     await expect(signRoomToken("s", { ...claims, exp: 999 }, 1000)).rejects.toThrow();
     await expect(signRoomToken("s", { ...claims, exp: 1000 + 90000 }, 1000)).rejects.toThrow();
+  });
+  it("gate hook skips unless flag+secret+prefix, else verifies", async () => {
+    const t = await signRoomToken("s", claims, 1000);
+    const on = { KUMIRO_V14_ROOM_TOKENS: "1", KUMIRO_ROOM_TOKEN_SECRET: "s" };
+    const auth = `Bearer ${t}`;
+    expect((await gateRoomScopedBearer({}, auth, { room: "room_a" }, 1500)).decision).toBe("SKIP");
+    expect(
+      (await gateRoomScopedBearer({ KUMIRO_V14_ROOM_TOKENS: "1" }, auth, { room: "room_a" }, 1500))
+        .decision,
+    ).toBe("SKIP");
+    expect(
+      (await gateRoomScopedBearer(on, "Bearer kmr_pat_x", { room: "room_a" }, 1500)).decision,
+    ).toBe("SKIP");
+    expect((await gateRoomScopedBearer(on, auth, { room: "room_a" }, 1500)).decision).toBe("ALLOW");
+    expect((await gateRoomScopedBearer(on, auth, { room: "room_b" }, 1500)).decision).toBe("DENY");
   });
 });

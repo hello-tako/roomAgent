@@ -97,3 +97,28 @@ export async function verifyRoomToken(
   if (expected.scope && !claims.scopes.includes(expected.scope)) return null;
   return claims;
 }
+
+export type RoomTokenGateResult =
+  | { decision: "SKIP" }
+  | { decision: "ALLOW"; claims: RoomTokenClaims }
+  | { decision: "DENY"; reason: "ROOM_TOKEN_INVALID" };
+
+/**
+ * Exported hook for gateway-auth (V14 F2 piece 2). Returns SKIP when the flag is off,
+ * the secret is missing, or the bearer is not a room-scoped token, so existing auth
+ * paths are untouched. Not yet called by any route.
+ */
+export async function gateRoomScopedBearer(
+  env: { KUMIRO_V14_ROOM_TOKENS?: string; KUMIRO_ROOM_TOKEN_SECRET?: string },
+  authorization: string | undefined,
+  expected: { room: string; scope?: string },
+  nowSeconds: number,
+): Promise<RoomTokenGateResult> {
+  if (!isRoomTokensEnabled(env) || !env.KUMIRO_ROOM_TOKEN_SECRET) return { decision: "SKIP" };
+  const raw = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
+  if (!raw.startsWith(PREFIX)) return { decision: "SKIP" };
+  const claims = await verifyRoomToken(env.KUMIRO_ROOM_TOKEN_SECRET, raw, expected, nowSeconds);
+  return claims
+    ? { decision: "ALLOW", claims }
+    : { decision: "DENY", reason: "ROOM_TOKEN_INVALID" };
+}
