@@ -5162,7 +5162,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         runnerChunks.some((res) => (res.results ?? []).length > 0) &&
         options?.threadId &&
         isContextBudgetEnabled(this.env.KUMIRO_V14_CONTEXT_BUDGET)
-          ? await this.buildBudgetedThreadContext(orgId, roomId, options.threadId, seq)
+          ? await this.buildBudgetedThreadContext(orgId, roomId, options.threadId)
           : null;
       for (const r of runnerChunks.flatMap((res) => res.results ?? [])) {
         jobs.push({
@@ -5964,7 +5964,6 @@ export class RoomDO extends DurableObject<RoomEnv> {
     orgId: string,
     roomId: string,
     threadId: string,
-    _seq: number,
   ): Promise<ReturnType<typeof buildWakeContextPayload> | null> {
     try {
       if (!this.env.DB) return null;
