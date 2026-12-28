@@ -245,3 +245,41 @@ export async function recordTurnTrace(
     return null;
   }
 }
+
+type D1Like = {
+  prepare(sql: string): { bind(...values: unknown[]): { run(): Promise<unknown> } };
+};
+
+/** Persists the redacted turn record to v14_turn_costs (flag-gated, best-effort, idempotent per trace id). */
+export async function persistTurnCost(
+  env: unknown,
+  turn: TurnTrace,
+  now: number = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  if (!turnTraceEnabled(env)) return false;
+  const db = (env as { DB?: D1Like } | null | undefined)?.DB;
+  if (!db) return false;
+  try {
+    const r = await buildTurnTraceRecord(turn);
+    await db
+      .prepare(
+        "INSERT OR IGNORE INTO v14_turn_costs (trace_id, room_hash, agent_hash, turn_index, outcome, duration_ms, input_tokens, output_tokens, cost_micros, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .bind(
+        r.trace_id,
+        r.room_hash,
+        r.agent_hash ?? null,
+        r.turn_index ?? null,
+        r.outcome,
+        r.duration_ms,
+        r.input_tokens,
+        r.output_tokens,
+        r.cost_micros,
+        now,
+      )
+      .run();
+    return true;
+  } catch {
+    return false;
+  }
+}
