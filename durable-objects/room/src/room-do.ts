@@ -64,6 +64,11 @@ import {
   selectThreadWakeTargets,
   threadWakeIdempotencyKey,
 } from "./room-threads";
+import {
+  buildThreadSummary,
+  isThreadSummaryEnabled,
+  threadSummaryDue,
+} from "./room-thread-summary";
 
 interface MemoryRow {
   id: string;
@@ -92,6 +97,7 @@ interface RoomEnv {
   KUMIRO_V14_TARGETED_WAKE?: string;
   KUMIRO_V14_AGENT_BREAKER?: string;
   KUMIRO_V14_BREAKER_THRESHOLD?: string;
+  KUMIRO_V14_THREAD_SUMMARY?: string;
 }
 
 type RoomActorType = "human" | "employee";
@@ -5943,6 +5949,56 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return { minSeq: row?.min_seq ?? head + 1, headSeq: head };
   }
 
+  /** V14 P2: flag-gated extractive thread summary, broadcast as thread.summary.updated (best-effort). */
+  private async maybeSummarizeThread(
+    orgId: string,
+    roomId: string,
+    threadId: string,
+    messageCount: number,
+  ): Promise<void> {
+    try {
+      this.ctx.storage.sql.exec(
+        `CREATE TABLE IF NOT EXISTS thread_summary_state (thread_id TEXT PRIMARY KEY, summarized_count INTEGER NOT NULL DEFAULT 0)`,
+      );
+      const done =
+        this.sqlAll<{ summarized_count: number }>(
+          `SELECT summarized_count FROM thread_summary_state WHERE thread_id = ?`,
+          threadId,
+        )[0]?.summarized_count ?? 0;
+      if (!threadSummaryDue(messageCount, done) || !this.env.DB) return;
+      const rows = await this.env.DB.prepare(
+        `SELECT rowid AS seq, author_id, body FROM w3_thread_messages
+          WHERE org_id = ? AND room_id = ? AND thread_id = ?
+          ORDER BY created_at ASC, rowid ASC LIMIT 500`,
+      )
+        .bind(orgId, roomId, threadId)
+        .all<{ seq: number; author_id: string; body: string }>();
+      const summary = buildThreadSummary(
+        (rows.results ?? []).map((r) => ({
+          seq: r.seq,
+          actorId: r.author_id,
+          body: redactSecrets(r.body),
+        })),
+      );
+      if (!summary) return;
+      this.ctx.storage.sql.exec(
+        `INSERT INTO thread_summary_state (thread_id, summarized_count) VALUES (?, ?)
+          ON CONFLICT(thread_id) DO UPDATE SET summarized_count = excluded.summarized_count`,
+        threadId,
+        messageCount,
+      );
+      this.broadcastRaw({
+        v: 1,
+        type: "thread.summary.updated",
+        event_id: createId("evt"),
+        ts: new Date().toISOString(),
+        data: { room_id: roomId, thread_id: threadId, message_count: messageCount, summary },
+      });
+    } catch {
+      // Summary is best-effort and must never block thread replies or wakes.
+    }
+  }
+
   async notifyThreadReply(input: {
     orgId: string;
     roomId: string;
@@ -5963,6 +6019,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const nowIso = new Date(nowMs).toISOString();
     const redactedBody = redactSecrets(input.body);
     this.broadcastRaw(buildThreadReplyBroadcast(input, createId("evt"), nowIso));
+    if (isThreadSummaryEnabled(this.env.KUMIRO_V14_THREAD_SUMMARY)) {
+      await this.maybeSummarizeThread(
+        input.orgId,
+        input.roomId,
+        input.threadId,
+        input.messageCount,
+      );
+    }
     let allowAgentWakes = true;
     let suppressed: string | undefined;
     this.ctx.storage.transactionSync(() => {
