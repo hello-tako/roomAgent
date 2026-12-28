@@ -8,6 +8,11 @@ import {
   readJsonObj,
   recordPushDeadLetter,
 } from "./push-queue";
+import {
+  buildInboundEnvelope,
+  evaluateInboundPolicy,
+  isUnifiedAdaptersEnabled,
+} from "./events/inbound-envelope";
 import { externalApproval } from "./room-approvals";
 import { saveParticipantMode } from "./sse-stream";
 import { isV7GatewayEnabled } from "./v7-flag";
@@ -505,6 +510,24 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
 
     const parsed = parseInboundMessage(platform, b.external_channel_id, j);
     if (parsed.ignore) return c.json({ ok: true, ignored: true });
+
+    // V14 C4: shared inbound policy (flag KUMIRO_V14_UNIFIED_ADAPTERS, default off).
+    // A rejected event is acknowledged as ignored so the platform does not retry it.
+    if (isUnifiedAdaptersEnabled(c.env)) {
+      const decision = evaluateInboundPolicy(
+        buildInboundEnvelope({
+          source: "webhook",
+          orgId: b.org_id,
+          roomId: b.room_id,
+          actorType: "bridge",
+          actorId: b.id,
+          kind: "message",
+          text: parsed.text,
+          clientEventId: parsed.externalId,
+        }),
+      );
+      if (!decision.ok) return c.json({ ok: true, ignored: true, reason: decision.code });
+    }
 
     const claim = await c.env.DB.prepare(SQL.claimInbound)
       .bind(b.org_id, b.id, platform, parsed.externalId, new Date().toISOString())
