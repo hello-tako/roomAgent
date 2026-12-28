@@ -54,3 +54,17 @@ export function agentCardProtocolFields(env: unknown): {
     },
   };
 }
+
+/**
+ * Request gate for the `x-kumiro-protocol` header. Returns an error descriptor only when the flag is on,
+ * the client offered versions, and none is supported; otherwise null (no header = server highest).
+ */
+export function protocolHeaderRejection(
+  env: unknown,
+  headerValue: string | null | undefined,
+): { supported: readonly number[] } | null {
+  if (!isProtocolNegotiationEnabled(env)) return null;
+  if (!headerValue) return null;
+  const result = negotiateProtocolVersion(headerValue);
+  return result.ok ? null : { supported: result.supported };
+}
