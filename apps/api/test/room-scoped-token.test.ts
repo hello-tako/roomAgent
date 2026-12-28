@@ -27,8 +27,9 @@ describe("room scoped token", () => {
     await expect(signRoomToken("s", { ...claims, exp: 1000 + 90000 }, 1000)).rejects.toThrow();
   });
   it("gate hook skips unless flag+secret+prefix, else verifies", async () => {
-    const t = await signRoomToken("s", claims, 1000);
-    const on = { KUMIRO_V14_ROOM_TOKENS: "1", KUMIRO_ROOM_TOKEN_SECRET: "s" };
+    const fixture = "placeholder-fixture-secret";
+    const t = await signRoomToken(fixture, claims, 1000);
+    const on = { KUMIRO_V14_ROOM_TOKENS: "1", KUMIRO_ROOM_TOKEN_SECRET: fixture };
     const auth = `Bearer ${t}`;
     expect((await gateRoomScopedBearer({}, auth, { room: "room_a" }, 1500)).decision).toBe("SKIP");
     expect(
