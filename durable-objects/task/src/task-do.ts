@@ -1,4 +1,10 @@
 import { RECOVERY, recoverStalled } from "@ai-company/policy";
+import {
+  LEASED_TASK_STATES,
+  leaseRecoveryChange,
+  taskLeaseEnabled,
+  taskLeaseTtlSeconds,
+} from "./task-claim-lease";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -144,6 +150,8 @@ interface TaskEnv {
   DOMAIN_EVENTS: Queue<DomainEvent>;
   TEST_MIGRATIONS?: unknown;
   TASK_BUDGETS?: Partial<TaskBudgets>;
+  KUMIRO_V14_TASK_LEASE?: string;
+  KUMIRO_V14_TASK_LEASE_TTL_S?: string;
 }
 
 export interface TaskCommand {
@@ -392,7 +400,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
       return { changed: (await this.expireDueLeases(input.now, input.id)) > 0 };
     return this.withTaskLock(input.id, async () => {
       const task = this.taskById(input.id);
-      if (!task?.assignee_id || !["WORKING", "ACKNOWLEDGED"].includes(task.state)) {
+      const leaseOn = taskLeaseEnabled(this.env.KUMIRO_V14_TASK_LEASE);
+      if (
+        !task?.assignee_id ||
+        !(leaseOn
+          ? LEASED_TASK_STATES.has(task.state as TaskState)
+          : ["WORKING", "ACKNOWLEDGED"].includes(task.state))
+      ) {
         if (task) {
           const d1Row = await this.env.DB.prepare(
             "SELECT state, version FROM tasks WHERE org_id = ? AND id = ?",
@@ -412,13 +426,24 @@ export class TaskDO extends DurableObject<TaskEnv> {
         employeeId: task.assignee_id,
       });
       if (activity.reason !== "ALLOWED") return { changed: false };
-      const change = recoverStalled(
-        task.state,
-        task.handoff_count,
-        Date.parse(task.updated_at),
-        activity.lastActivity,
-        input.now,
-      );
+      const change = leaseOn
+        ? leaseRecoveryChange(
+            {
+              state: task.state as TaskState,
+              assigneeId: task.assignee_id,
+              handoffCount: task.handoff_count,
+              lastActivityMs: Math.max(Date.parse(task.updated_at), activity.lastActivity ?? 0),
+            },
+            input.now,
+            taskLeaseTtlSeconds(this.env.KUMIRO_V14_TASK_LEASE_TTL_S),
+          )
+        : recoverStalled(
+            task.state,
+            task.handoff_count,
+            Date.parse(task.updated_at),
+            activity.lastActivity,
+            input.now,
+          );
       const fresh = this.taskById(input.id);
       if (!change || fresh?.version !== task.version || fresh.assignee_id !== task.assignee_id)
         return { changed: false };

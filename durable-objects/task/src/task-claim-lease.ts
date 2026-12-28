@@ -80,3 +80,24 @@ export function nextLeaseCheckAt(
   }
   return next;
 }
+
+export interface LeaseRecoveryChange {
+  state: "QUEUED" | "BLOCKED";
+  reason: "CLAIM_LEASE_EXPIRED" | "CLAIM_LEASE_EXHAUSTED";
+  /** New handoff_count to persist (never above maxReassign). */
+  count: number;
+}
+
+/** What the TaskDO writes when a lease sweep acts on a task; null when nothing should change. */
+export function leaseRecoveryChange(
+  task: LeasedTaskView,
+  nowMs: number,
+  ttlS: number = TASK_LEASE_DEFAULT_TTL_S,
+  maxReassign: number = MAX_HANDOFFS,
+): LeaseRecoveryChange | null {
+  const d = decideTaskLease(task, nowMs, ttlS, maxReassign);
+  const count = Math.min(maxReassign, task.handoffCount + 1);
+  if (d.action === "requeue") return { state: "QUEUED", reason: d.reason, count };
+  if (d.action === "block") return { state: "BLOCKED", reason: d.reason, count };
+  return null;
+}

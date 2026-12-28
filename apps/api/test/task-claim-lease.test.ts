@@ -4,6 +4,7 @@ import {
   TASK_LEASE_MAX_TTL_S,
   TASK_LEASE_MIN_TTL_S,
   decideTaskLease,
+  leaseRecoveryChange,
   nextLeaseCheckAt,
   taskLeaseEnabled,
   taskLeaseTtlSeconds,
@@ -90,5 +91,21 @@ describe("task claim lease (KUMIRO_V14_TASK_LEASE)", () => {
         600,
       ),
     ).toBe(2_000_000 + 600_000);
+  });
+
+  it("recovery change requeues, then blocks at the reassign ceiling, never above it", () => {
+    const t = { ...base, lastActivityMs: 0 };
+    expect(leaseRecoveryChange(t, 100_000, 600)).toBeNull();
+    expect(leaseRecoveryChange({ ...t, handoffCount: 2 }, 700_000, 600)).toEqual({
+      state: "QUEUED",
+      reason: "CLAIM_LEASE_EXPIRED",
+      count: 3,
+    });
+    expect(leaseRecoveryChange({ ...t, handoffCount: 7 }, 700_000, 600)).toEqual({
+      state: "BLOCKED",
+      reason: "CLAIM_LEASE_EXHAUSTED",
+      count: 8,
+    });
+    expect(leaseRecoveryChange({ ...t, state: "QUEUED" }, 700_000, 600)).toBeNull();
   });
 });
