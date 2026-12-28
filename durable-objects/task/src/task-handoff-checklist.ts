@@ -44,12 +44,14 @@ export function isTaskBlockedReason(value: unknown): value is TaskBlockedReason 
 }
 
 function clean(text: string, max: number): string {
-  return text
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, max);
+  return (
+    text
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u001f\u007f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, max)
+  );
 }
 
 /** Validate raw input. A checklist needs a reason and at least one non-empty item or a note. */
