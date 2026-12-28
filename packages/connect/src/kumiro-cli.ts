@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
 import process from "node:process";
+import { ADAPTER_PROFILES, isAdapterEnabled, listAdapters } from "./adapter-profiles.ts";
+import { existsSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { checkPathAllowed, isPathAllowlistEnabled } from "./path-allowlist.ts";
 import { runCli as runConnectCli, type CliIo } from "./cli.ts";
 import {
@@ -25,7 +28,7 @@ import {
 export const KUMIRO_UNIFIED_CLI_FLAG = "KUMIRO_V14_UNIFIED_CLI";
 export const KUMIRO_CLI_VERSION = "0.1.0";
 
-export type KumiroCommand = "connect" | "bridge" | "wake" | "pair" | "path-check";
+export type KumiroCommand = "connect" | "bridge" | "wake" | "pair" | "path-check" | "adapters";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -41,6 +44,7 @@ Unified Kumiro local CLI (experimental, set ${KUMIRO_UNIFIED_CLI_FLAG}=1).
 Commands:
   connect [install|init|doctor] ...  Configure Kumiro MCP for coding agents (same as kumiro-connect)
   install | init | doctor | status   Shortcuts for "kumiro connect <command>"
+  adapters [--json]                  List agent CLI adapters and whether each is on PATH (needs KUMIRO_V14_ADAPTERS=1)
   pair --url <api-base> [--room <id>]  Pair this machine via device flow (saves tokens, mode 0600)
   path-check <path> --root <dir>...  Check a path against allowed roots (needs KUMIRO_V14_PATH_ALLOWLIST=1)
   bridge ...                         Run the room bridge (same as kumiro-bridge)
@@ -55,6 +59,7 @@ export interface KumiroCliDeps {
   runConnect?: (argv: string[], io: CliIo) => Promise<number>;
   spawnBin?: (bin: string, argv: string[]) => Promise<number>;
   pair?: PairDeps;
+  commandExists?: (command: string) => boolean;
   saveTokens?: (path: string, tokens: PairTokens) => Promise<void>;
 }
 
@@ -80,6 +85,7 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (first === "bridge") return { command: "bridge", argv: rest };
   if (first === "wake") return { command: "wake", argv: rest };
   if (first === "pair") return { command: "pair", argv: rest };
+  if (first === "adapters") return { command: "adapters", argv: rest };
   if (first === "path-check") return { command: "path-check", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
 }
@@ -135,6 +141,8 @@ export async function runKumiroCli(
       return runPair(route.argv, env, io, deps);
     case "path-check":
       return runPathCheck(route.argv, env, io);
+    case "adapters":
+      return runAdapters(route.argv, env, io, deps.commandExists ?? defaultCommandExists(env));
     case "bridge":
     case "wake":
       return (deps.spawnBin ?? defaultSpawnBin)(KUMIRO_DELEGATE_BINS[route.command], route.argv);
@@ -212,4 +220,36 @@ function runPathCheck(
   }
   io.stderr(`denied: ${res.reason}`);
   return 1;
+}
+
+function defaultCommandExists(env: Record<string, string | undefined>): (c: string) => boolean {
+  return (command) => {
+    const dirs = (env.PATH ?? "").split(delimiter).filter(Boolean);
+    const exts = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
+    return dirs.some((d) => exts.some((x) => existsSync(join(d, command + x))));
+  };
+}
+
+function runAdapters(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+  commandExists: (command: string) => boolean,
+): number {
+  if (!isAdapterEnabled(env)) {
+    io.stderr("kumiro adapters: off. Set KUMIRO_V14_ADAPTERS=1 to enable.");
+    return 2;
+  }
+  const rows = listAdapters().map((id) => {
+    const p = ADAPTER_PROFILES[id];
+    return { id, command: p.command, installed: commandExists(p.command) };
+  });
+  if (argv.includes("--json")) {
+    io.stdout(JSON.stringify(rows));
+    return 0;
+  }
+  for (const r of rows) {
+    io.stdout(`${r.id}\t${r.command}\t${r.installed ? "found" : "missing"}`);
+  }
+  return 0;
 }
