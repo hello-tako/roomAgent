@@ -52,6 +52,12 @@ import {
   presenceDecayDueAt,
   type Presence,
 } from "./room-presence";
+import {
+  buildThreadReplyBroadcast,
+  buildThreadWakePushData,
+  selectThreadWakeTargets,
+  threadWakeIdempotencyKey,
+} from "./room-threads";
 
 interface MemoryRow {
   id: string;
@@ -5876,20 +5882,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const redactedBody = redactSecrets(input.body);
-    this.broadcastRaw({
-      v: 1,
-      type: "thread.reply.created",
-      event_id: createId("evt"),
-      ts: nowIso,
-      data: {
-        room_id: input.roomId,
-        thread_id: input.threadId,
-        parent_seq: input.parentSeq,
-        root_event_seq: input.parentSeq,
-        message: input.message,
-        message_count: input.messageCount,
-      },
-    });
+    this.broadcastRaw(buildThreadReplyBroadcast(input, createId("evt"), nowIso));
     let allowAgentWakes = true;
     let suppressed: string | undefined;
     this.ctx.storage.transactionSync(() => {
@@ -5927,7 +5920,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         actorType: input.actorType,
         actorId: input.actorId,
         body: redactedBody,
-        idempotencyKey: `thr_${input.messageId.slice(-24)}`,
+        idempotencyKey: threadWakeIdempotencyKey(input.messageId),
       },
       redactedBody,
       { enforceMentionLimit: true },
@@ -5935,9 +5928,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!audience || audience.mentionsJson === null || audience.targets.length === 0) {
       return { ok: true, woken: [] };
     }
-    const wakeTargets = audience.targets
-      .filter((id) => !(input.actorType === "employee" && id === input.actorId))
-      .slice(0, 10);
+    const wakeTargets = selectThreadWakeTargets(audience.targets, input.actorType, input.actorId);
     if (wakeTargets.length === 0) {
       return { ok: true, woken: [] };
     }
@@ -5969,17 +5960,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
           orgId: input.orgId,
           employeeId,
           type: "room.message",
-          data: {
-            room_id: input.roomId,
-            room_seq: refSeq,
-            thread_id: input.threadId,
-            message_id: input.messageId,
-            event_type: "thread.reply.created",
-            actor_type: input.actorType,
-            actor_id: input.actorId,
-            body: redactedBody.slice(0, 1800),
-            at: nowIso,
-          },
+          data: buildThreadWakePushData({
+            roomId: input.roomId,
+            refSeq,
+            threadId: input.threadId,
+            messageId: input.messageId,
+            actorType: input.actorType,
+            actorId: input.actorId,
+            body: redactedBody,
+            nowIso,
+          }),
         }),
       ),
     );
