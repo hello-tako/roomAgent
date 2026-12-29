@@ -64,4 +64,36 @@ describe("TaskDO budget wiring (KUMIRO_V14_TASK_BUDGET)", () => {
       await stub.recordTaskBudget({ orgId: "org_other", taskId: id, employeeId: emp.id }),
     ).toEqual({ ok: false, reason: "TENANT_BOUNDARY" });
   });
+
+  it("auto-blocks on exceeded only with KUMIRO_V14_TASK_BUDGET_AUTOBLOCK=1", async () => {
+    for (const autoblock of ["0", "1"]) {
+      const { orgId, emp, id } = await setup();
+      const stub = taskStub(orgId);
+      await runInDurableObject(stub, async (instance) => {
+        const holder = instance as unknown as { env: Record<string, unknown> };
+        holder.env = {
+          ...holder.env,
+          KUMIRO_V14_TASK_BUDGET: "1",
+          KUMIRO_V14_TASK_BUDGET_AUTOBLOCK: autoblock,
+        };
+      });
+      await stub.recordTaskBudget({
+        orgId,
+        taskId: id,
+        employeeId: emp.id,
+        budget: { maxTurns: 1 },
+        usageDelta: { turns: 1 },
+      });
+      const state = await runInDurableObject(stub, async (instance) => {
+        const row = (
+          instance as unknown as {
+            taskById(i: string): { state: string; pause_reason: string | null } | null;
+          }
+        ).taskById(id);
+        return row ? `${row.state}:${row.pause_reason}` : null;
+      });
+      if (autoblock === "1") expect(state).toBe("BLOCKED:TASK_BUDGET_EXCEEDED");
+      else expect(state).not.toContain("BLOCKED");
+    }
+  });
 });

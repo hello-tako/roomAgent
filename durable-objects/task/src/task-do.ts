@@ -184,6 +184,7 @@ interface TaskEnv {
   KUMIRO_V14_TASK_LEASE_TTL_S?: string;
   KUMIRO_V14_TASK_HANDOFF?: string;
   KUMIRO_V14_TASK_BUDGET?: string;
+  KUMIRO_V14_TASK_BUDGET_AUTOBLOCK?: string;
   KUMIRO_V14_TASK_REVIEW?: string;
   KUMIRO_V14_TASK_REVIEW_REQUIRED?: string;
   KUMIRO_V14_PATH_LEASES?: string;
@@ -4243,7 +4244,15 @@ export class TaskDO extends DurableObject<TaskEnv> {
         JSON.stringify(usage),
         new Date().toISOString(),
       );
-      return { ok: true as const, budget, usage, decision: decideTaskBudget(budget, usage) };
+      const decision = decideTaskBudget(budget, usage);
+      if (
+        decision.status === "exceeded" &&
+        this.env.KUMIRO_V14_TASK_BUDGET_AUTOBLOCK === "1" &&
+        !["COMPLETED", "CANCELLED", "FAILED", "BLOCKED", "PAUSED"].includes(task.state)
+      ) {
+        await this.setGraphState(bound.orgId, task, "BLOCKED", "TASK_BUDGET_EXCEEDED");
+      }
+      return { ok: true as const, budget, usage, decision };
     });
   }
 
