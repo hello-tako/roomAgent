@@ -1,5 +1,5 @@
 // V14 E5: pure launch profiles for local agent CLIs. No process spawning here.
-export type AdapterId = "claude-code" | "codex" | "gemini-cli";
+export type AdapterId = "claude-code" | "codex" | "gemini-cli" | "aider" | "cursor-agent";
 
 export interface AdapterProfile {
   id: AdapterId;
@@ -28,6 +28,18 @@ export const ADAPTER_PROFILES: Readonly<Record<AdapterId, AdapterProfile>> = {
     command: "gemini",
     baseArgs: ["-p"],
     envPassthrough: ["GEMINI_API_KEY"],
+  },
+  aider: {
+    id: "aider",
+    command: "aider",
+    baseArgs: ["--yes", "--message"],
+    envPassthrough: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+  },
+  "cursor-agent": {
+    id: "cursor-agent",
+    command: "cursor-agent",
+    baseArgs: ["-p"],
+    envPassthrough: ["CURSOR_API_KEY"],
   },
 };
 

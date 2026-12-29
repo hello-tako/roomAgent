@@ -37,7 +37,13 @@ describe("V14 E7 kumiro adapters", () => {
     const { io, out } = capture();
     await runKumiroCli(["adapters", "--json"], { env: ON, io, commandExists: () => true });
     const rows = JSON.parse(out[0]!);
-    expect(rows.map((r: { id: string }) => r.id)).toEqual(["claude-code", "codex", "gemini-cli"]);
+    expect(rows.map((r: { id: string }) => r.id)).toEqual([
+      "claude-code",
+      "codex",
+      "gemini-cli",
+      "aider",
+      "cursor-agent",
+    ]);
     expect(rows.every((r: { installed: boolean }) => r.installed)).toBe(true);
   });
 });
