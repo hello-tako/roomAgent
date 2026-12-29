@@ -17,6 +17,7 @@ export type GitHubTaskSink = (room: string, draft: GitHubDraft) => Promise<void>
 export interface GitHubTaskFlags {
   KUMIRO_V14_GITHUB_APP?: string;
   KUMIRO_V14_GITHUB_TASKS?: string;
+  DB?: unknown;
 }
 
 let registeredSink: GitHubTaskSink | null = null;
