@@ -57,3 +57,27 @@ export function decideRetry(
   if (made >= max) return { action: "block", reason: "attempts_exhausted" };
   return { action: "retry", attempt: made + 1, delayMs: retryDelayMs(made, policy ?? {}) };
 }
+
+export interface FailRetryChange {
+  state: "QUEUED" | "BLOCKED";
+  reason: "RETRY" | "RETRY_EXHAUSTED";
+  count: number;
+}
+
+/**
+ * What an assignee's `fail` command becomes when retry is on. `handoffCount` doubles as the
+ * attempt counter (attempts made so far = handoffCount + 1, counting the one that just failed).
+ * Returns null when the fail should apply unchanged (cancelled).
+ */
+export function retryFailChange(
+  handoffCount: number,
+  policy: RetryPolicy | null = null,
+  kind: FailureKind = "agent_error",
+): FailRetryChange | null {
+  const made = Math.max(0, Math.floor(handoffCount)) + 1;
+  const d = decideRetry(kind, made, policy);
+  if (d.action === "stop") return null;
+  const count = Math.max(0, Math.floor(handoffCount)) + 1;
+  if (d.action === "retry") return { state: "QUEUED", reason: "RETRY", count };
+  return { state: "BLOCKED", reason: "RETRY_EXHAUSTED", count };
+}

@@ -5,6 +5,7 @@ import {
   taskLeaseEnabled,
   taskLeaseTtlSeconds,
 } from "./task-claim-lease";
+import { retryFailChange, taskRetryEnabled } from "./task-retry-policy";
 import {
   normalizeHandoffChecklist,
   taskHandoffEnabled,
@@ -181,6 +182,7 @@ interface TaskEnv {
   TEST_MIGRATIONS?: unknown;
   TASK_BUDGETS?: Partial<TaskBudgets>;
   KUMIRO_V14_TASK_LEASE?: string;
+  KUMIRO_V14_TASK_RETRY?: string;
   KUMIRO_V14_TASK_LEASE_TTL_S?: string;
   KUMIRO_V14_TASK_HANDOFF?: string;
   KUMIRO_V14_TASK_BUDGET?: string;
@@ -2947,17 +2949,30 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (command.command === "deliver") {
       return this.deliver(command, current, next);
     }
+    const retryChange =
+      command.command === "fail" && taskRetryEnabled(this.env.KUMIRO_V14_TASK_RETRY)
+        ? retryFailChange(current.handoff_count)
+        : null;
     const result =
       command.command === "assign"
         ? await this.assign(command, current)
-        : await this.transition(command, current, {
-            state: next,
-            assigneeId: current.assignee_id,
-            handoffCount: current.handoff_count,
-            humanReviewRequired: command.command === "resume" ? 0 : current.human_review_required,
-            pauseReason: command.command === "resume" ? null : current.pause_reason,
-            reason: "ALLOWED",
-          });
+        : retryChange
+          ? await this.transition(command, current, {
+              state: retryChange.state,
+              assigneeId: null,
+              handoffCount: retryChange.count,
+              humanReviewRequired: current.human_review_required,
+              pauseReason: retryChange.reason,
+              reason: "ALLOWED",
+            })
+          : await this.transition(command, current, {
+              state: next,
+              assigneeId: current.assignee_id,
+              handoffCount: current.handoff_count,
+              humanReviewRequired: command.command === "resume" ? 0 : current.human_review_required,
+              pauseReason: command.command === "resume" ? null : current.pause_reason,
+              reason: "ALLOWED",
+            });
     if (result.decision === "ALLOW" && !result.duplicate) {
       await this.publishStaged(command);
       if (command.command === "ack" && result.state === "ACKNOWLEDGED") {
@@ -3008,14 +3023,20 @@ export class TaskDO extends DurableObject<TaskEnv> {
           reason: "REASSIGNED",
         });
       }
-      if (current.assignee_id && (result.state === "FAILED" || result.state === "COMPLETED")) {
+      if (retryChange) {
+        await this.releaseAllActiveTaskLeases(command.orgId, current.id);
+      }
+      if (
+        current.assignee_id &&
+        (result.state === "FAILED" || result.state === "COMPLETED" || retryChange)
+      ) {
         await this.env.AGENT.getByName(
           `agent:${command.orgId}:${current.assignee_id}`,
         ).recordOutcome({
           orgId: command.orgId,
           employeeId: current.assignee_id,
           eventKey: `task:${current.id}:${current.version + 1}`,
-          outcome: result.state === "FAILED" ? "failure" : "success",
+          outcome: result.state === "COMPLETED" ? "success" : "failure",
         });
       }
       const streamTarget = command.command === "assign" ? command.assigneeId : current.assignee_id;
