@@ -1,5 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { areRoomLimitsValid } from "./room-config";
+import {
+  InflightWakeRegistry,
+  humanInterruptEnabled,
+  isStopCommand,
+  parseInterruptScope,
+} from "./room-interrupt";
 import { LEAD_ROLE_CODES, pickUnmentionedWakeTargets, targetedWakeEnabled } from "./room-wake";
 import * as Y from "yjs";
 import type { AgentDO } from "@ai-company/agent";
@@ -99,6 +105,8 @@ interface RoomEnv {
   KUMIRO_V14_AGENT_BREAKER?: string;
   KUMIRO_V14_BREAKER_THRESHOLD?: string;
   KUMIRO_V14_THREAD_SUMMARY?: string;
+  KUMIRO_V14_HUMAN_INTERRUPT?: string;
+  KUMIRO_V14_INTERRUPT_SCOPE?: string;
   KUMIRO_V14_CONTEXT_BUDGET?: string;
   KUMIRO_V14_CONTEXT_BUDGET_TOKENS?: string;
 }
@@ -504,6 +512,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private readonly waiters = new Set<() => void>();
   private readonly waitersById = new Map<string, () => void>();
   private readonly cancelledWaiters = new Map<string, number>();
+  private readonly inflightWakes = new InflightWakeRegistry();
   private readonly waiterCountByActor = new Map<string, number>();
   private readonly activityRateWindows = new Map<string, number[]>();
   private readonly typingLastBroadcastMs = new Map<string, number>();
@@ -5015,6 +5024,39 @@ export class RoomDO extends DurableObject<RoomEnv> {
     await this.refreshAuthAlarm();
   }
 
+  /** V14 P2 (flag KUMIRO_V14_HUMAN_INTERRUPT): a human message cancels tracked in-flight wakes; then record new ones. Observability only until a consumer honors it. */
+  private trackHumanInterrupt(
+    actorType: EventActorType,
+    targets: readonly string[],
+    body: string,
+    threadId: string | null,
+  ): void {
+    if (!humanInterruptEnabled(this.env.KUMIRO_V14_HUMAN_INTERRUPT)) return;
+    try {
+      const now = Date.now();
+      if (actorType === "human") {
+        const cancelled = this.inflightWakes.cancel(
+          { senderKind: "human", threadId, stop: isStopCommand(body) },
+          parseInterruptScope(this.env.KUMIRO_V14_INTERRUPT_SCOPE),
+          now,
+        );
+        if (cancelled.length > 0) {
+          console.info(JSON.stringify({ event: "room.wake_interrupted", count: cancelled.length }));
+        }
+      }
+      for (const agentId of targets) {
+        this.inflightWakes.record({
+          agentId,
+          threadId,
+          chainDepth: actorType === "human" ? 0 : 1,
+          startedAtMs: now,
+        });
+      }
+    } catch {
+      // best-effort
+    }
+  }
+
   private async enqueueAgentWakes(
     orgId: string,
     roomId: string,
@@ -5037,6 +5079,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       mcpEventData?: RoomData;
     },
   ): Promise<void> {
+    this.trackHumanInterrupt(actorType, targets, body, options?.threadId ?? null);
     const v7Enabled = this.env.V7_GATEWAY_ENABLED === "1" || this.env.V7_GATEWAY_ENABLED === "true";
     const mcpEventsEnabled =
       v7Enabled ||

@@ -48,3 +48,40 @@ export function selectWakesToCancel(
   }
   return [...ids].sort();
 }
+
+/** In-memory registry of recently enqueued wakes (best-effort; lost on DO eviction). */
+export class InflightWakeRegistry {
+  private readonly wakes = new Map<string, InflightWake>();
+
+  constructor(
+    private readonly ttlMs = 120_000,
+    private readonly maxSize = 256,
+  ) {}
+
+  record(wake: InflightWake): void {
+    this.prune(wake.startedAtMs);
+    this.wakes.delete(wake.agentId);
+    if (this.wakes.size >= this.maxSize) {
+      this.wakes.delete(this.wakes.keys().next().value!);
+    }
+    this.wakes.set(wake.agentId, wake);
+  }
+
+  prune(nowMs: number): void {
+    for (const [id, w] of this.wakes) {
+      if (w.startedAtMs + this.ttlMs <= nowMs) this.wakes.delete(id);
+    }
+  }
+
+  /** Select, remove and return the agent ids a message cancels. */
+  cancel(msg: InterruptMessage, scope: InterruptScope, nowMs: number): string[] {
+    this.prune(nowMs);
+    const ids = selectWakesToCancel(msg, [...this.wakes.values()], scope);
+    for (const id of ids) this.wakes.delete(id);
+    return ids;
+  }
+
+  get size(): number {
+    return this.wakes.size;
+  }
+}
