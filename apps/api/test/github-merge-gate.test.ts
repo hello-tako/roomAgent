@@ -13,7 +13,7 @@ const base: MergeGateInput = {
   approvals: 0,
   changesRequested: false,
 };
-const why = (p: Partial<MergeGateInput>, e = on) => {
+const why = (p: Partial<MergeGateInput>, e: { KUMIRO_V14_GITHUB_APP?: string } = on) => {
   const d = evaluateMergeGate(e, { ...base, ...p });
   return d.allow ? "ok" : d.reason;
 };
