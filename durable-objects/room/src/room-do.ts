@@ -23,6 +23,15 @@ import {
   MIN_WAIT_TIMEOUT_MS,
   resolveHistoryCutoff,
 } from "./room-limits";
+import {
+  DELIVERY_RANK,
+  MODE_PRIORITY,
+  asDeliveryMode,
+  type DeliveryMode,
+  type DeliveryStatus,
+} from "./room-delivery";
+
+export type { DeliveryMode, DeliveryStatus };
 import * as Y from "yjs";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -238,9 +247,6 @@ export interface RoomPresenceCommand extends ActorCommand {
   state: "online" | "idle" | "away" | "offline" | "overloaded";
 }
 
-export type DeliveryStatus = "delivered" | "seen" | "working" | "done" | "failed";
-export type DeliveryMode = "push" | "stream" | "bridge" | "hosted_runner" | "manual";
-
 export interface RoomDeliveryRecord {
   seq: number;
   eventId: string;
@@ -339,25 +345,6 @@ interface AppliedEvent {
   envelope: RoomEnvelope;
 }
 
-const DELIVERY_RANK: Record<DeliveryStatus, number> = {
-  delivered: 0,
-  seen: 1,
-  working: 2,
-  done: 3,
-  failed: 3,
-};
-const VALID_DELIVERY_MODES = new Set<DeliveryMode>([
-  "push",
-  "stream",
-  "bridge",
-  "hosted_runner",
-  "manual",
-]);
-const asDeliveryMode = (raw: unknown): DeliveryMode =>
-  typeof raw === "string" && VALID_DELIVERY_MODES.has(raw as DeliveryMode)
-    ? (raw as DeliveryMode)
-    : "stream";
-
 interface SocketAttachment {
   authenticated: boolean;
   authDeadlineAt: number;
@@ -415,14 +402,6 @@ export interface RoomSnapshot {
 const WS_AUTH_TIMEOUT_MS = 10_000;
 const TYPING_THROTTLE_MS = 800;
 const TYPING_TTL_MS = 5_000;
-
-const MODE_PRIORITY: Record<DeliveryMode, number> = {
-  hosted_runner: 0,
-  push: 1,
-  bridge: 2,
-  stream: 3,
-  manual: 99,
-};
 
 const TASK_PERMISSION = {
   "task.available": "task.create",
