@@ -109,6 +109,20 @@ import {
   type HumanSocketAttachment,
   type SocketAttachment,
 } from "./room-socket";
+import {
+  WS_AUTH_TIMEOUT_MS,
+  TYPING_THROTTLE_MS,
+  TYPING_TTL_MS,
+  TASK_PERMISSION,
+  clientTaskCommand,
+  deny,
+  allow,
+  parseData,
+  alreadyMember,
+  tenantMismatch,
+} from "./room-helpers";
+import { isMcpWakeEventType } from "./room-helpers";
+export { isMcpWakeEventType };
 import { buildWakeContextPayload, isContextBudgetEnabled } from "./room-context-budget";
 
 interface MemoryRow {
@@ -147,14 +161,6 @@ interface RoomEnv {
 
 type RoomActorType = "human" | "employee";
 type EventActorType = RoomActorType | "system" | "external_chat";
-
-// System events that have a first-class MCP wake contract. Keep this allowlist
-// tight so internal timeline notes never become unsolicited agent executions.
-const MCP_WAKE_EVENT_TYPES = new Set(["task.created", "review.requested", "lease.expiring"]);
-
-export function isMcpWakeEventType(type: string): boolean {
-  return MCP_WAKE_EVENT_TYPES.has(type);
-}
 
 export interface RoomExternalBridgeMessageCommand {
   orgId: string;
@@ -389,36 +395,6 @@ export interface RoomSnapshot {
     canonicalVersion: number;
     updatedAt: string;
   }>;
-}
-
-const WS_AUTH_TIMEOUT_MS = 10_000;
-const TYPING_THROTTLE_MS = 800;
-const TYPING_TTL_MS = 5_000;
-
-const TASK_PERMISSION = {
-  "task.available": "task.create",
-  "task.updated": "task.assign",
-} as const;
-
-function clientTaskCommand(type: string): TaskCommandName | null {
-  if (type === "task.ack") {
-    return "ack";
-  }
-  if (type === "task.start") {
-    return "start";
-  }
-  if (type === "task.submit") {
-    return "submit";
-  }
-  return null;
-}
-
-function deny(reason: string, seq: number): RoomDecision {
-  return { decision: "DENY", reason, seq };
-}
-
-function allow(seq: number): RoomDecision {
-  return { decision: "ALLOW", reason: "ALLOWED", seq };
 }
 
 // The caller owns the V7 gate. No event body, address or bearer capability in jobs.
@@ -6702,35 +6678,4 @@ function emptyRoomSnapshot(reason: string, headSeq: number): RoomSnapshot {
     tasks: [],
     artifacts: [],
   };
-}
-
-function parseData(body: string): RoomData {
-  const value: unknown = JSON.parse(body);
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-  const data: RoomData = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (
-      typeof item === "string" ||
-      typeof item === "number" ||
-      typeof item === "boolean" ||
-      item === null
-    ) {
-      data[key] = item;
-    } else if (key === "options" && Array.isArray(item)) {
-      (data as Record<string, unknown>)[key] = item;
-    }
-  }
-  return data;
-}
-
-function alreadyMember(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.includes("room_memberships.org_id");
-}
-
-function tenantMismatch(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.includes("TENANT_MISMATCH");
 }
