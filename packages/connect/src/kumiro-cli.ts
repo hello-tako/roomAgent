@@ -3,6 +3,13 @@ import process from "node:process";
 import { ADAPTER_PROFILES, isAdapterEnabled, listAdapters } from "./adapter-profiles.ts";
 import { existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import {
+  defaultFileMode,
+  doctorExitCode,
+  formatDoctor,
+  isDoctorEnabled,
+  runDoctorChecks,
+} from "./doctor.ts";
 import { checkPathAllowed, isPathAllowlistEnabled } from "./path-allowlist.ts";
 import { runCli as runConnectCli, type CliIo } from "./cli.ts";
 import {
@@ -134,6 +141,14 @@ export async function runKumiroCli(
       io.stdout(KUMIRO_CLI_VERSION);
       return 0;
     case "connect":
+      if (route.argv[0] === "doctor" && isDoctorEnabled(env)) {
+        return runDoctor(
+          route.argv.slice(1),
+          env,
+          io,
+          deps.commandExists ?? defaultCommandExists(env),
+        );
+      }
       return deps.runConnect
         ? deps.runConnect(route.argv, io)
         : runConnectCli(route.argv, { io, env: env as NodeJS.ProcessEnv });
@@ -252,4 +267,23 @@ function runAdapters(
     io.stdout(`${r.id}\t${r.command}\t${r.installed ? "found" : "missing"}`);
   }
   return 0;
+}
+
+function runDoctor(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+  commandExists: (command: string) => boolean,
+): number {
+  const checks = runDoctorChecks({
+    env,
+    nodeVersion: process.version,
+    platform: process.platform,
+    credentialsPath: flagValue(argv, "--out") ?? defaultCredentialsPath(env),
+    fileMode: defaultFileMode,
+    commandExists,
+  });
+  if (argv.includes("--json")) io.stdout(JSON.stringify(checks));
+  else for (const l of formatDoctor(checks)) io.stdout(l);
+  return doctorExitCode(checks);
 }
