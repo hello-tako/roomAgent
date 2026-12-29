@@ -37,6 +37,13 @@ import {
   type PathLeaseMode,
 } from "./path-leases";
 import {
+  agentMatchEnabled,
+  rankAgents,
+  type AgentCardLite,
+  type AgentMatch,
+  type TaskRequirements,
+} from "./task-agent-match";
+import {
   readyNodes,
   taskDagEnabled,
   unreachableNodes,
@@ -198,6 +205,7 @@ interface TaskEnv {
   KUMIRO_V14_TASK_REVIEW?: string;
   KUMIRO_V14_TASK_REVIEW_REQUIRED?: string;
   KUMIRO_V14_TASK_DAG?: string;
+  KUMIRO_V14_AGENT_MATCH?: string;
   KUMIRO_V14_PATH_LEASES?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
@@ -4418,6 +4426,34 @@ export class TaskDO extends DurableObject<TaskEnv> {
     const bound = this.bound();
     if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
     return { ok: true, ...this.dagView() };
+  }
+
+  /** Stateless ranking of caller-supplied Agent Cards for this task. Never assigns. */
+  async rankAgentCandidates(input: {
+    orgId: string;
+    cards: unknown;
+    requirements?: unknown;
+  }): Promise<{ ok: true; ranking: AgentMatch[] } | { ok: false; reason: string }> {
+    if (!agentMatchEnabled(this.env.KUMIRO_V14_AGENT_MATCH)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    if (!Array.isArray(input.cards) || input.cards.length > 200) {
+      return { ok: false, reason: "INVALID_CARDS" };
+    }
+    const cards: AgentCardLite[] = [];
+    for (const c of input.cards as Array<Record<string, unknown>>) {
+      if (!c || typeof c.agentId !== "string" || !c.agentId) {
+        return { ok: false, reason: "INVALID_CARDS" };
+      }
+      cards.push(c as unknown as AgentCardLite);
+    }
+    const req =
+      input.requirements && typeof input.requirements === "object"
+        ? (input.requirements as TaskRequirements)
+        : {};
+    return { ok: true, ranking: rankAgents(cards, req) };
   }
 
   private loadPathLeases(nowMs: number): PathLease[] {
