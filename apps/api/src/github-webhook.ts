@@ -1,4 +1,5 @@
 import { bumped, digest, limitedBody, recordHealth } from "./platform-control";
+import { dispatchGitHubMeshEvent, type GitHubMeshFlags } from "./github-mesh-dispatch";
 import type { Context, Hono } from "hono";
 import type { RoomDO } from "@ai-company/room";
 import type { GitHubAppEnvironment } from "./github-client";
@@ -138,6 +139,7 @@ async function handleGitHubWebhook(
 
   try {
     const handled = await processGitHubWebhook(c, eventName, payload, githubClientFactory);
+    await dispatchGitHubMeshEvent(c.env as unknown as GitHubMeshFlags, eventName, payload);
     return c.json({ ok: true, handled }, 202);
   } catch {
     // Allow GitHub's retry to reprocess work that did not complete.
