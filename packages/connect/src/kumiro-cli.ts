@@ -1,6 +1,11 @@
 import { spawn } from "node:child_process";
 import process from "node:process";
-import { ADAPTER_PROFILES, isAdapterEnabled, listAdapters } from "./adapter-profiles.ts";
+import {
+  ADAPTER_PROFILES,
+  buildLaunchSpec,
+  isAdapterEnabled,
+  listAdapters,
+} from "./adapter-profiles.ts";
 import { existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import {
@@ -35,7 +40,8 @@ import {
 export const KUMIRO_UNIFIED_CLI_FLAG = "KUMIRO_V14_UNIFIED_CLI";
 export const KUMIRO_CLI_VERSION = "0.1.0";
 
-export type KumiroCommand = "connect" | "bridge" | "wake" | "pair" | "path-check" | "adapters";
+export type KumiroCommand =
+  "connect" | "bridge" | "wake" | "pair" | "path-check" | "adapters" | "sandbox";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -53,6 +59,7 @@ Commands:
   install | init | doctor | status   Shortcuts for "kumiro connect <command>"
   adapters [--json]                  List agent CLI adapters and whether each is on PATH (needs KUMIRO_V14_ADAPTERS=1)
   pair --url <api-base> [--room <id>]  Pair this machine via device flow (saves tokens, mode 0600)
+  sandbox <adapter> --prompt <text> --root <dir>... [--cwd <dir>] [--run]  Launch an adapter inside allowed roots (dry-run by default; needs KUMIRO_V14_SANDBOX_CMD=1)
   path-check <path> --root <dir>...  Check a path against allowed roots (needs KUMIRO_V14_PATH_ALLOWLIST=1)
   bridge ...                         Run the room bridge (same as kumiro-bridge)
   wake start|status|join ...         Run the wake daemon (same as kumiro-wake)
@@ -68,6 +75,11 @@ export interface KumiroCliDeps {
   pair?: PairDeps;
   commandExists?: (command: string) => boolean;
   saveTokens?: (path: string, tokens: PairTokens) => Promise<void>;
+  spawnCmd?: (
+    command: string,
+    args: string[],
+    opts: { cwd: string; env: Record<string, string> },
+  ) => Promise<number>;
 }
 
 export interface KumiroRoute {
@@ -93,6 +105,7 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (first === "wake") return { command: "wake", argv: rest };
   if (first === "pair") return { command: "pair", argv: rest };
   if (first === "adapters") return { command: "adapters", argv: rest };
+  if (first === "sandbox") return { command: "sandbox", argv: rest };
   if (first === "path-check") return { command: "path-check", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
 }
@@ -156,6 +169,8 @@ export async function runKumiroCli(
       return runPair(route.argv, env, io, deps);
     case "path-check":
       return runPathCheck(route.argv, env, io);
+    case "sandbox":
+      return runSandbox(route.argv, env, io, deps.spawnCmd ?? defaultSpawnCmd);
     case "adapters":
       return runAdapters(route.argv, env, io, deps.commandExists ?? defaultCommandExists(env));
     case "bridge":
@@ -286,4 +301,69 @@ function runDoctor(
   if (argv.includes("--json")) io.stdout(JSON.stringify(checks));
   else for (const l of formatDoctor(checks)) io.stdout(l);
   return doctorExitCode(checks);
+}
+
+export const KUMIRO_SANDBOX_CMD_FLAG = "KUMIRO_V14_SANDBOX_CMD";
+
+export function defaultSpawnCmd(
+  command: string,
+  args: string[],
+  opts: { cwd: string; env: Record<string, string> },
+): Promise<number> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: "inherit", shell: false, ...opts });
+    child.on("error", () => resolve(127));
+    child.on("exit", (code) => resolve(typeof code === "number" ? code : 1));
+  });
+}
+
+async function runSandbox(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+  spawnCmd: NonNullable<KumiroCliDeps["spawnCmd"]>,
+): Promise<number> {
+  if (env[KUMIRO_SANDBOX_CMD_FLAG] !== "1") {
+    io.stderr(`kumiro sandbox: off. Set ${KUMIRO_SANDBOX_CMD_FLAG}=1 to enable.`);
+    return 2;
+  }
+  const roots: string[] = [];
+  let adapter: string | undefined;
+  let prompt: string | undefined;
+  let cwd: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--root") {
+      const r = argv[++i];
+      if (r) roots.push(r);
+    } else if (a === "--prompt") prompt = argv[++i];
+    else if (a === "--cwd") cwd = argv[++i];
+    else if (a !== "--run" && a !== undefined && adapter === undefined) adapter = a;
+  }
+  if (!adapter || prompt === undefined || roots.length === 0) {
+    io.stderr("kumiro sandbox: pass <adapter>, --prompt <text> and at least one --root <dir>.");
+    return 1;
+  }
+  const workDir = cwd ?? roots[0]!;
+  const guard = checkPathAllowed(workDir, roots, process.cwd());
+  if (!guard.ok) {
+    io.stderr(`denied: ${guard.reason}`);
+    return 1;
+  }
+  let spec;
+  try {
+    spec = buildLaunchSpec(adapter, prompt, {}, env);
+  } catch (e) {
+    io.stderr(`kumiro sandbox: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
+  }
+  if (!argv.includes("--run")) {
+    io.stdout(`dry-run: ${spec.command} ${spec.args.map((a) => JSON.stringify(a)).join(" ")}`);
+    io.stdout(`cwd: ${guard.resolved}`);
+    io.stdout(`env: ${Object.keys(spec.env).sort().join(",") || "(none)"}`);
+    return 0;
+  }
+  const childEnv: Record<string, string> = { ...spec.env };
+  for (const k of ["PATH", "HOME"]) if (env[k]) childEnv[k] = env[k]!;
+  return spawnCmd(spec.command, spec.args, { cwd: guard.resolved ?? workDir, env: childEnv });
 }
