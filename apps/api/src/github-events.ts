@@ -3,6 +3,7 @@ import { normalizeRepoFullName } from "./github-room-bind";
 
 export type GitHubMeshEvent =
   | { kind: "issue_opened"; repo: string; number: number; title: string }
+  | { kind: "issue_labeled"; repo: string; number: number; title: string; label: string }
   | {
       kind: "pr_opened" | "pr_updated" | "pr_merged";
       repo: string;
@@ -25,6 +26,19 @@ export function parseGitHubEvent(event: string, payload: unknown): GitHubMeshEve
     const { number, title } = payload.issue;
     if (typeof number !== "number" || typeof title !== "string") return null;
     return { kind: "issue_opened", repo, number, title: title.slice(0, 300) };
+  }
+  if (event === "issues" && action === "labeled" && isObj(payload.issue)) {
+    const { number, title } = payload.issue;
+    const lbl = isObj(payload.label) ? payload.label.name : undefined;
+    if (typeof number !== "number" || typeof title !== "string") return null;
+    if (typeof lbl !== "string" || lbl.length === 0) return null;
+    return {
+      kind: "issue_labeled",
+      repo,
+      number,
+      title: title.slice(0, 300),
+      label: lbl.slice(0, 100),
+    };
   }
   if (event === "pull_request" && isObj(payload.pull_request)) {
     const pr = payload.pull_request;

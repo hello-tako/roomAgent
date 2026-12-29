@@ -26,7 +26,7 @@ export function planGitHubActions(
   const rooms = roomsForRepo(bindings, event.repo);
   const out: GitHubMeshAction[] = [];
   for (const room of rooms) {
-    if (event.kind === "issue_opened") {
+    if (event.kind === "issue_opened" || event.kind === "issue_labeled") {
       out.push({
         type: "create_task",
         room,
