@@ -1,0 +1,55 @@
+// V14 C10 piece 1: pure planner mapping a normalised GitHub event to room actions. Flag KUMIRO_V14_GITHUB_APP.
+import type { GitHubMeshEvent } from "./github-events";
+import { roomsForRepo, type RoomRepoBinding } from "./github-room-bind";
+
+export type GitHubMeshAction =
+  | { type: "create_task"; room: string; title: string; externalRef: string }
+  | { type: "link_artifact"; room: string; externalRef: string; headSha: string; merged: boolean }
+  | {
+      type: "wake_room";
+      room: string;
+      reason: "check_completed";
+      headSha: string;
+      conclusion: string;
+    };
+
+/** Stable reference used to dedupe repeated webhook deliveries (e.g. "octo/repo#3"). */
+export function externalRefFor(repo: string, number: number): string {
+  return `${repo}#${number}`;
+}
+
+/** Plan actions for every room bound to the event's repo; unbound repos yield no actions. */
+export function planGitHubActions(
+  event: GitHubMeshEvent,
+  bindings: RoomRepoBinding[],
+): GitHubMeshAction[] {
+  const rooms = roomsForRepo(bindings, event.repo);
+  const out: GitHubMeshAction[] = [];
+  for (const room of rooms) {
+    if (event.kind === "issue_opened") {
+      out.push({
+        type: "create_task",
+        room,
+        title: event.title,
+        externalRef: externalRefFor(event.repo, event.number),
+      });
+    } else if (event.kind === "check_completed") {
+      out.push({
+        type: "wake_room",
+        room,
+        reason: "check_completed",
+        headSha: event.headSha,
+        conclusion: event.conclusion,
+      });
+    } else {
+      out.push({
+        type: "link_artifact",
+        room,
+        externalRef: externalRefFor(event.repo, event.number),
+        headSha: event.headSha,
+        merged: event.kind === "pr_merged",
+      });
+    }
+  }
+  return out;
+}
