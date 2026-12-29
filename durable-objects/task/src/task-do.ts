@@ -36,6 +36,14 @@ import {
   type PathLeaseConflict,
   type PathLeaseMode,
 } from "./path-leases";
+import {
+  readyNodes,
+  taskDagEnabled,
+  unreachableNodes,
+  validateDag,
+  type DagNode,
+  type DagStatus,
+} from "./task-dag";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -189,6 +197,7 @@ interface TaskEnv {
   KUMIRO_V14_TASK_BUDGET_AUTOBLOCK?: string;
   KUMIRO_V14_TASK_REVIEW?: string;
   KUMIRO_V14_TASK_REVIEW_REQUIRED?: string;
+  KUMIRO_V14_TASK_DAG?: string;
   KUMIRO_V14_PATH_LEASES?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
@@ -4298,6 +4307,119 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return { budget, usage, decision: decideTaskBudget(budget, usage) };
   }
 
+  private loadDag(): { nodes: DagNode[]; status: Record<string, DagStatus> } {
+    const rows = this.ctx.storage.sql
+      .exec<{ node_id: string; depends_on: string; status: string }>(
+        "SELECT node_id,depends_on,status FROM task_dag_nodes ORDER BY position",
+      )
+      .toArray();
+    const status: Record<string, DagStatus> = {};
+    const nodes = rows.map((r) => {
+      status[r.node_id] = r.status as DagStatus;
+      return { id: r.node_id, dependsOn: JSON.parse(r.depends_on) as string[] };
+    });
+    return { nodes, status };
+  }
+
+  private dagView(): { ready: string[]; unreachable: string[]; status: Record<string, DagStatus> } {
+    const { nodes, status } = this.loadDag();
+    return {
+      ready: readyNodes(nodes, status),
+      unreachable: unreachableNodes(nodes, status),
+      status,
+    };
+  }
+
+  async setDagPlan(input: {
+    orgId: string;
+    employeeId: string;
+    nodes: unknown;
+  }): Promise<
+    { ok: true; order: string[]; ready: string[] } | { ok: false; reason: string; detail?: string }
+  > {
+    if (!taskDagEnabled(this.env.KUMIRO_V14_TASK_DAG)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    const raw = Array.isArray(input.nodes) ? (input.nodes as unknown[]) : [];
+    const nodes: DagNode[] = [];
+    for (const n of raw) {
+      const o = n as { id?: unknown; dependsOn?: unknown };
+      if (
+        !o ||
+        typeof o.id !== "string" ||
+        !/^[A-Za-z0-9_.-]{1,64}$/.test(o.id) ||
+        (o.dependsOn !== undefined &&
+          (!Array.isArray(o.dependsOn) || o.dependsOn.some((d) => typeof d !== "string")))
+      ) {
+        return { ok: false, reason: "INVALID_NODES" };
+      }
+      nodes.push({ id: o.id, dependsOn: (o.dependsOn as string[] | undefined) ?? [] });
+    }
+    const v = validateDag(nodes);
+    if (!v.ok) return { ok: false, reason: v.error.toUpperCase(), detail: v.detail };
+    this.ctx.storage.sql.exec("DELETE FROM task_dag_nodes");
+    nodes.forEach((n, i) =>
+      this.ctx.storage.sql.exec(
+        "INSERT INTO task_dag_nodes(node_id,depends_on,status,position) VALUES(?,?,?,?)",
+        n.id,
+        JSON.stringify([...new Set(n.dependsOn ?? [])]),
+        "pending",
+        i,
+      ),
+    );
+    return { ok: true, order: v.order, ready: this.dagView().ready };
+  }
+
+  async setDagNodeStatus(input: {
+    orgId: string;
+    employeeId: string;
+    nodeId: string;
+    status: unknown;
+  }): Promise<
+    { ok: true; ready: string[]; unreachable: string[] } | { ok: false; reason: string }
+  > {
+    if (!taskDagEnabled(this.env.KUMIRO_V14_TASK_DAG)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    const allowed = ["pending", "running", "done", "failed", "blocked"];
+    if (typeof input.status !== "string" || !allowed.includes(input.status)) {
+      return { ok: false, reason: "INVALID_STATUS" };
+    }
+    const exists = this.ctx.storage.sql
+      .exec("SELECT 1 AS x FROM task_dag_nodes WHERE node_id=?", input.nodeId)
+      .toArray()[0];
+    if (!exists) return { ok: false, reason: "NOT_FOUND" };
+    this.ctx.storage.sql.exec(
+      "UPDATE task_dag_nodes SET status=? WHERE node_id=?",
+      input.status,
+      input.nodeId,
+    );
+    const v = this.dagView();
+    return { ok: true, ready: v.ready, unreachable: v.unreachable };
+  }
+
+  async getDagView(input: {
+    orgId: string;
+  }): Promise<
+    | { ok: true; ready: string[]; unreachable: string[]; status: Record<string, DagStatus> }
+    | { ok: false; reason: string }
+  > {
+    if (!taskDagEnabled(this.env.KUMIRO_V14_TASK_DAG)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    return { ok: true, ...this.dagView() };
+  }
+
   private loadPathLeases(nowMs: number): PathLease[] {
     this.ctx.storage.sql.exec("DELETE FROM task_path_leases WHERE expires_at_ms <= ?", nowMs);
     return this.ctx.storage.sql
@@ -4884,6 +5006,12 @@ export class TaskDO extends DurableObject<TaskEnv> {
       accepted INTEGER NOT NULL,
       created_at TEXT NOT NULL,
       PRIMARY KEY (employee_id, idempotency_key)
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS task_dag_nodes (
+      node_id TEXT PRIMARY KEY,
+      depends_on TEXT NOT NULL,
+      status TEXT NOT NULL,
+      position INTEGER NOT NULL
     )`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS task_path_leases (
       id TEXT PRIMARY KEY,
