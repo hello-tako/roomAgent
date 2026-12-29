@@ -7,6 +7,12 @@ import {
   parseInterruptScope,
 } from "./room-interrupt";
 import { LEAD_ROLE_CODES, pickUnmentionedWakeTargets, targetedWakeEnabled } from "./room-wake";
+import {
+  parseTypingFrame,
+  w3Base64ToUint8,
+  w3IsSurrogateSplit,
+  w3Uint8ToBase64,
+} from "./room-codec";
 import * as Y from "yjs";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -400,34 +406,6 @@ const WS_AUTH_TIMEOUT_MS = 10_000;
 const TYPING_THROTTLE_MS = 800;
 const TYPING_TTL_MS = 5_000;
 
-function parseTypingFrame(raw: string): { isTyping: boolean } | null | undefined {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const record = value as Record<string, unknown>;
-  if (record.type !== "typing") {
-    return undefined;
-  }
-  if (record.v !== undefined && record.v !== 1) {
-    return null;
-  }
-  if (typeof record.is_typing === "boolean") {
-    return { isTyping: record.is_typing };
-  }
-  if (record.data && typeof record.data === "object" && !Array.isArray(record.data)) {
-    const data = record.data as Record<string, unknown>;
-    if (typeof data.is_typing === "boolean") {
-      return { isTyping: data.is_typing };
-    }
-  }
-  return null;
-}
 const MAX_WAITERS = 50;
 const MAX_WAITERS_PER_ACTOR = 4;
 const CANCELLED_WAITER_TTL_MS = 60_000;
@@ -6756,30 +6734,6 @@ export class RoomDO extends DurableObject<RoomEnv> {
       return { ok: true };
     });
   }
-}
-
-function w3IsSurrogateSplit(text: string, pos: number): boolean {
-  if (pos <= 0 || pos >= text.length) return false;
-  const prev = text.charCodeAt(pos - 1);
-  const curr = text.charCodeAt(pos);
-  return prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff;
-}
-
-function w3Uint8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 8192) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  }
-  return btoa(binary);
-}
-
-function w3Base64ToUint8(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
 }
 
 function emptyRoomSnapshot(reason: string, headSeq: number): RoomSnapshot {
