@@ -1,0 +1,10 @@
+{
+  "action": "closed",
+  "number": 8,
+  "pull_request": {
+    "number": 8,
+    "merged": true,
+    "head": { "sha": "cccccccccccccccccccccccccccccccccccccccc" }
+  },
+  "repository": { "full_name": "octo/repo" }
+}

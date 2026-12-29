@@ -17,7 +17,10 @@ export function isGitHubWakeEnabled(env: { KUMIRO_V14_GITHUB_WAKE?: string }): b
 
 /** Returns a wake request for events agents should react to, or null. */
 export function githubEventToWake(ev: GitHubMeshEvent): GitHubWake | null {
-  const short = (ev.kind === "issue_opened" ? "" : ev.headSha).slice(0, 7);
+  const short = (ev.kind === "issue_opened" || ev.kind === "issue_labeled" ? "" : ev.headSha).slice(
+    0,
+    7,
+  );
   switch (ev.kind) {
     case "check_completed":
       if (FAIL.has(ev.conclusion)) {

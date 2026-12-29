@@ -1,0 +1,5 @@
+{
+  "action": "opened",
+  "issue": { "number": 7, "title": "Add dark mode" },
+  "repository": { "full_name": "Octo/Repo" }
+}
