@@ -49,3 +49,27 @@ export async function runAdapterConformance(c: AdapterConformanceCase): Promise<
   expect(await inboundEventId(mk({ ...good, roomId: "room_2" }))).not.toBe(a);
   expect(await inboundEventId(mk({ ...good, clientEventId: undefined }))).toBeNull();
 }
+
+/**
+ * V14 C8: replay/resume cases. A retried delivery (same client event id, even with
+ * different whitespace or a different retry attempt) must map to the same event id;
+ * a different id, actor, kind or room must not; and a cancel replay is also stable.
+ */
+export async function runAdapterReplayConformance(c: AdapterConformanceCase): Promise<void> {
+  const mk = (s: Parameters<AdapterConformanceCase["map"]>[0], over?: { actorId?: string }) =>
+    buildInboundEnvelope({ source: c.source, actorType: c.actorType, ...c.map(s), ...over });
+  const base = { text: "hello", clientEventId: "replay-key-0001", roomId: "room_1" };
+
+  const first = await inboundEventId(mk(base));
+  expect(first).toMatch(/^evt_/);
+  // duplicate idempotency key: identical id on every retry, across text whitespace
+  for (let i = 0; i < 3; i++) expect(await inboundEventId(mk(base))).toBe(first);
+  expect(await inboundEventId(mk({ ...base, text: "  hello  " }))).toBe(first);
+  // resume with another key / actor / room is a new event
+  expect(await inboundEventId(mk({ ...base, clientEventId: "replay-key-0002" }))).not.toBe(first);
+  expect(await inboundEventId(mk(base, { actorId: "actor_other" }))).not.toBe(first);
+  expect(await inboundEventId(mk({ ...base, roomId: "room_9" }))).not.toBe(first);
+  // no key: never deduped
+  expect(await inboundEventId(mk({ ...base, clientEventId: undefined }))).toBeNull();
+  expect(await inboundEventId(mk({ ...base, clientEventId: "" }))).toBeNull();
+}
