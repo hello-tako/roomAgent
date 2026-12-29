@@ -64,3 +64,24 @@ it("room scope or stop cancels everything, deduped and sorted", () => {
   ).toEqual(["a", "b", "c", "d"]);
   expect(selectWakesToCancel({ senderKind: "human", threadId: "t1" }, [], "room")).toEqual([]);
 });
+
+import { InflightWakeRegistry } from "../../../durable-objects/room/src/room-interrupt";
+
+it("registry cancels same-thread wakes for a human message and removes them", () => {
+  const r = new InflightWakeRegistry(1000, 4);
+  r.record({ agentId: "a", threadId: "t1", chainDepth: 0, startedAtMs: 0 });
+  r.record({ agentId: "b", threadId: "t2", chainDepth: 0, startedAtMs: 0 });
+  expect(r.cancel({ senderKind: "human", threadId: "t1" }, "thread", 10)).toEqual(["a"]);
+  expect(r.size).toBe(1);
+  expect(r.cancel({ senderKind: "agent", threadId: "t2" }, "room", 10)).toEqual([]);
+});
+
+it("registry prunes expired and bounds size", () => {
+  const r = new InflightWakeRegistry(1000, 2);
+  r.record({ agentId: "a", threadId: null, chainDepth: 0, startedAtMs: 0 });
+  r.record({ agentId: "b", threadId: null, chainDepth: 0, startedAtMs: 1 });
+  r.record({ agentId: "c", threadId: null, chainDepth: 0, startedAtMs: 2 });
+  expect(r.size).toBe(2);
+  expect(r.cancel({ senderKind: "human", threadId: null }, "room", 5000)).toEqual([]);
+  expect(r.size).toBe(0);
+});
