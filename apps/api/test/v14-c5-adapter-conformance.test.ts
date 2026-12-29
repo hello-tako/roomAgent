@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { buildInboundEnvelope, inboundEventId } from "../src/events/inbound-envelope";
-import { runAdapterConformance, type AdapterConformanceCase } from "./v14-c5-adapter-conformance";
+import {
+  runAdapterConformance,
+  runAdapterReplayConformance,
+  type AdapterConformanceCase,
+} from "./v14-c5-adapter-conformance";
 
 const mapper: AdapterConformanceCase["map"] = (s) => ({
   orgId: "org_1",
@@ -36,4 +40,12 @@ describe("V14 C5 adapter conformance", () => {
     const ids = await Promise.all([mk("a2a"), mk("acp"), mk("webhook")]);
     expect(new Set(ids).size).toBe(3);
   });
+
+  it.each([
+    ["a2a", "employee"],
+    ["acp", "employee"],
+    ["webhook", "bridge"],
+  ] as const)("%s replay/resume conforms", (source, actorType) =>
+    runAdapterReplayConformance({ source, actorType, map: mapper }),
+  );
 });
