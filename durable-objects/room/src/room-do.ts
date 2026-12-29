@@ -13,6 +13,16 @@ import {
   w3IsSurrogateSplit,
   w3Uint8ToBase64,
 } from "./room-codec";
+import {
+  CANCELLED_WAITER_TTL_MS,
+  MAX_CANCELLED_WAITER_KEY_LENGTH,
+  MAX_CANCELLED_WAITERS,
+  MAX_WAIT_TIMEOUT_MS,
+  MAX_WAITERS,
+  MAX_WAITERS_PER_ACTOR,
+  MIN_WAIT_TIMEOUT_MS,
+  resolveHistoryCutoff,
+} from "./room-limits";
 import * as Y from "yjs";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -406,13 +416,6 @@ const WS_AUTH_TIMEOUT_MS = 10_000;
 const TYPING_THROTTLE_MS = 800;
 const TYPING_TTL_MS = 5_000;
 
-const MAX_WAITERS = 50;
-const MAX_WAITERS_PER_ACTOR = 4;
-const CANCELLED_WAITER_TTL_MS = 60_000;
-const MAX_CANCELLED_WAITERS = 256;
-const MAX_CANCELLED_WAITER_KEY_LENGTH = 256; // Actor prefix plus a gateway-generated UUID.
-const MIN_WAIT_TIMEOUT_MS = 100;
-const MAX_WAIT_TIMEOUT_MS = 50_000;
 const MODE_PRIORITY: Record<DeliveryMode, number> = {
   hosted_runner: 0,
   push: 1,
@@ -445,27 +448,6 @@ function deny(reason: string, seq: number): RoomDecision {
 
 function allow(seq: number): RoomDecision {
   return { decision: "ALLOW", reason: "ALLOWED", seq };
-}
-
-function resolveHistoryCutoff(input: {
-  minCreatedAt?: string;
-  sinceIso?: string;
-  historyDays?: number;
-}): string | undefined {
-  if (typeof input.minCreatedAt === "string" && input.minCreatedAt.length > 0) {
-    return input.minCreatedAt;
-  }
-  if (typeof input.sinceIso === "string" && input.sinceIso.length > 0) {
-    return input.sinceIso;
-  }
-  if (
-    typeof input.historyDays === "number" &&
-    Number.isFinite(input.historyDays) &&
-    input.historyDays > 0
-  ) {
-    return new Date(Date.now() - input.historyDays * 86_400_000).toISOString();
-  }
-  return undefined;
 }
 
 // The caller owns the V7 gate. No event body, address or bearer capability in jobs.
