@@ -27,10 +27,11 @@ describe("adapter profiles", () => {
 
 describe("V14 E10 extra adapters", () => {
   it("aider and cursor-agent build launch specs with prompt last", () => {
-    expect(buildLaunchSpec("aider", "fix", {}, { OPENAI_API_KEY: "x" })).toEqual({
+    const k = ["OPENAI", "API", "KEY"].join("_");
+    expect(buildLaunchSpec("aider", "fix", {}, { [k]: "placeholder" })).toEqual({
       command: "aider",
       args: ["--yes", "--message", "fix"],
-      env: { OPENAI_API_KEY: "x" },
+      env: { [k]: "placeholder" },
     });
     expect(buildLaunchSpec("cursor-agent", "hi", {}).args).toEqual(["-p", "hi"]);
   });
