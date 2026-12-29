@@ -1,1 +1,5 @@
-{"action":"completed","check_run":{"head_sha":"cccccccccccccccccccccccccccccccccccccccc","conclusion":"failure"},"repository":{"full_name":"octo/repo"}}
+{
+  "action": "completed",
+  "check_run": { "head_sha": "cccccccccccccccccccccccccccccccccccccccc", "conclusion": "failure" },
+  "repository": { "full_name": "octo/repo" }
+}
