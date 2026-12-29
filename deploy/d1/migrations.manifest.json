@@ -544,6 +544,10 @@
     {
       "name": "0136_v14_audit_chain.sql",
       "sha256": "60bd1ba7745b870d173467d66bd8d2dedd61437774e2fbaabdd0333ec78ebfff"
+    },
+    {
+      "name": "0137_v14_github_room_bindings.sql",
+      "sha256": "60984b6821b006e39e2fc9668caacd36e45362acdfe6f3985043ecd1652638f7"
     }
   ]
 }
