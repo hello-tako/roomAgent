@@ -18,6 +18,12 @@ export type GitHubMeshAction =
       reason: "review_submitted";
       externalRef: string;
       state: string;
+    }
+  | {
+      type: "wake_room";
+      room: string;
+      reason: "comment_added";
+      externalRef: string;
     };
 
 /** Stable reference used to dedupe repeated webhook deliveries (e.g. "octo/repo#3"). */
@@ -55,6 +61,13 @@ export function planGitHubActions(
         reason: "review_submitted",
         externalRef: externalRefFor(event.repo, event.number),
         state: event.state,
+      });
+    } else if (event.kind === "comment_added") {
+      out.push({
+        type: "wake_room",
+        room,
+        reason: "comment_added",
+        externalRef: externalRefFor(event.repo, event.number),
       });
     } else {
       out.push({
