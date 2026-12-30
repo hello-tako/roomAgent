@@ -51,6 +51,7 @@ import {
   type DagNode,
   type DagStatus,
 } from "./task-dag";
+import { criticalPath, dagProgress, type DagProgress } from "./task-dag-progress";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -4426,6 +4427,21 @@ export class TaskDO extends DurableObject<TaskEnv> {
     const bound = this.bound();
     if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
     return { ok: true, ...this.dagView() };
+  }
+
+  /** Read-only plan progress + critical path (flag KUMIRO_V14_TASK_DAG). */
+  async getDagProgress(input: {
+    orgId: string;
+  }): Promise<
+    { ok: true; progress: DagProgress; criticalPath: string[] } | { ok: false; reason: string }
+  > {
+    if (!taskDagEnabled(this.env.KUMIRO_V14_TASK_DAG)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    const { nodes, status } = this.loadDag();
+    return { ok: true, progress: dagProgress(nodes, status), criticalPath: criticalPath(nodes) };
   }
 
   /** Stateless ranking of caller-supplied Agent Cards for this task. Never assigns. */
