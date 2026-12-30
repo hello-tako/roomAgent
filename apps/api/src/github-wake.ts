@@ -3,7 +3,7 @@ import type { GitHubMeshEvent } from "./github-events";
 
 export interface GitHubWake {
   reason:
-    "ci_failed" | "ci_passed" | "pr_updated" | "pr_merged" | "review_submitted" | "comment_added";
+    "ci_failed" | "ci_passed" | "pr_updated" | "pr_merged" | "review_submitted" | "comment_added" | "issue_closed";
   repo: string;
   headSha: string;
   /** Short plain-text line safe to post as a system message. */
@@ -65,6 +65,13 @@ export function githubEventToWake(ev: GitHubMeshEvent): GitHubWake | null {
         repo: ev.repo,
         headSha: "",
         text: `New comment on ${ev.onPullRequest ? "PR" : "issue"} #${ev.number}`,
+      };
+    case "issue_closed":
+      return {
+        reason: "issue_closed",
+        repo: ev.repo,
+        headSha: "",
+        text: `Issue #${ev.number} closed`,
       };
     default:
       return null;
