@@ -13,7 +13,8 @@ export type GitHubMeshEvent =
   | { kind: "check_completed"; repo: string; headSha: string; conclusion: string }
   | { kind: "review_submitted"; repo: string; number: number; state: string }
   | { kind: "comment_added"; repo: string; number: number; onPullRequest: boolean }
-  | { kind: "issue_closed" | "issue_reopened"; repo: string; number: number };
+  | { kind: "issue_closed"; repo: string; number: number }
+  | { kind: "issue_reopened"; repo: string; number: number };
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
