@@ -1,5 +1,6 @@
 // V14 E5: pure launch profiles for local agent CLIs. No process spawning here.
-export type AdapterId = "claude-code" | "codex" | "gemini-cli" | "aider" | "cursor-agent";
+export type AdapterId =
+  "claude-code" | "codex" | "gemini-cli" | "aider" | "cursor-agent" | "ollama";
 
 export interface AdapterProfile {
   id: AdapterId;
@@ -40,6 +41,13 @@ export const ADAPTER_PROFILES: Readonly<Record<AdapterId, AdapterProfile>> = {
     command: "cursor-agent",
     baseArgs: ["-p"],
     envPassthrough: ["CURSOR_API_KEY"],
+  },
+  // Local LLM via ollama (default model llama3.2; no API key needed).
+  ollama: {
+    id: "ollama",
+    command: "ollama",
+    baseArgs: ["run", "llama3.2"],
+    envPassthrough: ["OLLAMA_HOST"],
   },
 };
 

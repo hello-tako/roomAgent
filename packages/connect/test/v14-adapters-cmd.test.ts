@@ -43,6 +43,7 @@ describe("V14 E7 kumiro adapters", () => {
       "gemini-cli",
       "aider",
       "cursor-agent",
+      "ollama",
     ]);
     expect(rows.every((r: { installed: boolean }) => r.installed)).toBe(true);
   });

@@ -7,7 +7,14 @@ describe("adapter profiles", () => {
     expect(isAdapterEnabled({ KUMIRO_V14_ADAPTERS: "1" })).toBe(true);
   });
   it("lists three adapters", () => {
-    expect(listAdapters()).toEqual(["claude-code", "codex", "gemini-cli", "aider", "cursor-agent"]);
+    expect(listAdapters()).toEqual([
+      "claude-code",
+      "codex",
+      "gemini-cli",
+      "aider",
+      "cursor-agent",
+      "ollama",
+    ]);
   });
   it("builds spec and forwards only allowed env", () => {
     const name = ["OPENAI", "API", "KEY"].join("_");
@@ -34,5 +41,17 @@ describe("V14 E10 extra adapters", () => {
       env: { [k]: "placeholder" },
     });
     expect(buildLaunchSpec("cursor-agent", "hi", {}).args).toEqual(["-p", "hi"]);
+  });
+});
+
+describe("V14 E11 ollama adapter", () => {
+  it("builds a launch spec with prompt last and forwards OLLAMA_HOST only", () => {
+    expect(
+      buildLaunchSpec("ollama", "hi", {}, { OLLAMA_HOST: "127.0.0.1:11434", OTHER: "x" }),
+    ).toEqual({
+      command: "ollama",
+      args: ["run", "llama3.2", "hi"],
+      env: { OLLAMA_HOST: "127.0.0.1:11434" },
+    });
   });
 });
