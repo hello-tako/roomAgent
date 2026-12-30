@@ -11,7 +11,8 @@ export type GitHubMeshEvent =
       headSha: string;
     }
   | { kind: "check_completed"; repo: string; headSha: string; conclusion: string }
-  | { kind: "review_submitted"; repo: string; number: number; state: string };
+  | { kind: "review_submitted"; repo: string; number: number; state: string }
+  | { kind: "comment_added"; repo: string; number: number; onPullRequest: boolean };
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -65,6 +66,18 @@ export function parseGitHubEvent(event: string, payload: unknown): GitHubMeshEve
     const state = payload.review.state;
     if (typeof number !== "number" || typeof state !== "string") return null;
     return { kind: "review_submitted", repo, number, state: state.toLowerCase().slice(0, 40) };
+  }
+  if (event === "issue_comment" && action === "created" && isObj(payload.issue)) {
+    const number = payload.issue.number;
+    if (typeof number !== "number") return null;
+    // Bot comments never wake a room (loop guard); comment bodies are untrusted and never copied.
+    if (isObj(payload.sender) && payload.sender.type === "Bot") return null;
+    return {
+      kind: "comment_added",
+      repo,
+      number,
+      onPullRequest: isObj(payload.issue.pull_request),
+    };
   }
   return null;
 }
