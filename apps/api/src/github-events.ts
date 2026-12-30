@@ -10,7 +10,8 @@ export type GitHubMeshEvent =
       number: number;
       headSha: string;
     }
-  | { kind: "check_completed"; repo: string; headSha: string; conclusion: string };
+  | { kind: "check_completed"; repo: string; headSha: string; conclusion: string }
+  | { kind: "review_submitted"; repo: string; number: number; state: string };
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -58,6 +59,12 @@ export function parseGitHubEvent(event: string, payload: unknown): GitHubMeshEve
     const { head_sha, conclusion } = payload.check_run;
     if (typeof head_sha !== "string" || typeof conclusion !== "string") return null;
     return { kind: "check_completed", repo, headSha: head_sha, conclusion };
+  }
+  if (event === "pull_request_review" && action === "submitted" && isObj(payload.review)) {
+    const number = isObj(payload.pull_request) ? payload.pull_request.number : undefined;
+    const state = payload.review.state;
+    if (typeof number !== "number" || typeof state !== "string") return null;
+    return { kind: "review_submitted", repo, number, state: state.toLowerCase().slice(0, 40) };
   }
   return null;
 }

@@ -2,7 +2,7 @@
 import type { GitHubMeshEvent } from "./github-events";
 
 export interface GitHubWake {
-  reason: "ci_failed" | "ci_passed" | "pr_updated" | "pr_merged";
+  reason: "ci_failed" | "ci_passed" | "pr_updated" | "pr_merged" | "review_submitted";
   repo: string;
   headSha: string;
   /** Short plain-text line safe to post as a system message. */
@@ -17,10 +17,7 @@ export function isGitHubWakeEnabled(env: { KUMIRO_V14_GITHUB_WAKE?: string }): b
 
 /** Returns a wake request for events agents should react to, or null. */
 export function githubEventToWake(ev: GitHubMeshEvent): GitHubWake | null {
-  const short = (ev.kind === "issue_opened" || ev.kind === "issue_labeled" ? "" : ev.headSha).slice(
-    0,
-    7,
-  );
+  const short = ("headSha" in ev ? ev.headSha : "").slice(0, 7);
   switch (ev.kind) {
     case "check_completed":
       if (FAIL.has(ev.conclusion)) {
@@ -53,6 +50,13 @@ export function githubEventToWake(ev: GitHubMeshEvent): GitHubWake | null {
         repo: ev.repo,
         headSha: ev.headSha,
         text: `PR #${ev.number} merged`,
+      };
+    case "review_submitted":
+      return {
+        reason: "review_submitted",
+        repo: ev.repo,
+        headSha: "",
+        text: `PR #${ev.number} review: ${ev.state}`,
       };
     default:
       return null;

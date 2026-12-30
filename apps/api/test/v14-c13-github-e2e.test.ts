@@ -18,7 +18,7 @@ function harness() {
   const exec: GitHubActionExecutor = {
     createTask: (a) => void log.push(`task:${a.externalRef}`),
     linkArtifact: (a) => void log.push(`art:${a.externalRef}:${a.merged}`),
-    wakeRoom: (a) => void log.push(`wake:${a.conclusion}`),
+    wakeRoom: (a) => void log.push(`wake:${"conclusion" in a ? a.conclusion : a.state}`),
   };
   const set = new Set<string>();
   const seen = { has: (k: string) => set.has(k), add: (k: string) => void set.add(k) };
