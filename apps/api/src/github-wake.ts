@@ -3,7 +3,13 @@ import type { GitHubMeshEvent } from "./github-events";
 
 export interface GitHubWake {
   reason:
-    "ci_failed" | "ci_passed" | "pr_updated" | "pr_merged" | "review_submitted" | "comment_added" | "issue_closed";
+    | "ci_failed"
+    | "ci_passed"
+    | "pr_updated"
+    | "pr_merged"
+    | "review_submitted"
+    | "comment_added"
+    | "issue_closed";
   repo: string;
   headSha: string;
   /** Short plain-text line safe to post as a system message. */
