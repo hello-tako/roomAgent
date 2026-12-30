@@ -15,6 +15,7 @@ import {
   isDoctorEnabled,
   runDoctorChecks,
 } from "./doctor.ts";
+import { buildHeartbeat, heartbeatEnabled, nextHeartbeatDelayMs } from "./heartbeat.ts";
 import { OutboundQueue, outboundQueueEnabled } from "./outbound-queue.ts";
 import { checkPathAllowed, isPathAllowlistEnabled } from "./path-allowlist.ts";
 import { runCli as runConnectCli, type CliIo } from "./cli.ts";
@@ -42,7 +43,15 @@ export const KUMIRO_UNIFIED_CLI_FLAG = "KUMIRO_V14_UNIFIED_CLI";
 export const KUMIRO_CLI_VERSION = "0.1.0";
 
 export type KumiroCommand =
-  "connect" | "bridge" | "wake" | "pair" | "path-check" | "adapters" | "sandbox" | "queue";
+  | "connect"
+  | "bridge"
+  | "wake"
+  | "pair"
+  | "path-check"
+  | "adapters"
+  | "sandbox"
+  | "queue"
+  | "heartbeat";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -62,6 +71,7 @@ Commands:
   pair --url <api-base> [--room <id>]  Pair this machine via device flow (saves tokens, mode 0600)
   sandbox <adapter> --prompt <text> --root <dir>... [--cwd <dir>] [--run]  Launch an adapter inside allowed roots (dry-run by default; needs KUMIRO_V14_SANDBOX_CMD=1)
   queue list [--json] [--file <path>]  Show messages waiting in the offline outbound queue (needs KUMIRO_V14_OUTBOUND_QUEUE=1)
+  heartbeat plan [--failures <n>] [--agent <name>] [--json]  Show next heartbeat delay (needs KUMIRO_V14_HEARTBEAT=1)
   path-check <path> --root <dir>...  Check a path against allowed roots (needs KUMIRO_V14_PATH_ALLOWLIST=1)
   bridge ...                         Run the room bridge (same as kumiro-bridge)
   wake start|status|join ...         Run the wake daemon (same as kumiro-wake)
@@ -109,6 +119,7 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (first === "adapters") return { command: "adapters", argv: rest };
   if (first === "sandbox") return { command: "sandbox", argv: rest };
   if (first === "queue") return { command: "queue", argv: rest };
+  if (first === "heartbeat") return { command: "heartbeat", argv: rest };
   if (first === "path-check") return { command: "path-check", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
 }
@@ -176,6 +187,8 @@ export async function runKumiroCli(
       return runSandbox(route.argv, env, io, deps.spawnCmd ?? defaultSpawnCmd);
     case "queue":
       return runQueue(route.argv, env, io);
+    case "heartbeat":
+      return runHeartbeat(route.argv, env, io);
     case "adapters":
       return runAdapters(route.argv, env, io, deps.commandExists ?? defaultCommandExists(env));
     case "bridge":
@@ -267,6 +280,31 @@ function defaultCommandExists(env: Record<string, string | undefined>): (c: stri
 
 export function defaultQueuePath(env: Record<string, string | undefined>): string {
   return join(dirname(defaultCredentialsPath(env)), "outbound-queue.jsonl");
+}
+
+function runHeartbeat(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+): number {
+  if (!heartbeatEnabled(env)) {
+    io.stderr("kumiro heartbeat: off. Set KUMIRO_V14_HEARTBEAT=1 to enable.");
+    return 2;
+  }
+  if (argv[0] !== "plan") {
+    io.stderr(
+      "kumiro heartbeat: usage: kumiro heartbeat plan [--failures <n>] [--agent <name>] [--json]",
+    );
+    return 1;
+  }
+  const failures = Number(flagValue(argv, "--failures") ?? "0");
+  const agent = flagValue(argv, "--agent") ?? "local";
+  const delayMs = nextHeartbeatDelayMs(failures);
+  const payload = buildHeartbeat({ agent, now: Date.now(), busy: false, queued: 0 });
+  if (argv.includes("--json")) io.stdout(JSON.stringify({ delayMs, payload }));
+  else
+    io.stdout(`next heartbeat in ${delayMs}ms (agent=${payload.agent} status=${payload.status})`);
+  return 0;
 }
 
 async function runQueue(
