@@ -13,7 +13,7 @@ export type GitHubMeshEvent =
   | { kind: "check_completed"; repo: string; headSha: string; conclusion: string }
   | { kind: "review_submitted"; repo: string; number: number; state: string }
   | { kind: "comment_added"; repo: string; number: number; onPullRequest: boolean }
-  | { kind: "issue_closed"; repo: string; number: number };
+  | { kind: "issue_closed" | "issue_reopened"; repo: string; number: number };
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -36,6 +36,13 @@ export function parseGitHubEvent(event: string, payload: unknown): GitHubMeshEve
     // Bot-closed issues never wake a room (loop guard).
     if (isObj(payload.sender) && payload.sender.type === "Bot") return null;
     return { kind: "issue_closed", repo, number };
+  }
+  if (event === "issues" && action === "reopened" && isObj(payload.issue)) {
+    const number = payload.issue.number;
+    if (typeof number !== "number") return null;
+    // Bot-reopened issues never wake a room (loop guard).
+    if (isObj(payload.sender) && payload.sender.type === "Bot") return null;
+    return { kind: "issue_reopened", repo, number };
   }
   if (event === "issues" && action === "labeled" && isObj(payload.issue)) {
     const { number, title } = payload.issue;

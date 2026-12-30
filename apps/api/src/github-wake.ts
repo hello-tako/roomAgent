@@ -9,7 +9,8 @@ export interface GitHubWake {
     | "pr_merged"
     | "review_submitted"
     | "comment_added"
-    | "issue_closed";
+    | "issue_closed"
+    | "issue_reopened";
   repo: string;
   headSha: string;
   /** Short plain-text line safe to post as a system message. */
@@ -78,6 +79,13 @@ export function githubEventToWake(ev: GitHubMeshEvent): GitHubWake | null {
         repo: ev.repo,
         headSha: "",
         text: `Issue #${ev.number} closed`,
+      };
+    case "issue_reopened":
+      return {
+        reason: "issue_reopened",
+        repo: ev.repo,
+        headSha: "",
+        text: `Issue #${ev.number} reopened`,
       };
     default:
       return null;
