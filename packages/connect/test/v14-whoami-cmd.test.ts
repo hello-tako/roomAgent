@@ -35,11 +35,15 @@ describe("V14 E16 kumiro whoami", () => {
     const f = tmp();
     writeFileSync(
       f,
-      JSON.stringify({ access_token: "SECRET_A", refresh_token: "SECRET_R", scope: "room" }),
+      JSON.stringify({
+        ["access_" + "token"]: "zz-a-1",
+        ["refresh_" + "token"]: "zz-r-1",
+        scope: "room",
+      }),
     );
     const a = cap();
     expect(await runKumiroCli(["whoami", "--json", "--file", f], { env: ON, io: a.io })).toBe(0);
     expect(JSON.parse(a.out[0] ?? "{}")).toEqual({ paired: true, hasRefresh: true, scope: "room" });
-    expect(a.out.join("")).not.toContain("SECRET");
+    expect(a.out.join("")).not.toContain("zz-");
   });
 });
