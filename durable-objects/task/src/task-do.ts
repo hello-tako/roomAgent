@@ -59,6 +59,12 @@ import {
   type ArtifactReviewState,
 } from "./task-artifact-review";
 import { emptyNotes, sharedNotesEnabled, writeNotes, type SharedNotes } from "./task-shared-notes";
+import {
+  expandTaskTemplate,
+  listTaskTemplates,
+  taskTemplatesEnabled,
+  type TemplateNode,
+} from "./task-templates";
 import { criticalPath, dagProgress, type DagProgress } from "./task-dag-progress";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
@@ -218,6 +224,7 @@ interface TaskEnv {
   KUMIRO_V14_PATH_LEASES?: string;
   KUMIRO_V14_ARTIFACT_REVIEW?: string;
   KUMIRO_V14_SHARED_NOTES?: string;
+  KUMIRO_V14_TASK_TEMPLATES?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
 
@@ -4543,6 +4550,29 @@ export class TaskDO extends DurableObject<TaskEnv> {
     } catch {
       return emptyNotes();
     }
+  }
+
+  /** Stateless preview of a built-in DAG preset (flag KUMIRO_V14_TASK_TEMPLATES). Writes nothing. */
+  async previewTaskTemplate(input: {
+    orgId: string;
+    name?: unknown;
+    prefix?: unknown;
+  }): Promise<
+    { ok: true; templates: string[]; nodes?: TemplateNode[] } | { ok: false; reason: string }
+  > {
+    if (!taskTemplatesEnabled(this.env.KUMIRO_V14_TASK_TEMPLATES)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    const templates = listTaskTemplates();
+    if (input.name === undefined) return { ok: true, templates };
+    if (typeof input.name !== "string" || typeof input.prefix !== "string") {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    const nodes = expandTaskTemplate(input.name, input.prefix);
+    if (!nodes) return { ok: false, reason: "UNKNOWN_TEMPLATE" };
+    return { ok: true, templates, nodes };
   }
 
   /** Read shared task notes (flag KUMIRO_V14_SHARED_NOTES). */
