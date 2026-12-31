@@ -47,10 +47,11 @@ export function listTaskTemplates(): string[] {
 
 /** Returns null for an unknown template. Node ids are `${prefix}:${key}`. */
 export function expandTaskTemplate(name: string, prefix: string): TemplateNode[] | null {
-  if (!Object.prototype.hasOwnProperty.call(PRESETS, name)) return null;
+  const preset = Object.prototype.hasOwnProperty.call(PRESETS, name) ? PRESETS[name] : undefined;
+  if (!preset) return null;
   const p = prefix.trim();
   if (!p) return null;
-  return PRESETS[name].nodes.map((n) => ({
+  return preset.nodes.map((n) => ({
     id: `${p}:${n.key}`,
     title: n.title,
     role: n.role,
