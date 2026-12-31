@@ -65,6 +65,7 @@ import {
   taskTemplatesEnabled,
   type TemplateNode,
 } from "./task-templates";
+import { planTaskWorktree, taskWorktreeEnabled, type TaskWorktreePlan } from "./task-worktree";
 import { criticalPath, dagProgress, type DagProgress } from "./task-dag-progress";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
@@ -225,6 +226,7 @@ interface TaskEnv {
   KUMIRO_V14_ARTIFACT_REVIEW?: string;
   KUMIRO_V14_SHARED_NOTES?: string;
   KUMIRO_V14_TASK_TEMPLATES?: string;
+  KUMIRO_V14_TASK_WORKTREE?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
 
@@ -4573,6 +4575,26 @@ export class TaskDO extends DurableObject<TaskEnv> {
     const nodes = expandTaskTemplate(input.name, input.prefix);
     if (!nodes) return { ok: false, reason: "UNKNOWN_TEMPLATE" };
     return { ok: true, templates, nodes };
+  }
+
+  /** Stateless worktree branch/dir plan for a task (flag KUMIRO_V14_TASK_WORKTREE). Writes nothing. */
+  async planWorktree(input: {
+    orgId: string;
+    taskId: unknown;
+    title?: unknown;
+  }): Promise<{ ok: true; plan: TaskWorktreePlan } | { ok: false; reason: string }> {
+    if (!taskWorktreeEnabled(this.env.KUMIRO_V14_TASK_WORKTREE)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    if (typeof input.taskId !== "string") return { ok: false, reason: "INVALID_INPUT" };
+    if (input.title !== undefined && typeof input.title !== "string") {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    const plan = planTaskWorktree(input.taskId, input.title);
+    if (!plan) return { ok: false, reason: "INVALID_INPUT" };
+    return { ok: true, plan };
   }
 
   /** Read shared task notes (flag KUMIRO_V14_SHARED_NOTES). */
