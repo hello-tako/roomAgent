@@ -1,11 +1,13 @@
 // V14 F3/F5 piece 3: fan a verified GitHub webhook out to bound rooms as wake requests.
 // Flags: KUMIRO_V14_GITHUB_APP and KUMIRO_V14_GITHUB_WAKE must both be "1". Delivery to a room is an injected sink
 // (room-turns wiring belongs to lane B); with no sink registered this is a no-op.
-import { listRoomsForRepo } from "./github-bind-store";
-import { parseGitHubEvent } from "./github-events";
+// Rooms are resolved per installation (takeover K3): only rooms whose org linked the repo under the
+// webhook's own installation are woken, so one tenant cannot subscribe to another tenant's repo.
+import { listBoundRoomsForEvent, type BoundRoom } from "./github-bind-store";
+import { githubInstallationId, parseGitHubEvent } from "./github-events";
 import { githubEventToWake, isGitHubWakeEnabled, type GitHubWake } from "./github-wake";
 
-export type GitHubMeshSink = (room: string, wake: GitHubWake) => Promise<void> | void;
+export type GitHubMeshSink = (target: BoundRoom, wake: GitHubWake) => Promise<void> | void;
 
 export interface GitHubMeshFlags {
   KUMIRO_V14_GITHUB_APP?: string;
@@ -30,8 +32,9 @@ export async function dispatchGitHubMeshEvent(
   try {
     const ev = parseGitHubEvent(eventName, payload);
     const wake = ev ? githubEventToWake(ev) : null;
-    if (!ev || !wake) return 0;
-    const rooms = await listRoomsForRepo(env, ev.repo);
+    const installationId = githubInstallationId(payload);
+    if (!ev || !wake || !installationId) return 0;
+    const rooms = await listBoundRoomsForEvent(env, ev.repo, installationId);
     let woken = 0;
     for (const room of rooms) {
       try {
