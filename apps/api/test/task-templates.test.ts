@@ -22,7 +22,7 @@ describe("task templates (KUMIRO_V14_TASK_TEMPLATES)", () => {
   it("prefixes ids and wires dependencies", () => {
     const nodes = expandTaskTemplate("bugfix", "x")!;
     expect(nodes.map((n) => n.id)).toEqual(["x:repro", "x:fix", "x:review"]);
-    expect(nodes[1].dependsOn).toEqual(["x:repro"]);
+    expect(nodes[1]?.dependsOn).toEqual(["x:repro"]);
   });
   it("rejects unknown names, prototype keys and empty prefix", () => {
     expect(expandTaskTemplate("nope", "x")).toBeNull();
