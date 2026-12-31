@@ -6,7 +6,7 @@ import {
   isAdapterEnabled,
   listAdapters,
 } from "./adapter-profiles.ts";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import {
   defaultFileMode,
@@ -52,7 +52,8 @@ export type KumiroCommand =
   | "sandbox"
   | "queue"
   | "heartbeat"
-  | "flags";
+  | "flags"
+  | "whoami";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -73,6 +74,7 @@ Commands:
   sandbox <adapter> --prompt <text> --root <dir>... [--cwd <dir>] [--run]  Launch an adapter inside allowed roots (dry-run by default; needs KUMIRO_V14_SANDBOX_CMD=1)
   queue list [--json] [--file <path>]  Show messages waiting in the offline outbound queue (needs KUMIRO_V14_OUTBOUND_QUEUE=1)
   heartbeat plan [--failures <n>] [--agent <name>] [--json]  Show next heartbeat delay (needs KUMIRO_V14_HEARTBEAT=1)
+  whoami [--json] [--file <path>]    Show whether this machine is paired (never prints tokens; needs KUMIRO_V14_WHOAMI=1)
   flags [--json]                     Show which V14 CLI feature flags are on in this shell
   path-check <path> --root <dir>...  Check a path against allowed roots (needs KUMIRO_V14_PATH_ALLOWLIST=1)
   bridge ...                         Run the room bridge (same as kumiro-bridge)
@@ -123,6 +125,7 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (first === "queue") return { command: "queue", argv: rest };
   if (first === "heartbeat") return { command: "heartbeat", argv: rest };
   if (first === "flags") return { command: "flags", argv: rest };
+  if (first === "whoami") return { command: "whoami", argv: rest };
   if (first === "path-check") return { command: "path-check", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
 }
@@ -194,6 +197,8 @@ export async function runKumiroCli(
       return runHeartbeat(route.argv, env, io);
     case "flags":
       return runFlags(route.argv, env, io);
+    case "whoami":
+      return runWhoami(route.argv, env, io);
     case "adapters":
       return runAdapters(route.argv, env, io, deps.commandExists ?? defaultCommandExists(env));
     case "bridge":
@@ -295,7 +300,36 @@ export const KUMIRO_V14_CLI_FLAGS = [
   "KUMIRO_V14_HEARTBEAT",
   "KUMIRO_V14_PATH_ALLOWLIST",
   "KUMIRO_V14_DOCTOR",
+  "KUMIRO_V14_WHOAMI",
 ] as const;
+
+function runWhoami(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+): number {
+  if (env.KUMIRO_V14_WHOAMI !== "1") {
+    io.stderr("kumiro whoami: off. Set KUMIRO_V14_WHOAMI=1 to enable.");
+    return 2;
+  }
+  const file = flagValue(argv, "--file") ?? defaultCredentialsPath(env);
+  let paired = false;
+  let hasRefresh = false;
+  let scope: string | null = null;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    paired = typeof raw.access_token === "string" && raw.access_token.length > 0;
+    hasRefresh = typeof raw.refresh_token === "string" && raw.refresh_token.length > 0;
+    scope = typeof raw.scope === "string" ? raw.scope : null;
+  } catch {
+    paired = false;
+  }
+  if (argv.includes("--json")) io.stdout(JSON.stringify({ paired, hasRefresh, scope }));
+  else if (paired)
+    io.stdout(`paired (refresh token: ${hasRefresh ? "yes" : "no"}, scope: ${scope ?? "-"})`);
+  else io.stdout("not paired. Run: kumiro pair --url <api-base>");
+  return paired ? 0 : 1;
+}
 
 function runFlags(
   argv: readonly string[],
