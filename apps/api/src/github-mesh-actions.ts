@@ -22,7 +22,7 @@ export type GitHubMeshAction =
   | {
       type: "wake_room";
       room: string;
-      reason: "comment_added" | "issue_closed" | "issue_reopened";
+      reason: "comment_added" | "issue_closed" | "issue_reopened" | "pr_closed";
       externalRef: string;
     };
 
@@ -65,7 +65,8 @@ export function planGitHubActions(
     } else if (
       event.kind === "comment_added" ||
       event.kind === "issue_closed" ||
-      event.kind === "issue_reopened"
+      event.kind === "issue_reopened" ||
+      event.kind === "pr_closed"
     ) {
       out.push({
         type: "wake_room",

@@ -14,7 +14,8 @@ export type GitHubMeshEvent =
   | { kind: "review_submitted"; repo: string; number: number; state: string }
   | { kind: "comment_added"; repo: string; number: number; onPullRequest: boolean }
   | { kind: "issue_closed"; repo: string; number: number }
-  | { kind: "issue_reopened"; repo: string; number: number };
+  | { kind: "issue_reopened"; repo: string; number: number }
+  | { kind: "pr_closed"; repo: string; number: number };
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -69,6 +70,11 @@ export function parseGitHubEvent(event: string, payload: unknown): GitHubMeshEve
     if (action === "synchronize") return { kind: "pr_updated", repo, number, headSha: head };
     if (action === "closed" && pr.merged === true) {
       return { kind: "pr_merged", repo, number, headSha: head };
+    }
+    // Closed without merge: wake only on human closes (bot-closed never wakes: loop guard).
+    if (action === "closed" && pr.merged !== true) {
+      if (isObj(payload.sender) && payload.sender.type === "Bot") return null;
+      return { kind: "pr_closed", repo, number };
     }
     return null;
   }

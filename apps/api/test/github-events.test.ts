@@ -32,8 +32,9 @@ describe("parseGitHubEvent", () => {
         ?.kind,
     ).toBe("pr_merged");
     expect(
-      parseGitHubEvent("pull_request", { action: "closed", repository, pull_request: pr(false) }),
-    ).toBeNull();
+      parseGitHubEvent("pull_request", { action: "closed", repository, pull_request: pr(false) })
+        ?.kind,
+    ).toBe("pr_closed");
   });
   it("parses check_run completed", () => {
     expect(
