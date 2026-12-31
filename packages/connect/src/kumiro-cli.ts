@@ -322,7 +322,7 @@ function runWhoami(
     hasRefresh = typeof raw.refresh_token === "string" && raw.refresh_token.length > 0;
     scope = typeof raw.scope === "string" ? raw.scope : null;
   } catch {
-    paired = false;
+    // unreadable or missing file means not paired
   }
   if (argv.includes("--json")) io.stdout(JSON.stringify({ paired, hasRefresh, scope }));
   else if (paired)
