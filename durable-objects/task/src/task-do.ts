@@ -51,6 +51,13 @@ import {
   type DagNode,
   type DagStatus,
 } from "./task-dag";
+import {
+  artifactReviewEnabled,
+  decideArtifactReview,
+  type ArtifactKind,
+  type ArtifactReviewAction,
+  type ArtifactReviewState,
+} from "./task-artifact-review";
 import { criticalPath, dagProgress, type DagProgress } from "./task-dag-progress";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
@@ -208,6 +215,7 @@ interface TaskEnv {
   KUMIRO_V14_TASK_DAG?: string;
   KUMIRO_V14_AGENT_MATCH?: string;
   KUMIRO_V14_PATH_LEASES?: string;
+  KUMIRO_V14_ARTIFACT_REVIEW?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
 
@@ -4444,6 +4452,85 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return { ok: true, progress: dagProgress(nodes, status), criticalPath: criticalPath(nodes) };
   }
 
+  /** Register a task artifact in draft state (flag KUMIRO_V14_ARTIFACT_REVIEW). */
+  async addArtifact(input: {
+    orgId: string;
+    employeeId: string;
+    kind: unknown;
+    title: unknown;
+  }): Promise<{ ok: true; artifactId: string } | { ok: false; reason: string }> {
+    if (!artifactReviewEnabled(this.env.KUMIRO_V14_ARTIFACT_REVIEW)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    const kinds: ArtifactKind[] = ["diff", "doc", "test_report", "other"];
+    if (!kinds.includes(input.kind as ArtifactKind)) return { ok: false, reason: "INVALID_KIND" };
+    if (typeof input.title !== "string" || !input.title.trim() || input.title.length > 200) {
+      return { ok: false, reason: "INVALID_TITLE" };
+    }
+    const count = this.ctx.storage.sql
+      .exec<{ n: number }>("SELECT COUNT(*) AS n FROM task_artifacts")
+      .one().n;
+    if (count >= 100) return { ok: false, reason: "TOO_MANY_ARTIFACTS" };
+    const artifactId = `art_${crypto.randomUUID().replace(/-/g, "")}`;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO task_artifacts(id,kind,author_id,title,state,comment,updated_ms) VALUES(?,?,?,?,'draft',NULL,?)",
+      artifactId,
+      input.kind as string,
+      input.employeeId,
+      input.title.trim(),
+      Date.now(),
+    );
+    return { ok: true, artifactId };
+  }
+
+  /** Apply a review action to an artifact via the pure state machine. */
+  async reviewArtifact(input: {
+    orgId: string;
+    employeeId: string;
+    artifactId: string;
+    action: unknown;
+    comment?: string | null;
+  }): Promise<{ ok: true; state: ArtifactReviewState } | { ok: false; reason: string }> {
+    if (!artifactReviewEnabled(this.env.KUMIRO_V14_ARTIFACT_REVIEW)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    const actions = ["submit", "approve", "request_changes", "reject", "reopen"];
+    if (typeof input.action !== "string" || !actions.includes(input.action)) {
+      return { ok: false, reason: "INVALID_ACTION" };
+    }
+    const row = this.ctx.storage.sql
+      .exec<{ author_id: string; state: string }>(
+        "SELECT author_id,state FROM task_artifacts WHERE id=?",
+        input.artifactId,
+      )
+      .toArray()[0];
+    if (!row) return { ok: false, reason: "NOT_FOUND" };
+    const d = decideArtifactReview({
+      state: row.state as ArtifactReviewState,
+      action: input.action as ArtifactReviewAction,
+      authorId: row.author_id,
+      actorId: input.employeeId,
+      comment: input.comment,
+    });
+    if (!d.ok) return { ok: false, reason: d.reason };
+    this.ctx.storage.sql.exec(
+      "UPDATE task_artifacts SET state=?,comment=?,updated_ms=? WHERE id=?",
+      d.next,
+      (input.comment ?? "").slice(0, 2000) || null,
+      Date.now(),
+      input.artifactId,
+    );
+    return { ok: true, state: d.next };
+  }
+
   /** Stateless ranking of caller-supplied Agent Cards for this task. Never assigns. */
   async rankAgentCandidates(input: {
     orgId: string;
@@ -5090,6 +5177,15 @@ export class TaskDO extends DurableObject<TaskEnv> {
       verdict TEXT NOT NULL,
       at_ms INTEGER NOT NULL,
       PRIMARY KEY (task_id, reviewer_id)
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS task_artifacts (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      author_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      state TEXT NOT NULL,
+      comment TEXT,
+      updated_ms INTEGER NOT NULL
     )`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS leases (
       id TEXT PRIMARY KEY,
