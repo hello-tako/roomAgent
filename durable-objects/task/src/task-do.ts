@@ -58,6 +58,7 @@ import {
   type ArtifactReviewAction,
   type ArtifactReviewState,
 } from "./task-artifact-review";
+import { emptyNotes, sharedNotesEnabled, writeNotes, type SharedNotes } from "./task-shared-notes";
 import { criticalPath, dagProgress, type DagProgress } from "./task-dag-progress";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
@@ -216,6 +217,7 @@ interface TaskEnv {
   KUMIRO_V14_AGENT_MATCH?: string;
   KUMIRO_V14_PATH_LEASES?: string;
   KUMIRO_V14_ARTIFACT_REVIEW?: string;
+  KUMIRO_V14_SHARED_NOTES?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
 
@@ -4531,6 +4533,61 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return { ok: true, state: d.next };
   }
 
+  private readNotes(): SharedNotes {
+    const row = this.ctx.storage.sql
+      .exec<{ json: string }>("SELECT json FROM task_shared_notes WHERE id=1")
+      .toArray()[0];
+    if (!row) return emptyNotes();
+    try {
+      return JSON.parse(row.json) as SharedNotes;
+    } catch {
+      return emptyNotes();
+    }
+  }
+
+  /** Read shared task notes (flag KUMIRO_V14_SHARED_NOTES). */
+  async getSharedNotes(input: {
+    orgId: string;
+  }): Promise<{ ok: true; notes: SharedNotes } | { ok: false; reason: string }> {
+    if (!sharedNotesEnabled(this.env.KUMIRO_V14_SHARED_NOTES)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    return { ok: true, notes: this.readNotes() };
+  }
+
+  /** Write shared task notes with an optimistic version check. */
+  async writeSharedNotes(input: {
+    orgId: string;
+    employeeId: string;
+    baseVersion: number;
+    body: string;
+  }): Promise<{ ok: true; notes: SharedNotes } | { ok: false; reason: string }> {
+    if (!sharedNotesEnabled(this.env.KUMIRO_V14_SHARED_NOTES)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { ok: false, reason: "TENANT_BOUNDARY" };
+    }
+    if (typeof input.body !== "string" || !Number.isInteger(input.baseVersion)) {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    const r = writeNotes(this.readNotes(), {
+      baseVersion: input.baseVersion,
+      author: input.employeeId,
+      body: input.body,
+      now: Date.now(),
+    });
+    if (!r.ok) return { ok: false, reason: r.reason };
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO task_shared_notes(id,json) VALUES(1,?)",
+      JSON.stringify(r.notes),
+    );
+    return { ok: true, notes: r.notes };
+  }
+
   /** Stateless ranking of caller-supplied Agent Cards for this task. Never assigns. */
   async rankAgentCandidates(input: {
     orgId: string;
@@ -5178,6 +5235,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
       at_ms INTEGER NOT NULL,
       PRIMARY KEY (task_id, reviewer_id)
     )`);
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS task_shared_notes (id INTEGER PRIMARY KEY, json TEXT NOT NULL)",
+    );
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS task_artifacts (
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
