@@ -6,7 +6,7 @@ import {
   isAdapterEnabled,
   listAdapters,
 } from "./adapter-profiles.ts";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import {
   defaultFileMode,
@@ -53,7 +53,8 @@ export type KumiroCommand =
   | "queue"
   | "heartbeat"
   | "flags"
-  | "whoami";
+  | "whoami"
+  | "logout";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -75,6 +76,7 @@ Commands:
   queue list [--json] [--file <path>]  Show messages waiting in the offline outbound queue (needs KUMIRO_V14_OUTBOUND_QUEUE=1)
   heartbeat plan [--failures <n>] [--agent <name>] [--json]  Show next heartbeat delay (needs KUMIRO_V14_HEARTBEAT=1)
   whoami [--json] [--file <path>]    Show whether this machine is paired (never prints tokens; needs KUMIRO_V14_WHOAMI=1)
+  logout [--file <path>]             Delete saved pairing tokens on this machine (needs KUMIRO_V14_LOGOUT=1)
   flags [--json]                     Show which V14 CLI feature flags are on in this shell
   path-check <path> --root <dir>...  Check a path against allowed roots (needs KUMIRO_V14_PATH_ALLOWLIST=1)
   bridge ...                         Run the room bridge (same as kumiro-bridge)
@@ -126,6 +128,7 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (first === "heartbeat") return { command: "heartbeat", argv: rest };
   if (first === "flags") return { command: "flags", argv: rest };
   if (first === "whoami") return { command: "whoami", argv: rest };
+  if (first === "logout") return { command: "logout", argv: rest };
   if (first === "path-check") return { command: "path-check", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
 }
@@ -199,6 +202,8 @@ export async function runKumiroCli(
       return runFlags(route.argv, env, io);
     case "whoami":
       return runWhoami(route.argv, env, io);
+    case "logout":
+      return runLogout(route.argv, env, io);
     case "adapters":
       return runAdapters(route.argv, env, io, deps.commandExists ?? defaultCommandExists(env));
     case "bridge":
@@ -301,7 +306,32 @@ export const KUMIRO_V14_CLI_FLAGS = [
   "KUMIRO_V14_PATH_ALLOWLIST",
   "KUMIRO_V14_DOCTOR",
   "KUMIRO_V14_WHOAMI",
+  "KUMIRO_V14_LOGOUT",
 ] as const;
+
+function runLogout(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+): number {
+  if (env.KUMIRO_V14_LOGOUT !== "1") {
+    io.stderr("kumiro logout: off. Set KUMIRO_V14_LOGOUT=1 to enable.");
+    return 2;
+  }
+  const file = flagValue(argv, "--file") ?? defaultCredentialsPath(env);
+  try {
+    unlinkSync(file);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+      io.stdout("already logged out (no saved tokens).");
+      return 0;
+    }
+    io.stderr("kumiro logout: could not remove saved tokens.");
+    return 1;
+  }
+  io.stdout("logged out: saved tokens removed.");
+  return 0;
+}
 
 function runWhoami(
   argv: readonly string[],
