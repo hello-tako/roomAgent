@@ -56,7 +56,8 @@ export type KumiroCommand =
   | "heartbeat"
   | "flags"
   | "whoami"
-  | "logout";
+  | "logout"
+  | "paths";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -79,6 +80,7 @@ Commands:
   heartbeat plan [--failures <n>] [--agent <name>] [--json]  Show next heartbeat delay (needs KUMIRO_V14_HEARTBEAT=1)
   whoami [--json] [--file <path>]    Show whether this machine is paired (never prints tokens; needs KUMIRO_V14_WHOAMI=1)
   logout [--file <path>]             Delete saved pairing tokens on this machine (needs KUMIRO_V14_LOGOUT=1)
+  paths [--json]                     Show where this machine keeps pairing tokens and the outbound queue (needs KUMIRO_V14_PATHS_CMD=1)
   flags [--json]                     Show which V14 CLI feature flags are on in this shell
   path-check <path> --root <dir>...  Check a path against allowed roots (needs KUMIRO_V14_PATH_ALLOWLIST=1)
   bridge ...                         Run the room bridge (same as kumiro-bridge)
@@ -133,6 +135,7 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (first === "heartbeat") return { command: "heartbeat", argv: rest };
   if (first === "flags") return { command: "flags", argv: rest };
   if (first === "whoami") return { command: "whoami", argv: rest };
+  if (first === "paths") return { command: "paths", argv: rest };
   if (first === "logout") return { command: "logout", argv: rest };
   if (first === "path-check") return { command: "path-check", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
@@ -209,6 +212,8 @@ export async function runKumiroCli(
       return runWhoami(route.argv, env, io);
     case "logout":
       return runLogout(route.argv, env, io);
+    case "paths":
+      return runPaths(route.argv, env, io);
     case "adapters":
       return runAdapters(route.argv, env, io, deps.commandExists ?? defaultCommandExists(env));
     case "bridge":
@@ -338,7 +343,28 @@ export const V14_CLI_FLAG_NAMES = [
   "KUMIRO_V14_DOCTOR",
   "KUMIRO_V14_WHOAMI",
   "KUMIRO_V14_LOGOUT",
+  "KUMIRO_V14_PATHS_CMD",
 ] as const;
+
+function runPaths(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+): number {
+  if (env.KUMIRO_V14_PATHS_CMD !== "1") {
+    io.stderr("kumiro paths: off. Set KUMIRO_V14_PATHS_CMD=1 to enable.");
+    return 2;
+  }
+  const credentials = defaultCredentialsPath(env);
+  const queue = defaultQueuePath(env);
+  if (argv.includes("--json")) {
+    io.stdout(JSON.stringify({ credentials, queue }));
+  } else {
+    io.stdout(`credentials: ${credentials}`);
+    io.stdout(`queue: ${queue}`);
+  }
+  return 0;
+}
 
 function runLogout(
   argv: readonly string[],
