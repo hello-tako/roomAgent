@@ -65,6 +65,7 @@ import {
   taskTemplatesEnabled,
   type TemplateNode,
 } from "./task-templates";
+import { pickReviewers, reviewerPickEnabled, type ReviewerCandidate } from "./task-reviewer-pick";
 import { planTaskWorktree, taskWorktreeEnabled, type TaskWorktreePlan } from "./task-worktree";
 import { criticalPath, dagProgress, type DagProgress } from "./task-dag-progress";
 import { DurableObject } from "cloudflare:workers";
@@ -227,6 +228,7 @@ interface TaskEnv {
   KUMIRO_V14_SHARED_NOTES?: string;
   KUMIRO_V14_TASK_TEMPLATES?: string;
   KUMIRO_V14_TASK_WORKTREE?: string;
+  KUMIRO_V14_REVIEWER_PICK?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
 
@@ -4595,6 +4597,46 @@ export class TaskDO extends DurableObject<TaskEnv> {
     const plan = planTaskWorktree(input.taskId, input.title);
     if (!plan) return { ok: false, reason: "INVALID_INPUT" };
     return { ok: true, plan };
+  }
+
+  /** Stateless reviewer pick from caller-supplied candidates (flag KUMIRO_V14_REVIEWER_PICK). Writes nothing. */
+  async pickTaskReviewers(input: {
+    orgId: string;
+    candidates: unknown;
+    exclude?: unknown;
+    count?: unknown;
+  }): Promise<{ ok: true; reviewers: string[] } | { ok: false; reason: string }> {
+    if (!reviewerPickEnabled(this.env.KUMIRO_V14_REVIEWER_PICK)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    if (!Array.isArray(input.candidates) || input.candidates.length > 200) {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    const candidates: ReviewerCandidate[] = [];
+    for (const c of input.candidates as unknown[]) {
+      const r = c as Partial<ReviewerCandidate> | null;
+      if (
+        !r ||
+        typeof r.agentId !== "string" ||
+        typeof r.available !== "boolean" ||
+        typeof r.openReviews !== "number" ||
+        !Number.isFinite(r.openReviews)
+      ) {
+        return { ok: false, reason: "INVALID_INPUT" };
+      }
+      candidates.push({ agentId: r.agentId, available: r.available, openReviews: r.openReviews });
+    }
+    const exclude = input.exclude ?? [];
+    if (!Array.isArray(exclude) || exclude.some((e) => typeof e !== "string")) {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    const count = input.count === undefined ? 1 : input.count;
+    if (typeof count !== "number" || !Number.isInteger(count)) {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    return { ok: true, reviewers: pickReviewers(candidates, exclude as string[], count) };
   }
 
   /** Read shared task notes (flag KUMIRO_V14_SHARED_NOTES). */
