@@ -148,4 +148,5 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `MERKLE_SIGNING_KEY_PKCS8_B64` | N4  | API Worker | Khóa riêng `Ed25519` chuẩn PKCS#8 mã hóa base64 dùng để ký và ghim kiểm chứng Signed Tree Head (`STH`) của cây kiểm toán RFC 9162 Merkle WORM.                        |
 
 ## V14 wave 0.7
+
 - `KUMIRO_V14_BREAKER_TRANSIENT` (mặc định `"0"`, wake-daemon env & API Worker var): `"1"` thì ROOM_RATE_LIMIT chỉ hoãn wake (không trip, không mất event) và POST /ops/wake/breaker-reset phát event `breaker.reset` để daemon chạy lại room đang trip; tắt thì hành vi cũ.
