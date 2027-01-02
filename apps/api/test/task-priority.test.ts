@@ -32,6 +32,6 @@ describe("task priority (KUMIRO_V14_TASK_PRIORITY)", () => {
     expect(priorityScore({ id: "x", createdAtMs: 0 }, 1e12)).toBe(1400);
     const input = [{ id: "b" }, { id: "a" }];
     expect(orderTasks(input, 0).map((t) => t.id)).toEqual(["a", "b"]);
-    expect(input[0].id).toBe("b");
+    expect(input[0]?.id).toBe("b");
   });
 });
