@@ -1,5 +1,9 @@
 # Status
 
+## V14 audit and upgrade plan (2027-01-01)
+
+Current state after PR #232, ranked risks and the wave plan, written in Vietnamese: [v14/takeover-v2-upgrade-spec.md](v14/takeover-v2-upgrade-spec.md). The sections below record older states.
+
 ## Kumiro V3 release candidate
 
 Reviewed in December 2026. The V3 branches are stacked **drafts for owner review**, not an applied release. Do not merge from an old auto-merge statement. [Phase evidence](handoffs/codex-v3-report.md), [known limits](handoffs/codex-v3-blockers.md), [owner deployment and rollback runbook](deploy/kumiro-dev-runbook.md).
