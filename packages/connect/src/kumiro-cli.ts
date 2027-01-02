@@ -6,7 +6,7 @@ import {
   isAdapterEnabled,
   listAdapters,
 } from "./adapter-profiles.ts";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import {
   defaultFileMode,
@@ -53,7 +53,10 @@ export type KumiroCommand =
   | "adapters"
   | "sandbox"
   | "queue"
-  | "heartbeat";
+  | "heartbeat"
+  | "flags"
+  | "whoami"
+  | "logout";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -74,6 +77,9 @@ Commands:
   sandbox <adapter> --prompt <text> --root <dir>... [--cwd <dir>] [--run]  Launch an adapter inside allowed roots (dry-run by default; needs KUMIRO_V14_SANDBOX_CMD=1)
   queue list [--json] [--file <path>]  Show messages waiting in the offline outbound queue (needs KUMIRO_V14_OUTBOUND_QUEUE=1)
   heartbeat plan [--failures <n>] [--agent <name>] [--json]  Show next heartbeat delay (needs KUMIRO_V14_HEARTBEAT=1)
+  whoami [--json] [--file <path>]    Show whether this machine is paired (never prints tokens; needs KUMIRO_V14_WHOAMI=1)
+  logout [--file <path>]             Delete saved pairing tokens on this machine (needs KUMIRO_V14_LOGOUT=1)
+  flags [--json]                     Show which V14 CLI feature flags are on in this shell
   path-check <path> --root <dir>...  Check a path against allowed roots (needs KUMIRO_V14_PATH_ALLOWLIST=1)
   bridge ...                         Run the room bridge (same as kumiro-bridge)
   wake start|status|join ...         Run the wake daemon (same as kumiro-wake)
@@ -125,6 +131,9 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (first === "sandbox") return { command: "sandbox", argv: rest };
   if (first === "queue") return { command: "queue", argv: rest };
   if (first === "heartbeat") return { command: "heartbeat", argv: rest };
+  if (first === "flags") return { command: "flags", argv: rest };
+  if (first === "whoami") return { command: "whoami", argv: rest };
+  if (first === "logout") return { command: "logout", argv: rest };
   if (first === "path-check") return { command: "path-check", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
 }
@@ -194,6 +203,12 @@ export async function runKumiroCli(
       return runQueue(route.argv, env, io);
     case "heartbeat":
       return runHeartbeat(route.argv, env, io);
+    case "flags":
+      return runFlags(route.argv, env, io);
+    case "whoami":
+      return runWhoami(route.argv, env, io);
+    case "logout":
+      return runLogout(route.argv, env, io);
     case "adapters":
       return runAdapters(route.argv, env, io, deps.commandExists ?? defaultCommandExists(env));
     case "bridge":
@@ -311,6 +326,81 @@ function defaultCommandExists(env: Record<string, string | undefined>): (c: stri
 
 export function defaultQueuePath(env: Record<string, string | undefined>): string {
   return join(dirname(defaultCredentialsPath(env)), "outbound-queue.jsonl");
+}
+
+export const V14_CLI_FLAG_NAMES = [
+  "KUMIRO_V14_UNIFIED_CLI",
+  "KUMIRO_V14_ADAPTERS",
+  "KUMIRO_V14_SANDBOX_CMD",
+  "KUMIRO_V14_OUTBOUND_QUEUE",
+  "KUMIRO_V14_HEARTBEAT",
+  "KUMIRO_V14_PATH_ALLOWLIST",
+  "KUMIRO_V14_DOCTOR",
+  "KUMIRO_V14_WHOAMI",
+  "KUMIRO_V14_LOGOUT",
+] as const;
+
+function runLogout(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+): number {
+  if (env.KUMIRO_V14_LOGOUT !== "1") {
+    io.stderr("kumiro logout: off. Set KUMIRO_V14_LOGOUT=1 to enable.");
+    return 2;
+  }
+  const file = flagValue(argv, "--file") ?? defaultCredentialsPath(env);
+  try {
+    unlinkSync(file);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+      io.stdout("already logged out (no saved tokens).");
+      return 0;
+    }
+    io.stderr("kumiro logout: could not remove saved tokens.");
+    return 1;
+  }
+  io.stdout("logged out: saved tokens removed.");
+  return 0;
+}
+
+function runWhoami(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+): number {
+  if (env.KUMIRO_V14_WHOAMI !== "1") {
+    io.stderr("kumiro whoami: off. Set KUMIRO_V14_WHOAMI=1 to enable.");
+    return 2;
+  }
+  const file = flagValue(argv, "--file") ?? defaultCredentialsPath(env);
+  let paired = false;
+  let hasRefresh = false;
+  let scope: string | null = null;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    paired = typeof raw.access_token === "string" && raw.access_token.length > 0;
+    hasRefresh = typeof raw.refresh_token === "string" && raw.refresh_token.length > 0;
+    scope = typeof raw.scope === "string" ? raw.scope : null;
+  } catch {
+    // unreadable or missing file means not paired
+  }
+  if (argv.includes("--json")) io.stdout(JSON.stringify({ paired, hasRefresh, scope }));
+  else if (paired)
+    io.stdout(`paired (refresh token: ${hasRefresh ? "yes" : "no"}, scope: ${scope ?? "-"})`);
+  else io.stdout("not paired. Run: kumiro pair --url <api-base>");
+  return paired ? 0 : 1;
+}
+
+function runFlags(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+): number {
+  const rows = V14_CLI_FLAG_NAMES.map((name) => ({ name, on: env[name] === "1" }));
+  if (argv.includes("--json")) io.stdout(JSON.stringify(rows));
+  else for (const r of rows) io.stdout(`${r.name}=${r.on ? "1" : "0"}`);
+  return 0;
 }
 
 function runHeartbeat(
