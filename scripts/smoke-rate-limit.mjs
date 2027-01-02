@@ -104,7 +104,11 @@ function summarize(results) {
     counts[key] = (counts[key] ?? 0) + 1;
   }
   console.log(`Số request: ${results.length}`);
-  console.log(`Status: ${Object.entries(counts).map(([key, n]) => `${key}=${n}`).join(", ")}`);
+  console.log(
+    `Status: ${Object.entries(counts)
+      .map(([key, n]) => `${key}=${n}`)
+      .join(", ")}`,
+  );
   const first = results.findIndex((r) => r.status === 429);
   console.log(
     first === -1
