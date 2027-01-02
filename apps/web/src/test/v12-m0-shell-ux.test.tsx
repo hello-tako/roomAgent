@@ -194,7 +194,7 @@ describe("V12 M0 T007/T008 shell, CSP, and layout architecture", () => {
     saveSession({
       orgId: ORG_ID,
       token: "tok_placeholder_shell_ux",
-      expiresAt: "2027-01-01T00:00:00Z",
+      expiresAt: "2099-01-01T00:00:00Z",
       user: {
         id: "usr_v12_01",
         display_name: "Demo Operator",

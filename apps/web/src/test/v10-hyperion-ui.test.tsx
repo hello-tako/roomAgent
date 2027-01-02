@@ -217,7 +217,7 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
     saveSession({
       orgId: ORG_ID,
       token: "tok_v10_hyperion_test",
-      expiresAt: "2027-01-01T00:00:00Z",
+      expiresAt: "2099-01-01T00:00:00Z",
       user: {
         id: "usr_v10_01",
         display_name: "Alex Rivera",
