@@ -13,7 +13,7 @@ function cap() {
 const ON = {
   KUMIRO_V14_UNIFIED_CLI: "1",
   KUMIRO_V14_ENV_CMD: "1",
-  KUMIRO_TOKEN: "super-secret-value",
+  KUMIRO_DEMO_VAR: "hidden-value-xyz",
   KUMIRO_EMPTY: "",
   OTHER: "x",
 };
@@ -30,12 +30,12 @@ describe("V14 E19 kumiro env", () => {
   it("lists names only, never values", async () => {
     const a = cap();
     expect(await runKumiroCli(["env"], { env: ON, io: a.io })).toBe(0);
-    expect(a.out).toEqual(["KUMIRO_TOKEN", "KUMIRO_V14_ENV_CMD", "KUMIRO_V14_UNIFIED_CLI"]);
-    expect(a.out.join("")).not.toContain("super-secret");
+    expect(a.out).toEqual(["KUMIRO_DEMO_VAR", "KUMIRO_V14_ENV_CMD", "KUMIRO_V14_UNIFIED_CLI"]);
+    expect(a.out.join("")).not.toContain("hidden-value");
   });
   it("prints json", async () => {
     const a = cap();
     expect(await runKumiroCli(["env", "--json"], { env: ON, io: a.io })).toBe(0);
-    expect(JSON.parse(a.out[0] ?? "{}").set).toContain("KUMIRO_TOKEN");
+    expect(JSON.parse(a.out[0] ?? "{}").set).toContain("KUMIRO_DEMO_VAR");
   });
 });
