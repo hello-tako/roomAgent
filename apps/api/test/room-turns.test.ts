@@ -121,3 +121,12 @@ it("limits settings to an owner and counts concurrent sends once at the boundary
   const results = await Promise.all([say(0, 1), say(2, 3)]);
   expect(results.map((r) => r.decision).sort()).toEqual(["ALLOW", "DENY"]);
 });
+
+it("emits breaker.reset when an owner resets the wake breaker", async () => {
+  const { room, owner, roomId } = await setup();
+  const res = await room.configureLimits({ ...owner, roomId, resetWakeBreaker: true });
+  expect(res.decision).toBe("ALLOW");
+  const log = await room.eventsSince({ ...owner, roomId, afterSeq: 0 });
+  expect(log.decision).toBe("ALLOW");
+  expect(log.events.map((event) => event.type)).toContain("breaker.reset");
+});

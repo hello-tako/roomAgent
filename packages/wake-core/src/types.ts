@@ -68,6 +68,8 @@ export interface WakeBreakersConfig {
   max_review_rounds: number;
   max_wakes_per_minute_per_room: number;
   burst: number;
+  /** ROOM_RATE_LIMIT defers the wake instead of tripping the breaker. */
+  transient_rate_limit?: boolean;
 }
 
 export const DEFAULT_BREAKERS: WakeBreakersConfig = {
