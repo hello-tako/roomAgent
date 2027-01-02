@@ -58,7 +58,8 @@ export type KumiroCommand =
   | "whoami"
   | "logout"
   | "paths"
-  | "env";
+  | "env"
+  | "completion";
 
 const CONNECT_ALIASES = new Set(["connect", "install", "init", "doctor", "status"]);
 
@@ -82,6 +83,7 @@ Commands:
   whoami [--json] [--file <path>]    Show whether this machine is paired (never prints tokens; needs KUMIRO_V14_WHOAMI=1)
   logout [--file <path>]             Delete saved pairing tokens on this machine (needs KUMIRO_V14_LOGOUT=1)
   paths [--json]                     Show where this machine keeps pairing tokens and the outbound queue (needs KUMIRO_V14_PATHS_CMD=1)
+  completion <bash|zsh>              Print a shell completion script (needs KUMIRO_V14_COMPLETION=1)
   env [--json]                       List KUMIRO_* variable names set in this shell, values never shown (needs KUMIRO_V14_ENV_CMD=1)
   flags [--json]                     Show which V14 CLI feature flags are on in this shell
   path-check <path> --root <dir>...  Check a path against allowed roots (needs KUMIRO_V14_PATH_ALLOWLIST=1)
@@ -139,6 +141,7 @@ export function routeKumiroArgv(argv: readonly string[]): KumiroRoute {
   if (first === "whoami") return { command: "whoami", argv: rest };
   if (first === "paths") return { command: "paths", argv: rest };
   if (first === "env") return { command: "env", argv: rest };
+  if (first === "completion") return { command: "completion", argv: rest };
   if (first === "logout") return { command: "logout", argv: rest };
   if (first === "path-check") return { command: "path-check", argv: rest };
   return { command: "unknown", argv: [first, ...rest] };
@@ -219,6 +222,8 @@ export async function runKumiroCli(
       return runPaths(route.argv, env, io);
     case "env":
       return runEnv(route.argv, env, io);
+    case "completion":
+      return runCompletion(route.argv, env, io);
     case "adapters":
       return runAdapters(route.argv, env, io, deps.commandExists ?? defaultCommandExists(env));
     case "bridge":
@@ -367,6 +372,52 @@ function runEnv(
   if (argv.includes("--json")) io.stdout(JSON.stringify({ set: names }));
   else for (const n of names) io.stdout(n);
   return 0;
+}
+
+export const KUMIRO_COMPLETION_WORDS = [
+  "connect",
+  "bridge",
+  "wake",
+  "pair",
+  "path-check",
+  "adapters",
+  "sandbox",
+  "queue",
+  "heartbeat",
+  "flags",
+  "whoami",
+  "logout",
+  "paths",
+  "env",
+  "completion",
+  "doctor",
+  "status",
+  "version",
+  "help",
+];
+
+function runCompletion(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+): number {
+  if (env.KUMIRO_V14_COMPLETION !== "1") {
+    io.stderr("kumiro completion: off. Set KUMIRO_V14_COMPLETION=1 to enable.");
+    return 2;
+  }
+  const words = KUMIRO_COMPLETION_WORDS.join(" ");
+  const shell = argv[0];
+  if (shell === "bash") {
+    io.stdout(`complete -W "${words}" kumiro`);
+    return 0;
+  }
+  if (shell === "zsh") {
+    io.stdout("#compdef kumiro");
+    io.stdout(`_arguments '1: :(${words})'`);
+    return 0;
+  }
+  io.stderr("kumiro completion: usage: kumiro completion <bash|zsh>");
+  return 1;
 }
 
 function runPaths(
