@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { bindRepoToRoom, listRoomsForRepo, unbindRepoFromRoom } from "../src/github-bind-store";
+import {
+  bindRepoToRoom,
+  listBoundRoomsForEvent,
+  unbindRepoFromRoom,
+} from "../src/github-bind-store";
 
 function fakeD1() {
   const rows: { room: string; repo: string; created_at: number }[] = [];
@@ -33,21 +37,23 @@ describe("github bind store (KUMIRO_V14_GITHUB_APP)", () => {
   it("does nothing when the flag is off", async () => {
     const f = fakeD1();
     expect(await bindRepoToRoom({ DB: f.DB }, "r1", "A/B", 1)).toBeNull();
-    expect(await listRoomsForRepo({ DB: f.DB }, "a/b")).toEqual([]);
+    expect(await listBoundRoomsForEvent({ DB: f.DB }, "a/b", "1")).toEqual([]);
     expect(await unbindRepoFromRoom({ DB: f.DB }, "r1", "a/b")).toBe(false);
     expect(f.rows).toHaveLength(0);
   });
 
-  it("binds idempotently, lists by normalised repo, unbinds", async () => {
+  it("binds idempotently with a normalised repo and unbinds", async () => {
     const f = fakeD1();
     const env = { DB: f.DB, KUMIRO_V14_GITHUB_APP: "1" };
     expect(await bindRepoToRoom(env, "r1", "https://github.com/Foo/Bar.git", 1)).toBe("foo/bar");
     await bindRepoToRoom(env, "r1", "foo/bar", 2);
     await bindRepoToRoom(env, "r2", "foo/bar", 3);
-    expect(f.rows).toHaveLength(2);
-    expect(await listRoomsForRepo(env, "FOO/bar")).toEqual(["r1", "r2"]);
+    expect(f.rows.map((r) => [r.room, r.repo])).toEqual([
+      ["r1", "foo/bar"],
+      ["r2", "foo/bar"],
+    ]);
     expect(await unbindRepoFromRoom(env, "r1", "foo/bar")).toBe(true);
-    expect(await listRoomsForRepo(env, "foo/bar")).toEqual(["r2"]);
+    expect(f.rows.map((r) => r.room)).toEqual(["r2"]);
   });
 
   it("rejects invalid repo names and swallows D1 errors", async () => {
@@ -63,6 +69,6 @@ describe("github bind store (KUMIRO_V14_GITHUB_APP)", () => {
       },
     };
     expect(await bindRepoToRoom(bad, "r1", "a/b", 1)).toBeNull();
-    expect(await listRoomsForRepo(bad, "a/b")).toEqual([]);
+    expect(await listBoundRoomsForEvent(bad, "a/b", "1")).toEqual([]);
   });
 });

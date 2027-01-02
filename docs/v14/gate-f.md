@@ -10,7 +10,8 @@ plan → split → lease → PR → review → merge on one test repository.
 ## Preconditions (staging only)
 
 - Staging api/console/landing deployed from main (VITE_BRAND_ENV=staging-kumiro); staging D1 migrations applied up to latest.
-- All merged `KUMIRO_V14_*` flags set ON on staging only.
+- All merged `KUMIRO_V14_*` flags set ON on staging only, except those marked `KHÔNG`/`Không` in the Gate F
+  column of the V14 table in `docs/flags.md` (they either break an existing flow or have no runtime effect yet).
 - Test repository bound to the room (GitHub App bind), branch protection on.
 
 ## Steps and evidence

@@ -23,9 +23,11 @@ import {
   defaultCredentialsPath,
   pairDevice,
   saveTokensFile,
+  serializeTokens,
   type PairDeps,
   type PairTokens,
 } from "./pair.ts";
+import { KUMIRO_KEYCHAIN_FLAG, openTokenStore, type Exec } from "./token-store.ts";
 
 /**
  * V14 P5 (lane E1): unified `kumiro` entry point.
@@ -71,7 +73,7 @@ Commands:
   connect [install|init|doctor] ...  Configure Kumiro MCP for coding agents (same as kumiro-connect)
   install | init | doctor | status   Shortcuts for "kumiro connect <command>"
   adapters [--json]                  List agent CLI adapters and whether each is on PATH (needs KUMIRO_V14_ADAPTERS=1)
-  pair --url <api-base> [--room <id>]  Pair this machine via device flow (saves tokens, mode 0600)
+  pair --url <api-base> [--room <id>]  Pair this machine via device flow (saves tokens, mode 0600; OS keychain with KUMIRO_V14_KEYCHAIN=1)
   sandbox <adapter> --prompt <text> --root <dir>... [--cwd <dir>] [--run]  Launch an adapter inside allowed roots (dry-run by default; needs KUMIRO_V14_SANDBOX_CMD=1)
   queue list [--json] [--file <path>]  Show messages waiting in the offline outbound queue (needs KUMIRO_V14_OUTBOUND_QUEUE=1)
   heartbeat plan [--failures <n>] [--agent <name>] [--json]  Show next heartbeat delay (needs KUMIRO_V14_HEARTBEAT=1)
@@ -93,6 +95,9 @@ export interface KumiroCliDeps {
   pair?: PairDeps;
   commandExists?: (command: string) => boolean;
   saveTokens?: (path: string, tokens: PairTokens) => Promise<void>;
+  /** Test hooks for the E3 keychain path of `kumiro pair` (KUMIRO_V14_KEYCHAIN=1). */
+  keychainExec?: Exec;
+  platform?: string;
   spawnCmd?: (
     command: string,
     args: string[],
@@ -221,6 +226,15 @@ function flagValue(argv: readonly string[], name: string): string | undefined {
   return i >= 0 ? argv[i + 1] : undefined;
 }
 
+/** Keychain account for a pairing: the API origin, so separate environments do not collide. */
+function pairAccount(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return baseUrl;
+  }
+}
+
 async function runPair(
   argv: readonly string[],
   env: Record<string, string | undefined>,
@@ -244,8 +258,25 @@ async function runPair(
         },
       },
     );
-    await (deps.saveTokens ?? saveTokensFile)(out, tokens);
-    io.stdout(`Paired. Credentials saved to ${out}`);
+    if (deps.saveTokens || env[KUMIRO_KEYCHAIN_FLAG] !== "1") {
+      await (deps.saveTokens ?? saveTokensFile)(out, tokens);
+      io.stdout(`Paired. Credentials saved to ${out}`);
+      return 0;
+    }
+    // E3: keychain when available; the store falls back to the same 0600 file otherwise.
+    const store = await openTokenStore({
+      account: pairAccount(baseUrl),
+      filePath: out,
+      env,
+      platform: deps.platform,
+      exec: deps.keychainExec,
+    });
+    await store.set(serializeTokens(tokens));
+    io.stdout(
+      store.kind === "keychain" && !existsSync(out)
+        ? "Paired. Credentials saved to the OS keychain (service kumiro-cli)."
+        : `Paired. Credentials saved to ${out}`,
+    );
     return 0;
   } catch (e) {
     io.stderr(`kumiro pair: ${e instanceof Error ? e.message : String(e)}`);
@@ -297,7 +328,7 @@ export function defaultQueuePath(env: Record<string, string | undefined>): strin
   return join(dirname(defaultCredentialsPath(env)), "outbound-queue.jsonl");
 }
 
-export const KUMIRO_V14_CLI_FLAGS = [
+export const V14_CLI_FLAG_NAMES = [
   "KUMIRO_V14_UNIFIED_CLI",
   "KUMIRO_V14_ADAPTERS",
   "KUMIRO_V14_SANDBOX_CMD",
@@ -366,7 +397,7 @@ function runFlags(
   env: Record<string, string | undefined>,
   io: CliIo,
 ): number {
-  const rows = KUMIRO_V14_CLI_FLAGS.map((name) => ({ name, on: env[name] === "1" }));
+  const rows = V14_CLI_FLAG_NAMES.map((name) => ({ name, on: env[name] === "1" }));
   if (argv.includes("--json")) io.stdout(JSON.stringify(rows));
   else for (const r of rows) io.stdout(`${r.name}=${r.on ? "1" : "0"}`);
   return 0;

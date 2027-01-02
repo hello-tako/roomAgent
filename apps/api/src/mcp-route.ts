@@ -22,6 +22,7 @@ import { type GitHubClientFactory } from "./mcp/tools-artifact-submit";
 import { registerRoomContextTools } from "./mcp/tools-context";
 import { registerRepoMemoryGlassBoxTools } from "./mcp/tools-misc";
 import { registerTaskTools } from "./mcp/tools-task";
+import { registerTaskReviewTool } from "./mcp/tools-task-review";
 import { registerArtifactReadReviewTools } from "./mcp/tools-artifact-review";
 import { HEX_64_RE } from "./mcp/schemas";
 import { gateModernMcpRequest, MODERN_MCP_REVISION } from "./mcp-current-compat";
@@ -62,8 +63,10 @@ import {
   MCP_TOOL_PERMISSION_REQUIREMENTS,
   V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS,
   V9_GLASSBOX_MCP_TOOL_REQUIREMENTS,
+  V14_MCP_TOOLS,
   W2_MCP_TOOL_REQUIREMENTS,
   toolPermissionRequirement,
+  v14McpToolEnabled,
 } from "./mcp/permissions";
 
 export {
@@ -142,6 +145,7 @@ function buildMcpServer(
   registerRoomContextTools(server, env, employee);
 
   registerTaskTools(server, env, employee, requestUrl);
+  registerTaskReviewTool(server, env, employee);
 
   registerArtifactReadReviewTools(server, env, employee, requestUrl, githubClientFactory);
 
@@ -1164,6 +1168,7 @@ export function registerMcpRoutes(
         toolName !== null &&
         Object.hasOwn(V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS, toolName) &&
         v10MeshEnabled;
+      const v14Tool = toolName !== null && v14McpToolEnabled(c.env, toolName);
       const allowed = permittedToolsFor(employee);
       const w2Allowed =
         w2MemorySearchTool &&
@@ -1193,6 +1198,13 @@ export function registerMcpRoutes(
         (toolName !== "finops_route_model" ||
           callArgs?.commit === false ||
           employee.permissions.has("room.message.send"));
+      const v14Allowed =
+        v14Tool &&
+        employee !== null &&
+        (V14_MCP_TOOLS[toolName!]?.requirement.permissions.every((p) =>
+          employee.permissions.has(p),
+        ) ??
+          false);
       if (
         employee?.authKind === "gateway_token" &&
         toolName &&
@@ -1202,7 +1214,8 @@ export function registerMcpRoutes(
             !(await gatewayActionAllowed(c.env, employee, toolName, params?.arguments)))) ||
           (w2MemorySearchTool && !w2Allowed) ||
           (v9GlassBoxTool && !v9GlassBoxAllowed) ||
-          (v10MeshTool && !v10MeshAllowed))
+          (v10MeshTool && !v10MeshAllowed) ||
+          (v14Tool && !v14Allowed))
       ) {
         const denyCode = employee.dpopBinding ? "SCOPE_ATTENUATED_DENIED" : "insufficient_scope";
         const response = jsonRpcError(rpcId, -32003, denyCode, 403, {
@@ -1242,7 +1255,8 @@ export function registerMcpRoutes(
         (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) ||
         (w2MemorySearchTool && !w2Allowed) ||
         (v9GlassBoxTool && !v9GlassBoxAllowed) ||
-        (v10MeshTool && !v10MeshAllowed)
+        (v10MeshTool && !v10MeshAllowed) ||
+        (v14Tool && !v14Allowed)
       ) {
         const denial = employee
           ? forbiddenToolCallError(toolName!)

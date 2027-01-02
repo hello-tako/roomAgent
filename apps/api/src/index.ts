@@ -24,6 +24,7 @@ import { registerMcpRoutes } from "./mcp-route";
 import { registerWorkflowStartRoutes } from "./workflow-start-route";
 import { registerGitHubWebhookRoutes } from "./github-webhook";
 import { registerGitHubMergeRoutes } from "./github-merge-route";
+import { registerGitHubBindRoutes } from "./github-bind-route";
 import { registerAgentStreamRoutes } from "./agent-stream-route";
 import {
   applyCors,
@@ -1205,6 +1206,7 @@ registerControlPlaneRoutes(app);
 registerRoomChatRoutes(app);
 registerGitHubWebhookRoutes(app);
 registerGitHubMergeRoutes(app);
+registerGitHubBindRoutes(app);
 registerAgentStreamRoutes(app);
 registerMcpRoutes(app);
 registerBillingRoutes(app);
