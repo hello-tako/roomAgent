@@ -228,6 +228,7 @@ interface TaskEnv {
   KUMIRO_V14_TASK_TEMPLATES?: string;
   KUMIRO_V14_TASK_WORKTREE?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
+  KUMIRO_V14_TASK_MEMBERSHIP?: string;
 }
 
 export interface TaskCommand {
@@ -2733,6 +2734,26 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return { notified };
   }
 
+  /**
+   * Room membership rule for employees on task create and task commands.
+   * KUMIRO_V14_TASK_MEMBERSHIP=1 refuses. Otherwise shadow mode: log one line
+   * (ids only, never task content) and let the command proceed as before.
+   */
+  private refuseNonMember(command: TaskCommand, roomId: string, taskId: string | null): boolean {
+    if (this.env.KUMIRO_V14_TASK_MEMBERSHIP === "1") return true;
+    console.warn(
+      JSON.stringify({
+        event: "task.membership_shadow_deny",
+        org_id: command.orgId,
+        room_id: roomId,
+        task_id: taskId,
+        actor_id: command.actorId,
+        command: command.command,
+      }),
+    );
+    return false;
+  }
+
   private async create(command: TaskCommand, taskId: string): Promise<TaskResult> {
     const decision = await this.authorize(command, "task.create", command.orgId, null);
     if (decision.decision === "DENY") {
@@ -2744,6 +2765,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
         command.roomId,
         command.actorId,
       );
+      if (!roomCheck.isMember && this.refuseNonMember(command, command.roomId, null)) {
+        return denied("NOT_MEMBER");
+      }
       if (roomCheck.roomState === "paused") {
         return denied("ROOM_PAUSED");
       }
@@ -2877,7 +2901,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
         current.room_id,
         command.actorId,
       );
-      if (typed && !roomCheck.isMember) return denied("NOT_MEMBER", current);
+      // Typed plan tasks already require membership, with or without the flag.
+      if (
+        !roomCheck.isMember &&
+        (typed || this.refuseNonMember(command, current.room_id, current.id))
+      ) {
+        return denied("NOT_MEMBER", current);
+      }
       if (roomCheck.roomState === "paused") {
         return denied("ROOM_PAUSED", current);
       }

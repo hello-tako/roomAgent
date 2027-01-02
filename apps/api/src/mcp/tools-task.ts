@@ -30,6 +30,15 @@ import {
 
 const MAX_MCP_ARTIFACT_BYTES = 25 * 1_048_576;
 
+// MCP maps NOT_MEMBER to FORBIDDEN. With KUMIRO_V14_TASK_MEMBERSHIP=1, also return
+// TaskDO's reason (as task_plan does). Flag off keeps the payload unchanged.
+function membershipDetail(env: Env, reason: string): { reason: string } | undefined {
+  const flags = env as unknown as { KUMIRO_V14_TASK_MEMBERSHIP?: string };
+  return flags.KUMIRO_V14_TASK_MEMBERSHIP === "1" && reason === "NOT_MEMBER"
+    ? { reason }
+    : undefined;
+}
+
 export function registerTaskTools(
   server: McpServer,
   env: Env,
@@ -132,7 +141,12 @@ export function registerTaskTools(
         });
         if (created.decision !== "ALLOW" || !created.taskId) {
           const mapped = mapTaskDeny(created.reason);
-          return toolErr(mapped.code, mapped.message);
+          return toolErr(
+            mapped.code,
+            mapped.message,
+            undefined,
+            membershipDetail(env, created.reason),
+          );
         }
         let finalState = created.state;
         let assigneeId: string | null = null;
@@ -455,7 +469,12 @@ export function registerTaskTools(
         });
         if (updated.decision !== "ALLOW") {
           const mapped = mapTaskDeny(updated.reason);
-          return toolErr(mapped.code, mapped.message);
+          return toolErr(
+            mapped.code,
+            mapped.message,
+            undefined,
+            membershipDetail(env, updated.reason),
+          );
         }
         if (!updated.duplicate && args.note?.trim()) {
           const target = await env.DB.prepare(
@@ -545,7 +564,12 @@ export function registerTaskTools(
         }
         if (handed.decision !== "ALLOW") {
           const mapped = mapTaskDeny(handed.reason);
-          return toolErr(mapped.code, mapped.message);
+          return toolErr(
+            mapped.code,
+            mapped.message,
+            undefined,
+            membershipDetail(env, handed.reason),
+          );
         }
         if (!handed.duplicate && args.reason.trim()) {
           const target = await env.DB.prepare(
