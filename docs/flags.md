@@ -148,4 +148,5 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `MERKLE_SIGNING_KEY_PKCS8_B64` | N4  | API Worker | Khóa riêng `Ed25519` chuẩn PKCS#8 mã hóa base64 dùng để ký và ghim kiểm chứng Signed Tree Head (`STH`) của cây kiểm toán RFC 9162 Merkle WORM.                        |
 
 ## V14 wave 0.8
+
 - `KUMIRO_V14_MERGE_POLICY` (mặc định `"0"`, TaskDO var): `"1"` thì merge qua GitHub App tôn trọng completion_policy — QA_SECURITY/HUMAN_FINAL thiếu evidence bị chặn trước khi gọi GitHub (COMPLETION_POLICY_EVIDENCE_REQUIRED), ARTIFACT_APPROVED ghi approval final của người merge (Q20); tắt thì shadow log task.merge_policy_shadow_deny, hành vi cũ.
