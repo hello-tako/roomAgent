@@ -28,7 +28,12 @@ function setup(delay = 0, config: ConstructorParameters<typeof WakeDispatcher>[3
       return {};
     },
   };
-  const dispatcher = new WakeDispatcher(store, "room_1", new Map([["emp_1", { client, adapter }]]), config);
+  const dispatcher = new WakeDispatcher(
+    store,
+    "room_1",
+    new Map([["emp_1", { client, adapter }]]),
+    config,
+  );
   return { store, calls, notes, dispatcher };
 }
 it("AC-01 coalesces after the last of two pings 300 ms apart", async () => {

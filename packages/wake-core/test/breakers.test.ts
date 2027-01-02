@@ -1,11 +1,5 @@
 import { it, expect } from "vitest";
-import {
-  admit,
-  DEFAULT_BREAKERS,
-  initialChain,
-  observe,
-  rateLimitRetryMs,
-} from "../src/index.js";
+import { admit, DEFAULT_BREAKERS, initialChain, observe, rateLimitRetryMs } from "../src/index.js";
 const msg = (seq: number, actor_id = "a") => ({
   seq,
   actor_id,
