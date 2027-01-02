@@ -66,6 +66,7 @@ import {
   type TemplateNode,
 } from "./task-templates";
 import { pickReviewers, reviewerPickEnabled, type ReviewerCandidate } from "./task-reviewer-pick";
+import { evaluateSla, taskSlaEnabled, type SlaVerdict } from "./task-sla";
 import { planTaskWorktree, taskWorktreeEnabled, type TaskWorktreePlan } from "./task-worktree";
 import { criticalPath, dagProgress, type DagProgress } from "./task-dag-progress";
 import { DurableObject } from "cloudflare:workers";
@@ -229,6 +230,7 @@ interface TaskEnv {
   KUMIRO_V14_TASK_TEMPLATES?: string;
   KUMIRO_V14_TASK_WORKTREE?: string;
   KUMIRO_V14_REVIEWER_PICK?: string;
+  KUMIRO_V14_TASK_SLA?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
 
@@ -4637,6 +4639,31 @@ export class TaskDO extends DurableObject<TaskEnv> {
       return { ok: false, reason: "INVALID_INPUT" };
     }
     return { ok: true, reviewers: pickReviewers(candidates, exclude as string[], count) };
+  }
+
+  /** Stateless SLA verdict for a caller-supplied deadline (flag KUMIRO_V14_TASK_SLA). Writes nothing. */
+  async evaluateTaskSla(input: {
+    orgId: string;
+    deadlineMs: unknown;
+    nowMs?: unknown;
+    done?: unknown;
+  }): Promise<{ ok: true; verdict: SlaVerdict } | { ok: false; reason: string }> {
+    if (!taskSlaEnabled(this.env.KUMIRO_V14_TASK_SLA)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    if (typeof input.deadlineMs !== "number" || !Number.isFinite(input.deadlineMs)) {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    const nowMs = input.nowMs === undefined ? Date.now() : input.nowMs;
+    if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    if (input.done !== undefined && typeof input.done !== "boolean") {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    return { ok: true, verdict: evaluateSla(input.deadlineMs, nowMs, input.done === true) };
   }
 
   /** Read shared task notes (flag KUMIRO_V14_SHARED_NOTES). */
