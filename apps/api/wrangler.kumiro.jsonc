@@ -157,6 +157,11 @@
     "OBSERVABILITY_LOGS": "enabled",
     "W1_SECURITY_HARDENING_ENABLED": "1",
     "V7_GATEWAY_ENABLED": "0",
+    // Wave0 0.6 (Q3): chuẩn bị bật rate limit. Merge file này + deploy prod lần tới sẽ BẬT rate limit.
+    // Chỉ deploy sau khi smoke staging đạt (scripts/smoke-rate-limit.mjs) và có lệnh của chủ.
+    // Rollback: đặt "0" rồi deploy. Đừng xóa dòng: keep_vars sẽ giữ giá trị "1" trên Worker.
+    "W1_RATE_LIMIT_ENABLED": "1",
+    "V9_EDGE_PERF_ENABLED": "1",
   },
   "observability": {
     "enabled": true,
