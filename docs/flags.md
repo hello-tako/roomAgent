@@ -146,3 +146,7 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `ANALYTICS_INGEST_SECRET`      | W7  | API Worker | Khóa HMAC-SHA256 riêng (`>= 16` ký tự) cho chữ ký `x-kumiro-analytics-signature` tại `POST /v1/analytics/funnel`.                                                     |
 | `KMS_MASTER_KEK`               | N4  | API Worker | Khóa chủ Master KEK (`>= 16` ký tự, dẫn xuất HKDF-SHA256, `kek_id = kek_master_v2`) để bọc Per-Org AES-256-GCM DEK (`enc:v2:`); fallback về `WEBHOOK_ENCRYPTION_KEY`. |
 | `MERKLE_SIGNING_KEY_PKCS8_B64` | N4  | API Worker | Khóa riêng `Ed25519` chuẩn PKCS#8 mã hóa base64 dùng để ký và ghim kiểm chứng Signed Tree Head (`STH`) của cây kiểm toán RFC 9162 Merkle WORM.                        |
+
+## V14 wave 0.8
+
+- `KUMIRO_V14_MERGE_POLICY` (mặc định `"0"`, TaskDO var): `"1"` thì merge qua GitHub App tôn trọng completion_policy — QA_SECURITY/HUMAN_FINAL thiếu evidence bị chặn trước khi gọi GitHub (COMPLETION_POLICY_EVIDENCE_REQUIRED), ARTIFACT_APPROVED ghi approval final của người merge (Q20); tắt thì shadow log task.merge_policy_shadow_deny, hành vi cũ.

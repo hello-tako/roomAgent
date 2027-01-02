@@ -1,6 +1,7 @@
+import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createStudio,
   hire,
@@ -63,7 +64,13 @@ async function generatedPrivateKey(): Promise<string> {
   );
 }
 
-async function fixture(name: string): Promise<Fixture> {
+async function fixture(
+  name: string,
+  opts?: {
+    completionPolicy?: "NONE" | "ARTIFACT_APPROVED" | "QA_SECURITY" | "HUMAN_FINAL";
+    mergePolicy?: boolean;
+  },
+): Promise<Fixture> {
   const studio = await createStudio(name);
   const worker = await hire(studio.store, studio.org.id, `${name} worker`);
   const employeeRole = await studio.store.getRoleByCode(studio.org.id, "employee");
@@ -106,9 +113,15 @@ async function fixture(name: string): Promise<Fixture> {
     objective: "Merge a GitHub PR only when server-side gates pass.",
     roomId: room.id,
     dependsOn: [],
-    completionPolicy: "NONE",
+    completionPolicy: opts?.completionPolicy ?? "NONE",
   });
   if (task.decision !== "ALLOW" || !task.taskId) throw new Error("Task creation failed");
+  if (opts?.mergePolicy) {
+    await runInDurableObject(taskStub(studio.org.id), (instance) => {
+      const h = instance as unknown as { env: Record<string, unknown> };
+      h.env = { ...h.env, KUMIRO_V14_MERGE_POLICY: "1" };
+    });
+  }
   const claim = await taskStub(studio.org.id).claim({
     orgId: studio.org.id,
     employeeId: worker.id,
@@ -358,6 +371,108 @@ describe("GitHub Approve & Merge route", () => {
     expect(body.error.code).toBe("MERGE_BLOCKED");
     expect(body.error.reasons).toContain("LEASE_SCOPE_VIOLATION");
     expect(f.mergeCalls).toHaveLength(0);
+  });
+
+  it.each(["QA_SECURITY", "HUMAN_FINAL"] as const)(
+    "blocks a %s task without policy evidence when the merge policy flag is on",
+    async (completionPolicy) => {
+      const f = await fixture(`GitHub merge policy ${completionPolicy}`, {
+        completionPolicy,
+        mergePolicy: true,
+      });
+      const response = await postMerge(f);
+      expect(response.status).toBe(409);
+      const body = await response.json<{ error: { reasons: string[] } }>();
+      expect(body.error.reasons).toContain("COMPLETION_POLICY_EVIDENCE_REQUIRED");
+      expect(f.mergeCalls).toHaveLength(0);
+      const task = await env.DB.prepare("SELECT state FROM tasks WHERE org_id = ? AND id = ?")
+        .bind(f.orgId, f.taskId)
+        .first<{ state: string }>();
+      expect(task?.state).toBe("REVIEW");
+    },
+  );
+
+  it("records the owner's merge as the final approval of an ARTIFACT_APPROVED task", async () => {
+    const f = await fixture("GitHub merge policy artifact approved", {
+      completionPolicy: "ARTIFACT_APPROVED",
+      mergePolicy: true,
+    });
+    const response = await postMerge(f);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ merged: true, task_completed: true });
+    const finals = await env.DB.prepare(
+      "SELECT decision, actor_id FROM approvals WHERE org_id = ? AND artifact_id = ? AND kind = 'final'",
+    )
+      .bind(f.orgId, f.artifactId)
+      .all<{ decision: string; actor_id: string }>();
+    expect(finals.results).toEqual([{ decision: "PASS", actor_id: f.org.createdByUserId }]);
+  });
+
+  it("only logs a shadow deny for a QA_SECURITY task while the merge policy flag is off", async () => {
+    const f = await fixture("GitHub merge policy shadow", { completionPolicy: "QA_SECURITY" });
+    const warn = vi.spyOn(console, "warn");
+    try {
+      const response = await postMerge(f);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ merged: true, task_completed: true });
+      const shadowDenies = warn.mock.calls.filter((args) =>
+        JSON.stringify(args).includes("task.merge_policy_shadow_deny"),
+      );
+      expect(shadowDenies).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("merges a QA_SECURITY task with review and security evidence when the flag is on", async () => {
+    const f = await fixture("GitHub merge policy evidence", {
+      completionPolicy: "QA_SECURITY",
+      mergePolicy: true,
+    });
+    const artifact = await env.DB.prepare(
+      "SELECT canonical_version FROM artifacts WHERE org_id = ? AND id = ?",
+    )
+      .bind(f.orgId, f.artifactId)
+      .first<{ canonical_version: number }>();
+    if (!artifact) throw new Error("Artifact row is missing");
+    const uuid = () => crypto.randomUUID().replaceAll("-", "");
+    await env.DB.prepare(
+      `INSERT INTO reviews
+         (id, org_id, artifact_id, artifact_version, reviewer_type, reviewer_id, result,
+          policy_version, idempotency_key, created_at)
+       VALUES (?, ?, ?, ?, 'human', ?, 'PASS', 1, ?, ?)`,
+    )
+      .bind(
+        `rev_${uuid()}`,
+        f.orgId,
+        f.artifactId,
+        artifact.canonical_version,
+        f.org.createdByUserId,
+        `gh_review_${uuid()}`,
+        new Date().toISOString(),
+      )
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO approvals
+         (id, org_id, artifact_id, artifact_version, kind, decision, reason, actor_type, actor_id,
+          policy_version, idempotency_key, created_at)
+       VALUES (?, ?, ?, ?, 'security', 'PASS', 'ALLOWED', 'human', ?, 1, ?, ?)`,
+    )
+      .bind(
+        `apr_${uuid()}`,
+        f.orgId,
+        f.artifactId,
+        artifact.canonical_version,
+        f.org.createdByUserId,
+        `gh_security_${uuid()}`,
+        new Date().toISOString(),
+      )
+      .run();
+
+    const response = await postMerge(f);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ merged: true, task_completed: true });
+    expect(f.mergeCalls).toHaveLength(1);
   });
 
   it("squash-merges with the verified SHA, completes the task, releases leases and is idempotent", async () => {
