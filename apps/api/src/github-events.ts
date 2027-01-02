@@ -107,6 +107,17 @@ export function parseGitHubEvent(event: string, payload: unknown): GitHubMeshEve
       onPullRequest: isObj(payload.issue.pull_request),
     };
   }
+  if (
+    event === "pull_request_review_comment" &&
+    action === "created" &&
+    isObj(payload.pull_request)
+  ) {
+    const number = payload.pull_request.number;
+    if (typeof number !== "number") return null;
+    // Bot inline comments never wake a room (loop guard); bodies are untrusted and never copied.
+    if (isObj(payload.sender) && payload.sender.type === "Bot") return null;
+    return { kind: "comment_added", repo, number, onPullRequest: true };
+  }
   return null;
 }
 
