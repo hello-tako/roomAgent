@@ -58,17 +58,46 @@ export async function unbindRepoFromRoom(
   }
 }
 
-/** Room ids bound to the repo of a webhook event; [] when off, unbound, or on error. */
-export async function listRoomsForRepo(env: unknown, repoInput: string): Promise<string[]> {
+/** A room allowed to receive a GitHub event, with the org needed to address its RoomDO. */
+export interface BoundRoom {
+  orgId: string;
+  roomId: string;
+}
+
+const INSTALLATION_ID = /^\d{1,20}$/;
+
+/**
+ * Rooms that may receive an event for `repo` delivered under `installationId`. A binding row alone is
+ * not enough: the room and its org must be active and the org must have linked the repo (org_repos)
+ * under that same, non-revoked installation. Otherwise any org could bind someone else's repo and
+ * read its events. Returns [] when off, unbound, not linked, or on error.
+ */
+export async function listBoundRoomsForEvent(
+  env: unknown,
+  repoInput: string,
+  installationId: string,
+): Promise<BoundRoom[]> {
   const db = dbOf(env);
   const repo = normalizeRepoFullName(repoInput);
-  if (!db || !repo) return [];
+  if (!db || !repo || !INSTALLATION_ID.test(installationId)) return [];
   try {
     const res = await db
-      .prepare("SELECT room FROM v14_github_room_bindings WHERE repo = ? ORDER BY room LIMIT 100")
-      .bind(repo)
-      .all<{ room: string }>();
-    return (res.results ?? []).map((r) => r.room);
+      .prepare(
+        `SELECT b.room AS room_id, r.org_id AS org_id
+           FROM v14_github_room_bindings b
+           JOIN rooms r ON r.id = b.room AND r.status = 'active'
+           JOIN organizations g ON g.id = r.org_id AND g.status = 'active'
+           JOIN org_repos o
+             ON o.org_id = r.org_id AND o.repo_full_name = b.repo AND o.installation_id = ?
+           JOIN github_installations i
+             ON i.org_id = o.org_id AND i.installation_id = o.installation_id AND i.revoked_at IS NULL
+          WHERE b.repo = ?
+          ORDER BY b.room
+          LIMIT 100`,
+      )
+      .bind(installationId, repo)
+      .all<{ room_id: string; org_id: string }>();
+    return (res.results ?? []).map((r) => ({ orgId: r.org_id, roomId: r.room_id }));
   } catch {
     return [];
   }

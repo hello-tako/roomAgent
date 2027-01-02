@@ -1,8 +1,9 @@
 // V14 F4 piece 3: fan a verified GitHub webhook out to bound rooms as task / artifact drafts.
 // Flags: KUMIRO_V14_GITHUB_APP and KUMIRO_V14_GITHUB_TASKS must both be "1". Creating the real task/artifact is an
 // injected sink (lane D/B wiring); with no sink registered this is a no-op.
-import { listRoomsForRepo } from "./github-bind-store";
-import { parseGitHubEvent } from "./github-events";
+// Rooms are resolved per installation (takeover K3), same rule as github-mesh-dispatch.ts.
+import { listBoundRoomsForEvent, type BoundRoom } from "./github-bind-store";
+import { githubInstallationId, parseGitHubEvent } from "./github-events";
 import {
   githubEventToArtifactDraft,
   githubEventToTaskDraft,
@@ -12,7 +13,7 @@ import {
 } from "./github-task";
 
 export type GitHubDraft = GitHubTaskDraft | GitHubArtifactDraft;
-export type GitHubTaskSink = (room: string, draft: GitHubDraft) => Promise<void> | void;
+export type GitHubTaskSink = (target: BoundRoom, draft: GitHubDraft) => Promise<void> | void;
 
 export interface GitHubTaskFlags {
   KUMIRO_V14_GITHUB_APP?: string;
@@ -37,8 +38,9 @@ export async function dispatchGitHubTaskEvent(
   try {
     const ev = parseGitHubEvent(eventName, payload);
     const draft = ev ? (githubEventToTaskDraft(ev) ?? githubEventToArtifactDraft(ev)) : null;
-    if (!ev || !draft) return 0;
-    const rooms = await listRoomsForRepo(env as never, ev.repo);
+    const installationId = githubInstallationId(payload);
+    if (!ev || !draft || !installationId) return 0;
+    const rooms = await listBoundRoomsForEvent(env, ev.repo, installationId);
     let handled = 0;
     for (const room of rooms) {
       try {

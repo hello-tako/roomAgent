@@ -139,9 +139,14 @@ export function defaultCredentialsPath(env: Record<string, string | undefined>):
   return join(dir, "kumiro", "pair.json");
 }
 
-/** Writes tokens with owner-only permissions. Keychain storage is E3. */
+/** Serialized form stored for `kumiro pair`, identical for the file and the keychain. */
+export function serializeTokens(tokens: PairTokens): string {
+  return `${JSON.stringify(tokens, null, 2)}\n`;
+}
+
+/** Writes tokens with owner-only permissions. The keychain path (E3) lives in kumiro-cli. */
 export async function saveTokensFile(path: string, tokens: PairTokens): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${JSON.stringify(tokens, null, 2)}\n`, { mode: 0o600 });
+  await writeFile(path, serializeTokens(tokens), { mode: 0o600 });
   await chmod(path, 0o600);
 }

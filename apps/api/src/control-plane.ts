@@ -3390,7 +3390,7 @@ async function requireActor(
   return { ok: true, orgId, actorType: "employee", actorId: employeeId, token };
 }
 
-async function requireManagerActor(
+export async function requireManagerActor(
   c: Ctx,
 ): Promise<
   | { ok: true; orgId: string; actorType: "human" | "employee"; actorId: string; token: string }

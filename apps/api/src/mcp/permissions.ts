@@ -69,12 +69,29 @@ export const V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS: Record<string, ToolPermiss
   kumiro_identity: { kind: "none", permissions: [] },
 };
 
+/** V14 tools. Each one is registered and callable only while its flag is exactly "1". */
+export const V14_MCP_TOOLS: Record<
+  string,
+  { flag: string; requirement: ToolPermissionRequirement }
+> = {
+  task_review: {
+    flag: "KUMIRO_V14_TASK_REVIEW",
+    requirement: { kind: "all", permissions: ["artifact.review"] },
+  },
+};
+
+export function v14McpToolEnabled(env: unknown, toolName: string): boolean {
+  const tool = Object.hasOwn(V14_MCP_TOOLS, toolName) ? V14_MCP_TOOLS[toolName] : undefined;
+  return !!tool && (env as Record<string, unknown> | null | undefined)?.[tool.flag] === "1";
+}
+
 export function toolPermissionRequirement(toolName: string): ToolPermissionRequirement | undefined {
   return (
     MCP_TOOL_PERMISSION_REQUIREMENTS[toolName] ??
     W2_MCP_TOOL_REQUIREMENTS[toolName] ??
     V9_GLASSBOX_MCP_TOOL_REQUIREMENTS[toolName] ??
-    V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS[toolName]
+    V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS[toolName] ??
+    (Object.hasOwn(V14_MCP_TOOLS, toolName) ? V14_MCP_TOOLS[toolName]?.requirement : undefined)
   );
 }
 

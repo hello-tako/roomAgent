@@ -120,3 +120,15 @@ export function parseGitHubEvent(event: string, payload: unknown): GitHubMeshEve
   }
   return null;
 }
+
+/** GitHub App installation id of a webhook payload as a decimal string, or null. */
+export function githubInstallationId(payload: unknown): string | null {
+  const id = isObj(payload) && isObj(payload.installation) ? payload.installation.id : undefined;
+  const text =
+    typeof id === "number" && Number.isSafeInteger(id) && id > 0
+      ? String(id)
+      : typeof id === "string"
+        ? id
+        : "";
+  return /^\d{1,20}$/.test(text) ? text : null;
+}

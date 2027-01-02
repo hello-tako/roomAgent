@@ -137,6 +137,17 @@ export function mapTaskDeny(reason: string): { code: McpErrorCode; message: stri
       };
     case "NO_SELF_APPROVAL":
       return { code: "SELF_APPROVAL", message: "Authors cannot approve their own work." };
+    // V14 D3 review gate (KUMIRO_V14_TASK_REVIEW): reviews are recorded with task_review.
+    case "NEEDS_APPROVAL":
+      return {
+        code: "TASK_STATE",
+        message: "Task needs more reviewer approvals (task_review) before it can be approved.",
+      };
+    case "CHANGES_REQUESTED":
+      return {
+        code: "TASK_STATE",
+        message: "A reviewer requested changes; address them and ask for a new task_review.",
+      };
     case "INVALID_INPUT":
       return { code: "VALIDATION", message: "Task arguments are not valid." };
     case "TENANT_BOUNDARY":
