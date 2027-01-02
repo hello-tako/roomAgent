@@ -208,6 +208,7 @@ export interface RoomControlCommand extends ActorCommand {
 
 export interface RoomLimitsCommand extends ActorCommand {
   resumeTurns?: boolean;
+  resetWakeBreaker?: boolean;
   turnCap?: number;
   turnCapCooldownMs?: number;
   agentRatePerMin?: number;
@@ -1295,6 +1296,20 @@ export class RoomDO extends DurableObject<RoomEnv> {
       actorType: "human",
     });
     if (actor.decision !== "ALLOW" || !actor.owner) return deny("NO_PERMISSION", this.seq());
+    if (command.resetWakeBreaker) {
+      this.resetTurnCap();
+      const applied = this.append({
+        type: "breaker.reset",
+        actorType: "human",
+        actorId: command.actorId,
+        idempotencyKey: null,
+        data: { actor_id: command.actorId, at: new Date().toISOString() },
+      });
+      if (!applied) return deny("TENANT_BOUNDARY", this.seq());
+      await this.project(command.orgId, command.roomId, applied);
+      this.broadcast(applied.envelope);
+      return allow(applied.envelope.seq);
+    }
     if (command.resumeTurns) {
       this.resetTurnCap();
       return allow(this.seq());

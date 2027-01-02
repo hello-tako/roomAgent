@@ -18,9 +18,16 @@ export function registerRoomTurns(app: ApiApp) {
       const cap = resume ? undefined : (await readJsonObj(c))?.turn_cap;
       if (!resume && typeof cap !== "number")
         return c.json({ error: { code: "INVALID_INPUT" } }, 400);
+      const breakerReset =
+        c.req.path.endsWith("/ops/wake/breaker-reset") &&
+        (c.env as { KUMIRO_V14_BREAKER_TRANSIENT?: string }).KUMIRO_V14_BREAKER_TRANSIENT === "1";
       const result = await room.configureLimits({
         ...actor,
-        ...(typeof cap === "number" ? { turnCap: cap } : { resumeTurns: true }),
+        ...(typeof cap === "number"
+          ? { turnCap: cap }
+          : breakerReset
+            ? { resetWakeBreaker: true }
+            : { resumeTurns: true }),
       });
       if (result.decision === "DENY")
         return c.json(

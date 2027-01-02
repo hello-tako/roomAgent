@@ -2,6 +2,7 @@ import {
   admit,
   observe,
   DEFAULT_BREAKERS,
+  rateLimitRetryMs,
   buildWakePrompt,
   routeWakeTargets,
   type WakeBatch,
@@ -37,6 +38,8 @@ export class WakeDispatcher {
       coalesce_window_ms?: number;
       max_coalesce_delay_ms?: number;
       breakers?: WakeBreakersConfig;
+      /** ROOM_RATE_LIMIT keeps events queued and retries instead of tripping. */
+      breaker_transient?: boolean;
     } = {},
   ) {
     for (const id of runners.keys()) this.schedule(id);
@@ -56,9 +59,13 @@ export class WakeDispatcher {
           throw new Error("INVALID_SEQ");
         if (e.seq <= cursor) continue;
         cursor = e.seq;
+        const wasTripped = !!chain.tripped_reason;
         observe(chain, e);
         for (const t of routeWakeTargets(e, state))
           if (this.runners.has(t.employee_id)) s.append(e, t.employee_id);
+        // The tripped batch was already finished, so the reset itself has to wake the runners.
+        if (e.type === "breaker.reset" && wasTripped)
+          for (const id of this.runners.keys()) s.append(e, id);
       }
       s.setChain(this.room, chain);
       s.setCursor(this.room, observer, Math.max(cursor, next));
@@ -111,7 +118,9 @@ export class WakeDispatcher {
   private async flush(id: string) {
     const { store: s, room } = this,
       { client, adapter, name } = this.runners.get(id)!;
-    const limits = this.config.breakers ?? DEFAULT_BREAKERS;
+    const transient = this.config.breaker_transient;
+    const breakers = this.config.breakers ?? DEFAULT_BREAKERS;
+    const limits = transient ? { ...breakers, transient_rate_limit: true } : breakers;
     const started = Date.now(),
       owner = crypto.randomUUID();
     const claim = s.atomic(() => {
@@ -124,9 +133,18 @@ export class WakeDispatcher {
         )
         .all(room, id)
         .map((r) => JSON.parse(String(r.event_json)) as WakeEvent);
+      // Heal a rate-limit trip persisted before the flag was turned on.
+      if (transient && chain.tripped_reason === "ROOM_RATE_LIMIT") chain.tripped_reason = undefined;
       const already = chain.tripped_reason;
       const reason = already ?? (cp.batch ? undefined : admit(chain, events, id, started, limits));
       s.setChain(room, chain);
+      if (transient && reason === "ROOM_RATE_LIMIT") {
+        // No claim: events stay in the inbox and schedule() re-arms from retry_at.
+        s.db
+          .prepare("UPDATE agent_checkpoints SET retry_at=? WHERE room_id=? AND employee_id=?")
+          .run(started + rateLimitRetryMs(chain, started, limits), room, id);
+        return;
+      }
       const batch: WakeBatch = cp.batch
         ? JSON.parse(cp.batch)
         : {

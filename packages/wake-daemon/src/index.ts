@@ -74,6 +74,7 @@ export async function startDaemon(raw: unknown, signal?: AbortSignal): Promise<v
       coalesce_window_ms: config.coalesce_window_ms,
       max_coalesce_delay_ms: config.max_coalesce_delay_ms,
       breakers: config.breakers,
+      breaker_transient: process.env.KUMIRO_V14_BREAKER_TRANSIENT === "1",
     });
     roomDispatchers.set(roomId, dispatcher);
     return pollRoom(observerClient, store, roomId, observer.employee_id, {

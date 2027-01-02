@@ -44,7 +44,35 @@ export function observe(s: ChainTracker, e: WakeEvent) {
     s.lastReply = undefined;
   }
 }
+function tokensAt(s: ChainTracker, now: number, c: WakeBreakersConfig) {
+  const refill = (Math.max(0, now - s.at) * c.max_wakes_per_minute_per_room) / 60000;
+  return Math.min(c.burst, s.tokens + refill);
+}
+function rateLimited(s: ChainTracker, now: number, c: WakeBreakersConfig) {
+  s.times = s.times.filter((t) => t > now - 60000);
+  s.tokens = tokensAt(s, now, c);
+  s.at = now;
+  return s.tokens < 1 || s.times.length >= c.max_wakes_per_minute_per_room;
+}
+/** Minimum delay (> 0 ms) until the rate limit lets a wake through. Does not mutate `s`. */
+export function rateLimitRetryMs(
+  s: ChainTracker,
+  now: number,
+  c: WakeBreakersConfig = DEFAULT_BREAKERS,
+): number {
+  const rate = c.max_wakes_per_minute_per_room;
+  if (rate < 1 || c.burst < 1) return Infinity;
+  const times = s.times.filter((t) => t > now - 60000).sort((a, b) => a - b);
+  // The window opens once enough of the oldest wakes are 60s old.
+  const blocking = times[times.length - Math.ceil(rate)];
+  const windowMs = blocking === undefined ? 0 : blocking + 60000 - now;
+  const tokenMs = ((1 - tokensAt(s, now, c)) * 60000) / rate;
+  let ms = Math.max(1, Math.ceil(windowMs), Math.ceil(tokenMs));
+  while (tokensAt(s, now + ms, c) < 1) ms++; // float rounding in the refill
+  return ms;
+}
 // Call once per new flight, never on a transport retry.
+// A deferral (transient_rate_limit) starts no flight, so the caller admits it again later.
 export function admit(
   s: ChainTracker,
   events: WakeEvent[],
@@ -59,6 +87,8 @@ export function admit(
     .reverse()
     .find((e) => e.seq > s.last_human_seq && e.actor_type === "employee" && e.actor_id !== to);
   if (peer && s.hop_count >= c.max_autonomous_hops) return trip("MAX_AUTONOMOUS_HOPS_REACHED");
+  // A deferred wake must not advance the idle, review or hop counters.
+  if (c.transient_rate_limit && rateLimited(s, now, c)) return "ROOM_RATE_LIMIT";
   if (peer?.type === "message.created" && peer.seq > s.last_state_change_seq) {
     const pair = JSON.stringify([peer.actor_id, to].sort());
     const parent = peer.data.reply_to_seq;
@@ -83,14 +113,7 @@ export function admit(
       return trip("REVIEW_DEADLOCK");
     s.reviews[k] = { rounds, head };
   }
-  s.times = s.times.filter((t) => t > now - 60000);
-  s.tokens = Math.min(
-    c.burst,
-    s.tokens + (Math.max(0, now - s.at) * c.max_wakes_per_minute_per_room) / 60000,
-  );
-  s.at = now;
-  if (s.tokens < 1 || s.times.length >= c.max_wakes_per_minute_per_room)
-    return trip("ROOM_RATE_LIMIT");
+  if (!c.transient_rate_limit && rateLimited(s, now, c)) return trip("ROOM_RATE_LIMIT");
   s.tokens--;
   s.times.push(now);
   if (peer) s.hop_count++;
