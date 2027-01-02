@@ -129,6 +129,17 @@ async function approveAndMerge(
   if (!("actor" in actorResult)) return actorResult.response;
   const actor = actorResult.actor;
 
+  if (artifact.task_id) {
+    const policy = await c.env.TASK.getByName(`tasks:${orgId}`).checkMergeCompletionPolicy({
+      orgId,
+      taskId: artifact.task_id,
+      artifactId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+    });
+    if (policy.decision !== "ALLOW") return blocked(c, [policy.reason]);
+  }
+
   const bodyReceipt =
     typeof body.step_up_receipt === "string" && body.step_up_receipt.trim().length > 0
       ? body.step_up_receipt.trim()

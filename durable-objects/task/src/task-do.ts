@@ -228,6 +228,7 @@ interface TaskEnv {
   KUMIRO_V14_TASK_TEMPLATES?: string;
   KUMIRO_V14_TASK_WORKTREE?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
+  KUMIRO_V14_MERGE_POLICY?: string;
 }
 
 export interface TaskCommand {
@@ -2156,6 +2157,64 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return outcome;
   }
 
+  async checkMergeCompletionPolicy(input: {
+    orgId: string;
+    taskId: string;
+    artifactId: string;
+    actorType: "human" | "employee";
+    actorId: string;
+  }): Promise<{ decision: "ALLOW" | "DENY"; reason: string; policy?: string }> {
+    const bound = this.bound();
+    if (
+      !bound ||
+      input.orgId !== bound.orgId ||
+      !isId(input.taskId, "task") ||
+      !isId(input.artifactId, "art") ||
+      !isId(input.actorId, input.actorType === "human" ? "usr" : "emp")
+    ) {
+      return { decision: "DENY", reason: "INVALID_INPUT" };
+    }
+    const current = this.taskById(input.taskId);
+    if (!current) return { decision: "DENY", reason: "TENANT_BOUNDARY" };
+    const policy = current.completion_policy;
+    // ARTIFACT_APPROVED: the merge itself records the final approval (completeAfterGitHubMerge).
+    if (policy !== "QA_SECURITY" && policy !== "HUMAN_FINAL") {
+      return { decision: "ALLOW", reason: "ALLOWED", policy };
+    }
+    const failure = await this.completionEvidenceFailure(
+      {
+        orgId: input.orgId,
+        actorType: input.actorType,
+        actorId: input.actorId,
+        idempotencyKey: `ghmerge_policy_${input.artifactId.slice(-12)}`,
+        command: "complete",
+        taskId: input.taskId,
+        assigneeId: null,
+        title: null,
+        objective: null,
+        roomId: null,
+        dependsOn: [],
+      },
+      current,
+    );
+    if (failure) {
+      if (this.env.KUMIRO_V14_MERGE_POLICY === "1") {
+        return { decision: "DENY", reason: failure, policy };
+      }
+      console.warn(
+        JSON.stringify({
+          event: "task.merge_policy_shadow_deny",
+          org_id: input.orgId,
+          task_id: input.taskId,
+          artifact_id: input.artifactId,
+          actor_id: input.actorId,
+          policy,
+        }),
+      );
+    }
+    return { decision: "ALLOW", reason: "ALLOWED", policy };
+  }
+
   async completeAfterGitHubMerge(input: {
     orgId: string;
     taskId: string;
@@ -2249,6 +2308,18 @@ export class TaskDO extends DurableObject<TaskEnv> {
         ...(expectedHandoff ? { expectedHandoff } : {}),
       });
 
+      if (this.env.KUMIRO_V14_MERGE_POLICY === "1") {
+        if (
+          current.completion_policy === "QA_SECURITY" ||
+          current.completion_policy === "HUMAN_FINAL"
+        ) {
+          const failure = await this.completionEvidenceFailure(commandFor("complete"), current);
+          if (failure) return denied(failure, current);
+        } else if (current.completion_policy === "ARTIFACT_APPROVED") {
+          await this.recordMergeFinalApproval(input);
+        }
+      }
+
       if (current.state === "REVIEW") {
         const command = commandFor("approve");
         const approved = await this.transition(command, current, {
@@ -2311,6 +2382,50 @@ export class TaskDO extends DurableObject<TaskEnv> {
       }
       return completed;
     });
+  }
+
+  private async recordMergeFinalApproval(input: {
+    orgId: string;
+    taskId: string;
+    artifactId: string;
+    actorType: "human" | "employee";
+    actorId: string;
+  }): Promise<void> {
+    const artifact = await this.env.DB.prepare(
+      `SELECT canonical_version FROM artifacts WHERE org_id = ? AND id = ? AND task_id = ?`,
+    )
+      .bind(input.orgId, input.artifactId, input.taskId)
+      .first<{ canonical_version: number | null }>();
+    const version = artifact?.canonical_version;
+    // The merge already happened, so a missing version skips the record instead of blocking.
+    if (version == null) return;
+    const existing = await this.env.DB.prepare(
+      `SELECT 1 AS ok FROM approvals
+       WHERE org_id = ? AND artifact_id = ? AND artifact_version = ?
+         AND kind = 'final' AND decision = 'PASS' AND actor_type = ? AND actor_id = ?
+       LIMIT 1`,
+    )
+      .bind(input.orgId, input.artifactId, version, input.actorType, input.actorId)
+      .first<{ ok: number }>();
+    if (existing) return;
+    await this.env.DB.prepare(
+      `INSERT INTO approvals (
+         id, org_id, artifact_id, artifact_version, kind, actor_type, actor_id,
+         decision, reason, policy_version, idempotency_key, created_at
+       ) VALUES (?, ?, ?, ?, 'final', ?, ?, 'PASS', 'ALLOWED', 1, ?, ?)
+       ON CONFLICT(org_id, actor_type, actor_id, idempotency_key) DO NOTHING`,
+    )
+      .bind(
+        createId("apr"),
+        input.orgId,
+        input.artifactId,
+        version,
+        input.actorType,
+        input.actorId,
+        `ghmerge_final_${input.artifactId.slice(-12)}`,
+        new Date().toISOString(),
+      )
+      .run();
   }
 
   private async releaseAllActiveTaskLeases(orgId: string, taskId: string): Promise<void> {
