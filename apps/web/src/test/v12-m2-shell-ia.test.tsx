@@ -349,7 +349,7 @@ describe("V12 M2 T026 single shell, 7-item IA, popovers, shortcuts, and merged O
     saveSession({
       orgId: ORG_ID,
       token: "tok_placeholder_m2_shell",
-      expiresAt: "2027-01-01T00:00:00Z",
+      expiresAt: "2099-01-01T00:00:00Z",
       user: {
         id: "usr_m2_01",
         display_name: "Linh Nguyen",
