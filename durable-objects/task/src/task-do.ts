@@ -66,6 +66,7 @@ import {
   type TemplateNode,
 } from "./task-templates";
 import { pickReviewers, reviewerPickEnabled, type ReviewerCandidate } from "./task-reviewer-pick";
+import { orderTasks, taskPriorityEnabled, type PriorityInput } from "./task-priority";
 import { evaluateSla, taskSlaEnabled, type SlaVerdict } from "./task-sla";
 import { planTaskWorktree, taskWorktreeEnabled, type TaskWorktreePlan } from "./task-worktree";
 import { criticalPath, dagProgress, type DagProgress } from "./task-dag-progress";
@@ -231,6 +232,7 @@ interface TaskEnv {
   KUMIRO_V14_TASK_WORKTREE?: string;
   KUMIRO_V14_REVIEWER_PICK?: string;
   KUMIRO_V14_TASK_SLA?: string;
+  KUMIRO_V14_TASK_PRIORITY?: string;
   KUMIRO_V14_PATH_LEASE_TTL_S?: string;
 }
 
@@ -4664,6 +4666,32 @@ export class TaskDO extends DurableObject<TaskEnv> {
       return { ok: false, reason: "INVALID_INPUT" };
     }
     return { ok: true, verdict: evaluateSla(input.deadlineMs, nowMs, input.done === true) };
+  }
+
+  /** Stateless ordering of caller-supplied tasks (flag KUMIRO_V14_TASK_PRIORITY). Writes nothing. */
+  async orderTasksByPriority(input: {
+    orgId: string;
+    tasks: unknown;
+    nowMs?: unknown;
+  }): Promise<{ ok: true; ids: string[] } | { ok: false; reason: string }> {
+    if (!taskPriorityEnabled(this.env.KUMIRO_V14_TASK_PRIORITY)) {
+      return { ok: false, reason: "FEATURE_DISABLED" };
+    }
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) return { ok: false, reason: "TENANT_BOUNDARY" };
+    if (!Array.isArray(input.tasks) || input.tasks.length > 200) {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    const nowMs = input.nowMs === undefined ? Date.now() : input.nowMs;
+    if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+    for (const t of input.tasks) {
+      if (!t || typeof t !== "object" || typeof (t as { id?: unknown }).id !== "string") {
+        return { ok: false, reason: "INVALID_INPUT" };
+      }
+    }
+    return { ok: true, ids: orderTasks(input.tasks as PriorityInput[], nowMs).map((t) => t.id) };
   }
 
   /** Read shared task notes (flag KUMIRO_V14_SHARED_NOTES). */
